@@ -25,22 +25,37 @@ const MANY: usize = 6;
 const TWIN: f32 = 0.84;
 /// Во сколько раз второй из таких близнецов должен расходиться со снимком сильнее первого.
 const CLEAR: f32 = 1.25;
+/// То же для товаров биржи: у сущностей и рун отличается только маленький знак посередине.
+const CLEAR_GOODS: f32 = 1.6;
 /// Гнездо для рун рисуется поверх вещи: радиус круга в клетках.
 const SOCKET: f32 = 0.42;
+/// На отложенных наградах игра рисует серебряную рамку и круглый знак в правом нижнем углу.
+/// Толщина рамки, место знака от угла и его радиус, в клетках.
+const FRAME: f32 = 0.12;
+const BADGE: (f32, f32) = (0.22, 0.2);
+const BADGE_R: f32 = 0.19;
 /// Оттенок слабее этого — значок серый.
 const GREY: f32 = 0.2;
 
+/// Товары биржи, кроме предзнаменований, узнаём строже: их сотни, и кусок незнакомой большой вещи
+/// легко принять за один из них.
+const SURE_GOODS: f32 = 0.8;
+/// Товар рядом с незнакомой вещью должен быть похож ещё сильнее.
+const SURE_ALONE: f32 = 0.9;
 /// По одной верхней части узнаём строже.
 const SURE_TOP: f32 = 0.8;
 /// Доля высоты значка, которую не закрывает чужая цена.
 const PLATE: f32 = 0.62;
 
+#[cfg_attr(test, derive(Clone))]
 struct Icon {
     en: String,
     w: usize,
     h: usize,
     /// Точек на клетку: у мелких вещей больше.
     n: usize,
+    /// Товар биржи: не уникальная вещь и не предзнаменование.
+    goods: bool,
     /// Яркость и непрозрачность, 0..1.
     lum: Vec<f32>,
     mask: Vec<f32>,
@@ -81,6 +96,12 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Все клетки незнакомой вещи: «A1» или «A1–B3».
+    pub fn span(&self) -> String {
+        let end = Seen { col: self.col + self.w - 1, row: self.row + self.h - 1, w: 1, h: 1, names: vec![] };
+        if self.w * self.h > 1 { format!("{}–{}", self.place(), end.place()) } else { self.place() }
+    }
+
     /// Место в сетке: столбец буквой, строка числом.
     pub fn place(&self) -> String {
         format!("{}{}", (b'A' + self.col as u8) as char, self.row + 1)
@@ -177,7 +198,9 @@ fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
         let across = |y: f32, r: f32| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r * cell)).count();
         let (rows, y) = (-span..=span).map(|d| y0 + d as f32).map(|y| ((0..=ROWS).map(|r| across(y, r as f32)).sum::<usize>(), y)).max_by_key(|v| (v.0, -((v.1 - y0).abs() as i32)))?;
         let columns = (0..=COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| near(&|x| upright(x, y + r as f32 * cell), x + c as f32 * cell)).count();
-        Some((x, y, columns, rows, across(y, -1.0).max(across(y, ROWS as f32 + 1.0))))
+        // Шкала под дарами у конца ритуала светлая и длинная, её край похож на линию клеток. У настоящих клеток есть и стенки.
+        let cells = |edge: f32, row: f32| across(y, edge) >= COLS / 2 && (0..=COLS).filter(|&c| near(&|x| upright(x, y + row * cell), x + c as f32 * cell)).count() >= COLS / 3;
+        Some((x, y, columns, rows, cells(-1.0, -1.0) || cells(ROWS as f32 + 1.0, ROWS as f32)))
     };
     // под вещами линии почти не видны, и первый поиск мог ошибиться на целую клетку;
     // зато у занятых клеток цветной фон, а рамка вокруг сетки такого не даёт
@@ -193,7 +216,7 @@ fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
     let whole = half(0).min(half(ROWS / 2 + 1)) * 5 >= COLS * ROWS / 2;
     // Часть линий закрыта вещами. Ниже и выше даров клеток нет, а в тайнике они продолжаются.
     let enough = columns * 4 >= (COLS + 1) * ROWS && rows * 4 >= (ROWS + 1) * COLS;
-    (enough && whole && outside < COLS / 2).then_some(Grid { x, y, cell })
+    (enough && whole && !outside).then_some(Grid { x, y, cell })
 }
 
 /// Кусок снимка, приведённый к размеру образца.
@@ -239,6 +262,37 @@ impl Icon {
     }
 }
 
+/// Обведена ли вещь рамкой отложенной награды: со всех четырёх сторон ровная полоса ярче того, что внутри.
+fn framed(s: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize) -> bool {
+    let k = g.cell;
+    let (x0, y0, x1, y1) = (g.x + c as f32 * k, g.y + r as f32 * k, g.x + (c + w) as f32 * k, g.y + (r + h) as f32 * k);
+    let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let skip = 0.2 * k;
+    // снизу и справа смотрим только на половину: дальше знак или наша цена
+    let sides = |a: f32, b: f32| {
+        let (a, b) = (a * k, b * k);
+        [
+            s.mean(x0 + skip, y0 + a, x1 - skip, y0 + b),
+            s.mean(x0 + skip, y1 - b, mx, y1 - a),
+            s.mean(x0 + a, y0 + skip, x0 + b, y1 - skip),
+            s.mean(x1 - b, y0 + skip, x1 - a, my),
+        ]
+    };
+    sides(0.04, 0.09).iter().zip(sides(0.14, 0.19)).all(|(edge, inside)| *edge > 22.0 && *edge > inside + 6.0)
+}
+
+/// Точки, не закрытые рамкой и знаком отложенной награды.
+fn unmarked(w: usize, h: usize, n: usize) -> Vec<f32> {
+    (0..w * n * h * n)
+        .map(|i| {
+            let (x, y) = (((i % (w * n)) as f32 + 0.5) / n as f32, ((i / (w * n)) as f32 + 0.5) / n as f32);
+            let (right, below) = (w as f32 - x, h as f32 - y);
+            let badge = (right - BADGE.0).powi(2) + (below - BADGE.1).powi(2) < BADGE_R * BADGE_R;
+            (x.min(y).min(right).min(below) > FRAME && !badge) as u8 as f32
+        })
+        .collect()
+}
+
 /// Какие точки вещи не закрыты гнёздами: без гнёзд, с одним посередине, с двумя друг под другом.
 fn covers(w: usize, h: usize, n: usize) -> Vec<Vec<f32>> {
     let kinds: &[&[f32]] = match h {
@@ -281,7 +335,8 @@ impl Icons {
         let mut p = &raw[..];
         let mut list = vec![];
         while p.len() > 7 {
-            let (w, h, n) = (p[0] as usize, p[1] as usize, p[2] as usize);
+            let (w, h, n) = (p[0] as usize, p[1] as usize, (p[2] & 127) as usize);
+            let goods = p[2] > 127;
             let tint = [3, 4, 5].map(|i| (p[i] as f32 - 128.0) / 64.0);
             let len = p[6] as usize;
             let en = String::from_utf8_lossy(&p[7..7 + len]).into_owned();
@@ -293,7 +348,7 @@ impl Icons {
                 hue = p[..size].iter().map(|b| [(b >> 4) as f32, (b & 15) as f32].map(|v| (v - 8.0) / 10.0)).collect();
                 p = &p[size..];
             }
-            list.push(Icon { en, w, h, n, hue, lum: body.iter().map(|b| (b >> 3) as f32 / 31.0).collect(), mask: body.iter().map(|b| (b & 7) as f32 / 7.0).collect(), tint });
+            list.push(Icon { en, w, h, n, goods, hue, lum: body.iter().map(|b| (b >> 3) as f32 / 31.0).collect(), mask: body.iter().map(|b| (b & 7) as f32 / 7.0).collect(), tint });
         }
         Icons { list }
     }
@@ -302,6 +357,21 @@ impl Icons {
     #[cfg(test)]
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.list.iter().map(|i| i.en.as_str())
+    }
+
+    /// Без одной вещи, как будто её нет в базе; картинки, похожие на неё, тоже убираются.
+    #[cfg(test)]
+    pub fn without(&self, name: &str) -> Icons {
+        let gone = self.list.iter().find(|i| i.en == name).unwrap();
+        let all = vec![1.0; gone.lum.len()];
+        let drawn: Vec<f32> = gone.lum.iter().zip(&gone.mask).map(|(l, m)| l * m).collect();
+        let list = self.list.iter().filter(|i| (i.w, i.h) != (gone.w, gone.h) || i.score(&drawn, &all) < SURE).cloned().collect();
+        Icons { list }
+    }
+
+    #[cfg(test)]
+    pub fn sizes(&self) -> impl Iterator<Item = (&str, usize, usize, bool)> {
+        self.list.iter().map(|i| (i.en.as_str(), i.w, i.h, i.goods))
     }
 
     /// Образец для рисования проверочной картинки: размер и точка (яркость, непрозрачность, оттенок) по долям 0..1.
@@ -343,12 +413,16 @@ impl Icons {
         }
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut out = vec![];
-        for (_, c, r, w, h, who) in hits {
+        let mut shaky = vec![];
+        for (score, c, r, w, h, who) in hits {
             if !fits(&free, c, r, w, h) {
                 continue;
             }
             (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
-            let mut who = if w * h == 1 { self.by_sparks(f, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
+            let mut who = if w * h == 1 { self.by_sparks(f, &lum, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
+            if w * h > 1 && score < SURE_GOODS || score < SURE_ALONE && who.iter().any(|&i| self.list[i].goods) {
+                shaky.push((c, r, w, h));
+            }
             if who.len() > MANY {
                 who.clear();
             }
@@ -364,17 +438,34 @@ impl Icons {
                 out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![self.list[who[0]].en.clone()] });
             }
         }
+        // «товар» или слабое совпадение вплотную к незнакомой вещи скорее её кусок: возвращаем клетки ей
+        for (c, r, w, h) in shaky {
+            let side = (r..r + h).any(|y| c > 0 && free[c - 1][y] || c + w < COLS && free[c + w][y]);
+            if side || (c..c + w).any(|x| r > 0 && free[x][r - 1] || r + h < ROWS && free[x][r + h]) {
+                (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = true));
+                out.retain(|s| (s.col, s.row) != (c, r));
+            }
+        }
+        // рамка показывает точные границы, даже если сама вещь незнакома
+        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
+            if let Some(&(w, h)) = sizes.iter().rev().find(|s| fits(&free, c, r, s.0, s.1) && framed(&lum, &g, c, r, s.0, s.1)) {
+                (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
+                out.push(Seen { col: c, row: r, w, h, names: vec![] });
+            }
+        }
         // занятые клетки, которые остались: соседние считаем одной незнакомой вещью
         for r in 0..ROWS {
             for c in 0..COLS {
                 if free[c][r] {
+                    let (mut left, mut right, mut below) = (c, c, r);
                     let mut todo = vec![(c, r)];
                     while let Some((x, y)) = todo.pop() {
                         if x < COLS && y < ROWS && std::mem::take(&mut free[x][y]) {
+                            (left, right, below) = (left.min(x), right.max(x), below.max(y));
                             todo.extend([(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]);
                         }
                     }
-                    out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![] });
+                    out.push(Seen { col: left, row: r, w: right - left + 1, h: below - r + 1, names: vec![] });
                 }
             }
         }
@@ -386,12 +477,19 @@ impl Icons {
     #[allow(clippy::too_many_arguments)]
     fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize, hidden: bool) -> Option<(f32, Vec<usize>)> {
         let n = self.list.iter().find(|i| (i.w, i.h) == (w, h))?.n;
-        let covers = if hidden { vec![(0..w * n * h * n).map(|i| ((i / (w * n)) as f32 <= (h * n) as f32 * PLATE) as u8 as f32).collect()] } else { covers(w, h, n) };
+        let covers = if hidden { vec![(0..w * n * h * n).map(|i| ((i / (w * n)) as f32 <= (h * n) as f32 * PLATE) as u8 as f32).collect()] } else {
+            let mut all = covers(w, h, n);
+            if framed(lum, g, c, r, w, h) {
+                let open = unmarked(w, h, n);
+                all.iter_mut().for_each(|c| c.iter_mut().zip(&open).for_each(|(c, o)| *c *= o));
+            }
+            all
+        };
         let score = |i: &Icon, p: &[f32]| covers.iter().map(|seen| i.score(p, seen)).fold(-1.0, f32::max);
         let p = patch(lum, g, c, r, w, h, n, (0.0, 0.0));
         let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (score(i, &p), k)).collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        v.truncate(12);
+        v.truncate(48);
         if v.first().is_none_or(|x| x.0 < SURE - 0.3) {
             return None;
         }
@@ -400,22 +498,24 @@ impl Icons {
             let p = patch(lum, g, c, r, w, h, n, (dx, dy));
             v.iter_mut().for_each(|x| x.0 = x.0.max(score(&self.list[x.1], &p)));
         }
+        v.retain(|x| x.0 >= SURE_GOODS || !self.list[x.1].goods);
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let top = v[0].0;
+        let top = v.first()?.0;
         let first = &self.list[v[0].1];
         let drawn: Vec<f32> = first.lum.iter().zip(&first.mask).map(|(l, m)| l * m).collect();
-        let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &covers[0]) > TWIN;
+        let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &vec![1.0; drawn.len()]) > TWIN;
         let who: Vec<usize> = v.iter().filter(|x| x.0 > top - NEAR || x.0 > top - 0.2 && twin(&self.list[x.1])).map(|x| x.1).collect();
         (top >= if hidden { SURE_TOP } else { SURE }).then_some((top, who))
     }
 
     /// Близнецы в одну клетку отличаются только искрами. Рисуем каждый так, как его нарисовала бы игра, цветным и серым,
     /// и сравниваем со снимком там, где близнецы расходятся.
-    fn by_sparks(&self, f: &Frame, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
+    fn by_sparks(&self, f: &Frame, lum: &Sums, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
         if who.len() < 2 {
             return who;
         }
         let n = self.list[who[0]].n;
+        let open = if framed(lum, g, c, r, 1, 1) { unmarked(1, 1, n) } else { vec![1.0; n * n] };
         let [b, gr, re] = backdrop(f, g, c, r).map(|v| v as f32 / 255.0);
         let draw = |k: usize, grey: bool| -> Vec<[f32; 3]> {
             let i = &self.list[k];
@@ -431,7 +531,7 @@ impl Icons {
             let weight: Vec<f32> = (0..n * n)
                 .map(|p| {
                     // в левом верхнем углу игра пишет количество
-                    if p % n * 10 < n * 3 && p / n * 10 < n * 4 {
+                    if p % n * 10 < n * 3 && p / n * 10 < n * 4 || open[p] == 0.0 {
                         return 0.0;
                     }
                     (0..3).map(|ch| looks.iter().map(|l| l[p][ch]).fold(0.0, f32::max) - looks.iter().map(|l| l[p][ch]).fold(1.0, f32::min)).sum()
@@ -451,8 +551,9 @@ impl Icons {
                 }
             }
         }
+        let clear = if who.iter().any(|&k| self.list[k].goods) { CLEAR_GOODS } else { CLEAR };
         let best = miss.iter().copied().fold(f32::MAX, f32::min);
-        let mut out: Vec<(f32, usize)> = miss.into_iter().zip(who).filter(|x| x.0 <= best * CLEAR).collect();
+        let mut out: Vec<(f32, usize)> = miss.into_iter().zip(who).filter(|x| x.0 <= best * clear).collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out.into_iter().map(|x| x.1).collect()
     }

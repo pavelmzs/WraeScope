@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod eval;
+mod field;
 mod icons;
 mod league;
 mod lot;
@@ -12,6 +13,8 @@ mod parse;
 mod png;
 mod price;
 mod scan;
+mod settings;
+mod stay;
 mod tags;
 #[cfg(test)]
 mod tests;

@@ -10,7 +10,7 @@
 use crate::eval::{Plan, Shop, Target, LUCKY};
 use crate::icons::Seen;
 use crate::pack::{Ns, Pack};
-use crate::parse::Item;
+use crate::parse::{Item, Kind};
 use crate::price::{estimate, Market};
 use crate::trade::Found;
 use serde_json::json;
@@ -118,9 +118,13 @@ pub struct Sight {
 }
 
 /// Что рассказать сайту об этом поиске. None — цена ничего не говорит о вещи вообще: искали осквернённую,
-/// с гнёздами, за одну валюту или нашли только похожие.
+/// с гнёздами, у продавцов с личным обменом, за одну валюту или нашли только похожие.
 pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found) -> Option<Sight> {
     let name = it.unique_en.clone()?;
+    // цены личного обмена в общую базу не идут: по ним вещь сразу не купить
+    if shop.status != Shop::default().status {
+        return None;
+    }
     let q = plan.query(it, shop, found.relaxed);
     let plain_filters = q["query"]["filters"].as_object()?.iter().all(|(g, f)| {
         f["filters"].as_object().is_some_and(|f| f.iter().all(|(k, v)| g == "misc_filters" && k == "corrupted" && v["option"] == "false"))
@@ -129,12 +133,13 @@ pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found) -> Option<Sight
     if rolled {
         // Верхняя цена в базе — у вещей, где почти все числа в верхней четверти. Слабая вещь почти ничего не отсекает,
         // её цена обычная. Середина не говорит ни о той, ни о другой, а случайные свойства у каждой вещи свои.
-        let on: Vec<_> = plan.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).collect();
+        // Постоянные свойства и умение есть у всех, удачность по ним не судят.
+        let on: Vec<_> = plan.rows.iter().filter(|r| r.on && !r.fixed && r.kind != Kind::Skill && matches!(r.target, Target::Stat(_))).collect();
         let luck: Vec<f32> = on.iter().filter_map(|r| r.luck()).collect();
         let good = luck.iter().filter(|l| **l >= LUCKY).count();
         if on.iter().any(|r| r.random) || luck.len() < on.len() {
             return None;
-        } else if luck.iter().all(|l| *l <= 1.0 - LUCKY) && !plan.chosen {
+        } else if luck.iter().all(|l| *l <= 1.0 - LUCKY) && (!plan.chosen || luck.is_empty()) {
             rolled = false;
         } else if good * 4 < luck.len() * 3 {
             return None;
@@ -163,6 +168,44 @@ pub fn unknown(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u
     out
 }
 
+/// Камень умения в базе цен: «Repulsion (Level 20)» или «Concussive Runes (Support)» -> имя на trade2 и уровень.
+/// Неогранённые камни — товары биржи, хотя уровень в названии есть и у них.
+pub fn gem(name: &str) -> Option<(&str, Option<u32>)> {
+    if let Some(n) = name.strip_suffix(" (Support)") {
+        return Some((n, None));
+    }
+    let (n, level) = name.strip_suffix(')')?.split_once(" (Level ")?;
+    (!n.starts_with("Uncut ")).then_some((n, Some(level.parse().ok()?)))
+}
+
+/// Награды книги экспедиции, о цене которых не известно ничего: умения и уникальные вещи.
+pub fn unpriced_book(pack: &Pack, list: &[crate::scan::Priced]) -> Vec<String> {
+    let ask = |n: &str| gem(n).is_some() || pack.item(Ns::Unique, n).is_some();
+    let mut out: Vec<String> = list.iter().filter(|p| p.each.is_none() && !p.unsold && ask(&p.found.en)).map(|p| p.found.en.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Уникальные вещи на экране, о цене которых не известно ничего: их ищет кнопка «Найти цены».
+pub fn unpriced(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u64) -> Vec<String> {
+    let mut out: Vec<String> = seen.iter().flat_map(|s| &s.names).filter(|n| pack.item(Ns::Unique, n).is_some() && quotes.get(league, n, now).is_none()).cloned().collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Обычная цена по самым дешёвым лотам, найденным кнопкой. Лотов нет — цена 0: вещь не продают.
+/// По одному лоту цену показываем, но сайту не отправляем, поэтому второе значение — можно ли поделиться.
+pub fn found(name: &str, list: &[crate::price::Listing], total: u64) -> Option<(Sight, bool)> {
+    let price = match estimate(&list[..list.len().min(10)], total, 0) {
+        Some(e) => e.ex,
+        None if total == 0 => 0.0,
+        None => return None, // лоты есть, но курс их валюты не известен
+    };
+    Some((Sight { name: name.into(), price, rolled: false }, price > 0.0 && list.len() >= 2))
+}
+
 /// Одна вещь, на которую похож значок.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Guess {
@@ -182,6 +225,10 @@ pub struct Reward {
     pub varied: bool,
     /// Цена удачных экземпляров ещё не собрана.
     pub draft: bool,
+    /// Искали, но никто такое не продаёт.
+    pub unsold: bool,
+    /// Товар биржи, который бывает стопкой: цена за одну штуку, число в углу значка мы не читаем.
+    pub each: bool,
     /// Сделок на бирже почти не было.
     pub thin: bool,
     /// Сколько дней цене, если она старая.
@@ -201,7 +248,7 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
         .iter()
         .filter(|s| !s.names.is_empty())
         .map(|s| {
-            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, thin: false, days: 0 };
+            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, unsold: false, each: false, thin: false, days: 0 };
             for n in &s.names {
                 let unique = pack.item(Ns::Unique, n);
                 let name = unique.or_else(|| pack.item(Ns::Item, n)).map_or(n.as_str(), |e| e.ru).to_string();
@@ -209,12 +256,14 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                     let q = quotes.get(league, n, now);
                     if let Some(q) = q {
                         r.varied |= q.varied;
-                        r.draft |= q.draft;
+                        r.draft |= q.draft && q.low > 0.0;
+                        r.unsold |= q.low <= 0.0;
                         let age = now.saturating_sub(q.when);
                         r.days = r.days.max(if age > OLD { age / 86400 } else { 0 });
                     }
                     q.filter(|q| q.low > 0.0).map(|q| (q.low, q.high.max(q.low)))
                 } else {
+                    r.each |= !n.starts_with("Omen of");
                     r.thin |= market.thin(n);
                     market.get(n).map(|p| (p, p))
                 };

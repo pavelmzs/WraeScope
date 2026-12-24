@@ -35,6 +35,8 @@ pub enum TradeJob {
     /// После `until` новых запросов для этого поиска не будет.
     Search { gen: u32, league: String, plan: Plan, item: Item, shop: Shop, until: Instant, how: How },
     More { gen: u32, found: Found },
+    /// Найти цены вещей из списка, по одной. Новый список заменяет прежний, пустой — отменяет.
+    Names { league: String, names: Vec<String> },
     /// Изучить рынок класса; `urgent` — раньше остальных в очереди.
     Learn { league: String, class: String, game: u64, urgent: bool },
     /// Выбрана эта лига: остальные из очереди изучения убрать.
@@ -48,6 +50,8 @@ pub enum Reply {
     /// Файл важности с сайта. None: сайт молчит или файла у него нет.
     Affixes(Option<Store>),
     Search(u32, Result<Found, Trouble>),
+    /// Лига, вещь из списка и её самые дешёвые лоты.
+    Named(String, String, Result<Found, Trouble>),
     /// Появились новые иконки, окно пора перерисовать.
     Icons,
     /// Класс, сделано шагов, осталось классов в очереди.
@@ -58,7 +62,8 @@ pub enum Reply {
     /// Класс изучить нельзя, очередь пошла дальше.
     Skipped(String),
     /// Предметы, прочитанные с экрана.
-    Scan(u32, Result<Vec<crate::scan::Found>, String>),
+    /// Строки книги и видна ли у неё полоса прокрутки.
+    Scan(u32, Result<Vec<crate::scan::Found>, String>, bool),
     /// Под курсором нет предмета, и на экране нет ни ритуала, ни книги.
     Nothing(u32, String),
     /// Вещи, узнанные по значкам в окне ритуала.
@@ -319,8 +324,16 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
         let http = super::demo::Demo(WinHttp::new());
         let mut desk = Desk::default();
         let mut study = Study::default();
+        let (mut land, mut names) = (String::new(), std::collections::VecDeque::<String>::new());
         loop {
-            let first = if study.len() == 0 {
+            let first = if !names.is_empty() {
+                // короткое ожидание: игрок может навести курсор на вещь, его поиск важнее
+                match rx.recv_timeout(desk.next(Instant::now()).clamp(Duration::from_millis(10), Duration::from_millis(400))) {
+                    Ok(j) => Some(j),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(_) => return,
+                }
+            } else if study.len() == 0 {
                 match rx.recv() {
                     Ok(j) => Some(j),
                     Err(_) => return,
@@ -339,6 +352,7 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 match j {
                     TradeJob::Learn { league, class, game, urgent } => study.add(&league, &class, game, urgent),
                     TradeJob::Only(league) => study.only(&league),
+                    TradeJob::Names { league, names: n } => (land, names) = (league, n.into()),
                     j => work = Some(j),
                 }
             }
@@ -365,6 +379,27 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 Some(TradeJob::More { gen, found }) => {
                     let r = desk.more(&http, found);
                     post(target, Reply::Search(gen, r));
+                }
+                _ if !names.is_empty() => {
+                    let wait = desk.next(Instant::now());
+                    // короткую паузу пережидаем молча, о долгой говорим игроку
+                    let r = if wait > Duration::from_secs(20) {
+                        Err(Trouble::Limit(Instant::now() + wait))
+                    } else if !wait.is_zero() {
+                        continue;
+                    } else {
+                        desk.named(&http, &land, &names[0])
+                    };
+                    log(&match &r {
+                        Ok(f) => format!("цена по кнопке, {}: найдено {}, загружено {}", names[0], f.total, f.list.len()),
+                        Err(Trouble::Limit(t)) => format!("цены по кнопке: лимит trade2, ещё {} с", t.saturating_duration_since(Instant::now()).as_secs()),
+                        Err(e) => format!("цена по кнопке, {}: {e:?}", names[0]),
+                    });
+                    let name = names.pop_front().unwrap_or_default();
+                    if r.is_err() {
+                        names.clear(); // дальше только по новому нажатию
+                    }
+                    post(target, Reply::Named(land.clone(), name, r));
                 }
                 _ => {
                     // сразу после новой задачи ждём: следом обычно приходит поиск игрока, он важнее

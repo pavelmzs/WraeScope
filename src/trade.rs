@@ -6,7 +6,7 @@ use crate::parse::{Item, Rarity};
 use crate::price::Listing;
 use crate::meta::stat_no;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 /// Адреса поиска: домен и начало пути. Второй — новый сайт PoE 2, правила и лимиты у них общие.
@@ -323,6 +323,39 @@ impl Desk {
         Ok(f)
     }
 
+    /// Когда можно искать следующую вещь из списка. Не чаще одной за 2,5 с: на пять поисков в 10 секунд
+    /// одно место остаётся игроку, который наведёт курсор на вещь.
+    pub fn next(&self, now: Instant) -> Duration {
+        let calm = self.client.asked.map_or(Duration::ZERO, |t| Duration::from_millis(2500).saturating_sub(now.duration_since(t)));
+        let hold = self.hold.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        calm.max(hold).max(self.client.search.wait(now))
+    }
+
+    /// Самые дешёвые лоты уникальной вещи или камня умения: один поиск и десять лотов. Вызывать, когда `next` вернул ноль.
+    /// Условия те же, что у сайта в unique_market.py: цены должны совпадать.
+    pub fn named(&mut self, http: &dyn Http, league: &str, name: &str) -> Result<Found, Trouble> {
+        self.hold = None; // список ищет только кнопка, а она снимает прошедшую паузу
+        let mut q = json!({"query": {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": []}]}, "sort": {"price": "asc"}});
+        match crate::uniq::gem(name) {
+            Some((gem, level)) => {
+                // награда не осквернена, а осквернённые камни дешевле
+                let mut f = json!({"corrupted": {"option": "false"}});
+                if let Some(n) = level {
+                    f["gem_level"] = json!({"min": n, "max": n});
+                }
+                q["query"]["type"] = json!(gem);
+                q["query"]["filters"] = json!({"misc_filters": {"filters": f}});
+            }
+            None => q["query"]["name"] = json!(name),
+        }
+        let b = self.client.find(http, league, &q.to_string()).map_err(|e| self.trouble(e))?;
+        let mut f = Found { id: b.id, total: b.total.max(b.result.len() as u64), host: self.client.host, rest: b.result, ..Default::default() };
+        if f.more() {
+            self.client.page(http, &mut f).map_err(|e| self.trouble(e))?;
+        }
+        Ok(f)
+    }
+
     /// Ещё десять лотов по кнопке под таблицей.
     pub fn more(&mut self, http: &dyn Http, mut f: Found) -> Result<Found, Trouble> {
         if let Some(t) = self.hold {
@@ -429,7 +462,8 @@ impl Client {
             return Err(format!("Лимит запросов trade2. Подожди {} с.", w.as_secs() + 1));
         }
         let mut last = String::new();
-        // если адрес молчит, один раз пробуем второй
+        let mut refused: Option<Resp> = None;
+        // если адрес молчит или не пускает (VPN, обслуживание), один раз пробуем второй
         for k in [self.host, 1 - self.host] {
             if late(Instant::now() + w) {
                 last = "Поиск занял слишком много времени.".into();
@@ -441,6 +475,8 @@ impl Client {
                 self.asked = Some(Instant::now());
             }
             match http.send(method, HOSTS[k].0, &format!("{}{path}", HOSTS[k].1), body) {
+                // отказ без объяснения от самого trade2: до него запрос не дошёл
+                Ok(r) if refused.is_none() && (r.status == 403 || r.status >= 500) && serde_json::from_slice::<SearchBody>(&r.body).map_or(true, |b| b.error.is_none()) => refused = Some(r),
                 Ok(r) => {
                     self.host = k;
                     self.status = r.status;
@@ -457,6 +493,10 @@ impl Client {
                 }
                 Err(e) => last = e,
             }
+        }
+        if let Some(r) = refused {
+            self.status = r.status;
+            return Ok(r);
         }
         Err(if last.contains("VPN") { last } else { format!("trade2 не отвечает. {last} Проверь интернет или VPN и нажми «Повторить».") })
     }

@@ -16,7 +16,7 @@ use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 
 pub struct Shot {
     w: usize,
@@ -91,9 +91,14 @@ impl Shot {
 }
 
 fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
+    // Среду WinRT держим до конца работы программы. Если включать её только для этого потока, Windows после него
+    // выгружает распознавание текста, а сохранённые ссылки на него остаются, и следующее чтение роняет программу.
+    static WINRT: std::sync::Once = std::sync::Once::new();
+    WINRT.call_once(|| {
+        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
+            log(&format!("WinRT: {e}"));
+        }
+    });
     let t = Instant::now();
     let have: Vec<usize> = (0..LANGS.len()).filter(|&i| Language::CreateLanguage(&HSTRING::from(LANGS[i])).and_then(|l| OcrEngine::IsLanguageSupported(&l)).unwrap_or(false)).collect();
     if have.is_empty() {
@@ -118,21 +123,9 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
                 continue;
             }
         };
-        let edge = EDGE.start * g.w as f32..EDGE.end * g.w as f32;
-        let mut f = scan::items(&names, &lines, edge.clone());
-        // строки книги прижаты к правому краю; если таких нет, это не книга
-        if !lines.iter().any(|l| l.last().is_some_and(|w| edge.contains(&(w.x + w.w)))) || !f.iter().any(|x| x.clear()) {
+        let mut f = scan::page(&names, market, &g, EDGE, &lines, |g| recognize(LANGS[i], g).unwrap_or_default(), |s| log(&s));
+        if f.is_empty() {
             log(&format!("чтение экрана {}: на книгу не похоже, строк {}", LANGS[i], lines.len()));
-            f.clear();
-        }
-        // у товара пропало «(3)»: прочитать одну эту строку ещё раз, крупнее
-        for x in f.iter_mut().filter(|x| x.lost(market)) {
-            let again = recognize(LANGS[i], &scan::zoom(&g, x, EDGE.end * g.w as f32)).unwrap_or_default();
-            let text = again.iter().flatten().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-            log(&format!("количество не прочитано: {}, второй раз: {text}", x.name));
-            if let Some(n) = scan::items(&names, &again, 0.0..0.0).into_iter().find(|n| n.en == x.en && n.counted) {
-                (x.count, x.counted, x.unsure) = (n.count, true, false);
-            }
         }
         scan::doubt(&mut f, market);
         log(&format!("чтение экрана {}: снимок {}x{}, строк {}, узнано {}, {:.1} с", LANGS[i], g.w, g.h, lines.len(), f.len(), t.elapsed().as_secs_f32()));
@@ -176,18 +169,19 @@ pub fn start(hwnd: HWND, gen: u32, shot: Shot, at: (f32, f32), book: Option<RECT
                 post(target, Reply::Ritual(gen, seen, RECT { left: g.x as i32, top: g.y as i32, right: (g.x + w) as i32, bottom: (g.y + h) as i32 }));
             }
             (None, Some(b)) => {
+                let bar = scan::bar(&shot.px, shot.w, shot.h);
                 let part = shot.cut(b);
                 drop(shot);
                 let r = part.ok_or_else(|| "Окно игры слишком маленькое.".to_string()).and_then(|s| work(s, pack, &market));
                 // книги нет: в этом месте мог быть тайник или описание вещи
                 let empty = matches!(&r, Ok(f) if f.is_empty());
-                post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r) });
+                post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r, bar) });
             }
             (None, None) => post(target, Reply::Nothing(gen, nothing)),
         }
         super::trim_memory();
     });
     if let Err(e) = started {
-        post(target, Reply::Scan(gen, Err(format!("Не удалось начать чтение экрана: {e}"))));
+        post(target, Reply::Scan(gen, Err(format!("Не удалось начать чтение экрана: {e}")), false));
     }
 }

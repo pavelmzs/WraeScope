@@ -69,6 +69,12 @@ pub struct Row {
     pub roll: Option<Roll>,
     /// Случайное свойство уникальной вещи (префикс, суффикс или вариант из списка): важно само его наличие.
     pub random: bool,
+    /// Собственное свойство уникальной вещи: отмечаем все такие, как Overwolf (решение пользователя).
+    pub own: bool,
+    /// Из них постоянное: есть у каждого экземпляра, поэтому в точном поиске безвредно, а в мягком ничего не значит.
+    pub fixed: bool,
+    /// Вещь осквернена: любое её число, даже постоянное, могло измениться и выйти за обычный разброс.
+    pub shaken: bool,
     pub decimal: bool,
     /// Уже учтён в DPS, защите или сумме сопротивлений.
     pub merged: bool,
@@ -83,7 +89,7 @@ pub const LUCKY: f32 = 0.75;
 
 impl Row {
     fn new(sect: Sect, text: String, target: Target) -> Row {
-        Row { sect, text, val: String::new(), target, kind: Kind::Explicit, tier: None, suffix: None, value: None, score: -1.0, lift: None, on: false, min: None, max: None, upper: false, roll: None, random: false, decimal: false, merged: false, hidden: false }
+        Row { sect, text, val: String::new(), target, kind: Kind::Explicit, tier: None, suffix: None, value: None, score: -1.0, lift: None, on: false, min: None, max: None, upper: false, roll: None, random: false, own: false, fixed: false, shaken: false, decimal: false, merged: false, hidden: false }
     }
 
     /// Сумма по всей вещи: сопротивления или характеристики.
@@ -106,36 +112,40 @@ impl Row {
         Some(if self.upper { 1.0 - x } else { x })
     }
 
-    /// Отличает ли эта строка одну уникальную вещь от другой такой же. Смотрим на разброс, а не на удачность:
-    /// слабое число почти ничего не отсекает, а порог терял главное («+86(50-100) ко всем характеристикам»).
-    fn varies(&self) -> bool {
-        if self.merged || !matches!(self.target, Target::Stat(_)) {
-            return false;
-        }
-        self.random || self.roll.is_some()
-    }
-
-    /// Строка уникальной вещи для мягкого поиска: границы шире на четверть разброса. None — число слабое, цену оно
+    /// Строка уникальной вещи для мягкого поиска: границы шире на четверть разброса. None — число постоянное или слабое, цену оно
     /// не держит, а при поиске «хотя бы половина» под него подошла бы любая вещь.
     fn softer(&self) -> Option<(Option<f32>, Option<f32>)> {
+        if self.fixed {
+            return None;
+        }
         let Some(r) = self.roll else { return Some((self.min, self.max)) };
         if !self.random && self.luck().is_some_and(|l| l < 0.5) {
             return None;
         }
         let gap = (r.hi - r.lo) * 0.25;
+        let (lo, hi) = self.limits(r);
         let near = |x: f32| if self.decimal { (x * 100.0).round() / 100.0 } else { x.round() };
-        Some((self.min.map(|m| near((m - gap).max(r.lo)).min(m)), self.max.map(|m| near((m + gap).min(r.hi)).max(m))))
+        Some((self.min.map(|m| near((m - gap).max(lo)).min(m)), self.max.map(|m| near((m + gap).min(hi)).max(m))))
+    }
+
+    /// Худшее и лучшее, что бывает у этого числа. Осквернение меняет числа до 22% в обе стороны.
+    fn limits(&self, r: Roll) -> (f32, f32) {
+        let k = if self.shaken { 0.22 } else { 0.0 };
+        (r.lo - r.lo.abs() * k, r.hi + r.hi.abs() * k)
     }
 
     /// Поставить границу от значения предмета с запасом: 0.1 — от 90%.
     /// У уникальных запас двойной и считается от разброса: 90% от «56(50-70)» пропустило бы почти любую вещь.
     fn bound(&mut self, slack: f32) {
         let Some(v) = self.value else { return };
+        // постоянное число у всех одинаковое, пока вещь не осквернена
+        let slack = if self.fixed && !self.shaken { 0.0 } else { slack };
         if let Some(r) = self.roll {
             let gap = (r.hi - r.lo) * slack * 2.0;
+            let (lo, hi) = self.limits(r);
             let near = |x: f32| if self.decimal { (x * 100.0).round() / 100.0 } else { x.round() };
             // граница не выходит за разброс и не отсекает сам предмет
-            (self.min, self.max) = if self.upper { (None, Some(near((v + gap).min(r.hi)).max(v))) } else { (Some(near((v - gap).max(r.lo)).min(v)), None) };
+            (self.min, self.max) = if self.upper { (None, Some(near((v + gap).min(hi)).max(v))) } else { (Some(near((v - gap).max(lo)).min(v)), None) };
             return;
         }
         if self.upper {
@@ -186,7 +196,7 @@ pub struct Plan {
 /// Что показывать в списке лотов.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shop {
-    /// securable — мгновенный выкуп, online — продавец в сети, any — все.
+    /// securable — мгновенный выкуп; online — личный обмен с продавцом, который в сети: отдельный режим на один предмет.
     pub status: &'static str,
     /// Валюта цены: "" — любая.
     pub currency: &'static str,
@@ -277,6 +287,7 @@ pub fn attribute(en: &str) -> f32 {
 fn inside(en: &str, it: &Item, attack: bool) -> Option<&'static str> {
     match en {
         "#% increased Block chance" if it.block > 0.0 => Some("block"),
+        "#% increased Runic Ward" if it.ward > 0.0 => Some("ward"),
         "#% to Critical Hit Chance" if attack && it.crit > 0.0 => Some("crit"),
         "#% increased Spirit" | "# to Spirit" if it.spirit > 0.0 => Some("spirit"),
         _ => None,
@@ -399,6 +410,18 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         r.max = r.min;
         rows.push(r);
     }
+    // Цену камня держат итоги из шапки, а не отдельные свойства. Эффективность на сайте лежит в поле map_magic_monsters.
+    for (v, ru, en, key) in [
+        (it.map[0], "Редкость предметов:", "Item rarity:", "map_iir"),
+        (it.map[1], "Размер групп монстров:", "Pack size:", "map_packsize"),
+        (it.map[2], "Редкость монстров:", "Monster rarity:", "map_rare_monsters"),
+        (it.map[3], "Эффективность монстров:", "Monster effectiveness:", "map_magic_monsters"),
+        (it.map[4], "Шанс выпадения камня:", "Waystone drop chance:", "map_bonus"),
+    ] {
+        if v > 0.0 {
+            rows.push(num_row(Sect::Props, t(ru, en), format!("+{}%", num(v)), "map_filters", key, v));
+        }
+    }
     if it.gem_level > 0 {
         rows.push(num_row(Sect::Info, t("Уровень камня:", "Gem level:"), it.gem_level.to_string(), "misc_filters", "gem_level", it.gem_level as f32));
     }
@@ -413,7 +436,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     let mut prop = |text: String, key: &'static str, v: f32, unit: &str, decimal: bool, score: f32| {
         if v > 0.0 {
-            let mut r = num_row(Sect::Props, text, format!("{}{unit}", if decimal { format!("{v:.2}") } else { num(v) }), "equipment_filters", key, v);
+            let mut r = num_row(Sect::Props, text, format!("{}{unit}", if decimal { format!("{v:.2}") } else if v >= 100.0 { num(v.round()) } else { num(v) }), "equipment_filters", key, v);
             r.decimal = decimal || v < 20.0;
             r.score = score;
             rows.push(r);
@@ -444,6 +467,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             let gain = if base > 0.0 { v * q20 / (base * 1.2) } else { 1.0 };
             prop(name, key, v * q20, "", false, rank.unwrap_or((30.0 + (gain - 1.0) * 32.0).clamp(18.0, 88.0)));
         }
+        // барьер даёт сама основа, поэтому виден, но сам не отмечается; сайт тоже пересчитывает его на качество 20%
+        prop(t("Рунический барьер:", "Runic ward:"), "ward", it.ward * q20, "", false, -1.0);
         prop(t("Шанс блока:", "Block chance:"), "block", it.block, "%", false, -1.0);
     }
     prop(t("Дух:", "Spirit:"), "spirit", it.spirit, "", false, -1.0);
@@ -487,8 +512,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         if f.option != 0 {
             ids.iter_mut().filter(|i| !i.contains('|')).for_each(|i| *i = format!("{i}|{}", f.option));
         }
-        // руны сайт тоже кладёт в эти суммы
-        if let Some(v) = f.value {
+        // Руны сайт тоже кладёт в эти суммы. Но у уникальной вещи ищем её собственные числа, а руну вставит любой:
+        // с ней в сумме отсеялись бы все такие же вещи без руны.
+        if let Some(v) = f.value.filter(|_| !(unique && l.kind == Kind::Rune)) {
             res_sum += ele_res(st.en) * v;
             attr_sum += attribute(st.en) * v;
         }
@@ -505,6 +531,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
                         let (lo, hi) = old.roll.map_or((a, a), |r| (r.lo, r.hi));
                         old.roll = roll_of(st, f, lo, hi);
                         old.random |= l.suffix.is_some();
+                        old.fixed &= f.hi - f.lo <= 0.001;
                         old.score = old.luck().map_or(-1.0, |x| x * 100.0);
                     }
                     continue;
@@ -552,6 +579,14 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             // свойство с вариантом («Наследие золота») тоже выпадает случайно из списка
             r.random = l.kind.is_affix() && (l.suffix.is_some() || f.option != 0);
             r.score = r.luck().map_or(-1.0, |x| x * 100.0);
+            r.own = true;
+            r.fixed = it.detailed && !r.random && f.hi - f.lo <= 0.001;
+        } else if unique && it.corrupted && l.kind == Kind::Enchant && f.option == 0 && st.id("enchant").is_some() {
+            // добавлено осквернением: у каждой вещи своё. Помазание амулета (вариант из списка) может сделать любой
+            (r.own, r.random, r.score) = (true, true, -1.0);
+        } else if unique && l.kind == Kind::Skill {
+            // умение дарует сама вещь, а его уровень у разных экземпляров разный
+            (r.own, r.score) = (true, -1.0);
         }
         rows.push(r);
     }
@@ -577,23 +612,25 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             // У уникальной вещи сумма нужна, только когда она складывается из нескольких строк: «+7» базы и «+86»
             // свойства дают 279 характеристик. Одну строку точнее искать саму по себе, случайную — по её наличию.
             let of = |r: &Row| matches!(&r.target, Target::Stat(i) if it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| pack.stat_at(f.off)).any(|st| part(st.en) && st.ids.split(' ').any(|x| i[0] == x)));
-            let parts: Vec<&Row> = rows.iter().filter(|r| r.sect != Sect::Total && of(r)).collect();
+            let parts: Vec<&Row> = rows.iter().filter(|r| r.sect != Sect::Total && r.kind != Kind::Rune && of(r)).collect();
             if parts.len() < 2 || parts.iter().any(|r| r.random) {
                 continue;
             }
-            let (lo, hi) = it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| (weigh(pack.stat_at(f.off).en), f)).fold((0.0, 0.0), |(a, b), (k, f)| (a + k * f.lo, b + k * f.hi));
+            let (lo, hi) = it.lines.iter().filter(|l| l.kind != Kind::Rune).filter_map(|l| l.found.as_ref()).map(|f| (weigh(pack.stat_at(f.off).en), f)).fold((0.0, 0.0), |(a, b), (k, f)| (a + k * f.lo, b + k * f.hi));
             roll = (hi - lo > 0.001).then_some(Roll { lo, hi });
         }
         let mut r = Row::new(Sect::Total, text, Target::Stat(vec![id.into()]));
         r.val = format!("{}{unit}", num(sum));
         r.value = Some(sum);
         r.roll = roll;
+        r.own = unique;
+        r.fixed = unique && it.detailed && roll.is_none();
         r.score = if unique { r.luck().map_or(-1.0, |x| x * 100.0) } else { score };
         rows.push(r);
         for l in it.lines.iter().filter_map(|l| l.found.as_ref()) {
             let st = pack.stat_at(l.off);
             if part(st.en) {
-                for r in rows.iter_mut().filter(|r| r.sect != Sect::Total) {
+                for r in rows.iter_mut().filter(|r| r.sect != Sect::Total && !(unique && r.kind == Kind::Rune)) {
                     if matches!(&r.target, Target::Stat(i) if st.ids.split(' ').any(|x| i[0] == x)) {
                         r.merged = true
                     }
@@ -613,11 +650,14 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     rows.sort_by_key(|r| r.sect); // порядок внутри части остаётся как в игре
 
+    if unique && it.corrupted {
+        rows.iter_mut().for_each(|r| r.shaken = r.own);
+    }
     let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
     p.pick(it);
-    // у уникальных пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
-    p.range(if unique { Preset::Exact } else { Preset::Quick });
+    // у уникальных и путевых камней пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
+    p.range(if unique || it.category == "Map" { Preset::Exact } else { Preset::Quick });
     p
 }
 
@@ -676,8 +716,8 @@ impl Plan {
         }
 
         if unique {
-            // все числа, которые у разных экземпляров разные: цена по одному имени — это цена худших
-            best = (0..self.rows.len()).filter(|i| self.rows[*i].varies()).collect();
+            // все её свойства, какими бы они ни выпали: цена по одному имени — это цена худших
+            best = (0..self.rows.len()).filter(|i| self.rows[*i].own && !self.rows[*i].merged && matches!(self.rows[*i].target, Target::Stat(_))).collect();
         }
 
         for (i, r) in self.rows.iter_mut().enumerate() {
@@ -685,6 +725,7 @@ impl Plan {
                 Target::Unknown => false,
                 Target::Base => narrow,
                 Target::Rarity => !unique,
+                // осквернённую вещь ищем среди всех: одних осквернённых бывает слишком мало (решение пользователя)
                 Target::Corrupted => !it.corrupted && it.category != "Map",
                 Target::Num(_, "ilvl") => it.rarity == Rarity::Normal && it.ilvl >= 80,
                 Target::Num(_, "rune_sockets") => it.sockets > 2,
@@ -692,6 +733,7 @@ impl Plan {
                 Target::Num(_, "gem_level") => it.gem_level >= 18,
                 Target::Num(_, "quality") => if it.is_gem { it.quality >= 20.0 } else { it.quality > 20.0 && plain },
                 Target::Num(_, "map_tier") => it.base_en.is_empty(),
+                Target::Num("map_filters", _) => true, // и шанс выпадения: Overwolf его тоже отмечает (PoE Overlay II 1.47.0)
                 Target::Num(..) => best.contains(&i),
                 Target::Stat(_) => best.contains(&i),
             };
@@ -711,7 +753,8 @@ impl Plan {
             match r.target {
                 // эти числа без запаса: гнёзда, уровни и качество либо есть, либо нет
                 Target::Num(_, "ilvl" | "rune_sockets" | "gem_sockets" | "gem_level" | "quality" | "lvl" | "map_tier") => {}
-                _ if r.sect == Sect::Skill => r.bound(0.0),
+                // у уникальной вещи умение своё, а уровень у экземпляров разный: он расширяется, как другие числа
+                _ if r.sect == Sect::Skill && !r.own => r.bound(0.0),
                 _ => r.bound(slack),
             }
         }
@@ -848,12 +891,23 @@ impl Plan {
             _ => {}
         }
         if self.category.is_some() && !unique && !it.is_gem {
-            // обычные, волшебные и редкие вещи сравнимы между собой, но не с уникальными
-            let r = if self.on(Target::Rarity) && it.rarity == Rarity::Rare { "rare" } else { "nonunique" };
+            // Отмеченная редкость строгая на всех ступенях мягкости: белая и синяя вещь это база для крафта, у неё своя цена.
+            // Если игрок снял отметку, подходит любая редкость, кроме уникальной.
+            let r = match it.rarity {
+                _ if !self.on(Target::Rarity) => "nonunique",
+                Rarity::Normal => "normal",
+                Rarity::Magic => "magic",
+                Rarity::Rare => "rare",
+                _ => "nonunique",
+            };
             put("type_filters", "rarity", json!({"option": r}));
             if !it.mirrored {
                 put("misc_filters", "mirrored", json!({"option": "false"}));
             }
+        }
+        if unique && self.name_en.is_none() {
+            // новая уникальная вещь, имени которой ещё нет в базе: ищем её по базе и свойствам, но среди уникальных
+            put("type_filters", "rarity", json!({"option": "unique"}));
         }
         if self.on(Target::Corrupted) {
             put("misc_filters", "corrupted", json!({"option": if self.corrupted { "true" } else { "false" }}));

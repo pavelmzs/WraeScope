@@ -23,3 +23,13 @@ pub fn rewards(pack: &crate::pack::Pack, m: &Market, list: &str) -> Vec<crate::s
     let lines: Vec<Vec<Word>> = list.split(';').enumerate().map(|(i, s)| vec![Word { text: s.into(), x: 0.0, y: 104.0 + i as f32 * 63.0, w: 100.0, h: 20.0 }]).collect();
     items(&Names::new(pack, m), &lines, 90.0..110.0)
 }
+
+/// DEMO_FAULT: hang — окно зависает, пока клавиши нажаты, crash — программа падает, panic — паника.
+pub fn fault() {
+    match std::env::var("DEMO_FAULT").as_deref() {
+        Ok("hang") => std::thread::sleep(std::time::Duration::from_secs(5)),
+        Ok("crash") => unsafe { std::ptr::write_volatile(std::ptr::without_provenance_mut::<u8>(16), 1) },
+        Ok("panic") => panic!("проверка"),
+        _ => {}
+    }
+}

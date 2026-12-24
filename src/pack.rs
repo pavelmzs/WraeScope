@@ -89,6 +89,19 @@ pub fn norm(s: &str) -> String {
     out
 }
 
+/// Где в Exiled Exchange 2 лучшая сторона числа не сходится со знаком сайта (проверено поиском на trade2).
+/// «Уменьшение» зарядов, охлаждения, шока и поджога сайт хранит с плюсом: больше значит лучше.
+/// «Уменьшение» отравления и шанса крита по вам хранит с минусом: меньше значит лучше.
+const SIDE: &[(&str, i8)] = &[
+    ("explicit.stat_1570770415", 1),
+    ("explicit.stat_644456512", 1),
+    ("explicit.stat_1478653032", 1),
+    ("explicit.stat_3801067695", 1),
+    ("explicit.stat_1269971728", 1),
+    ("explicit.stat_3301100256", -1),
+    ("explicit.stat_3923947492", -1),
+];
+
 impl Pack {
     pub fn load() -> Pack {
         let size = u32::from_le_bytes(PACKED[..4].try_into().unwrap()) as usize;
@@ -133,7 +146,11 @@ impl Pack {
     pub fn stat_at(&self, off: u32) -> Stat<'_> {
         let mut c = self.line(off).split('\t');
         let mut n = || c.next().unwrap_or("");
-        Stat { better: n().parse().unwrap_or(1), en: n(), ru: n(), ids: n() }
+        let mut st = Stat { better: n().parse().unwrap_or(1), en: n(), ru: n(), ids: n() };
+        if let Some(b) = SIDE.iter().find(|(id, _)| st.ids.split(' ').next() == Some(id)) {
+            st.better = b.1;
+        }
+        st
     }
 
     /// `text` уже должен пройти через norm().
