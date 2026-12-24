@@ -1423,13 +1423,13 @@ impl App {
             }
             if !leagues_only {
                 if crate::update::source().is_none() {
-                    let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, &HSTRING::from(concat!("Версия ", env!("CARGO_PKG_VERSION"))));
+                    let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, &HSTRING::from(format!("Версия {}", crate::update::named())));
                 } else if self.panel.fresh == Fresh::Busy {
                     let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, w!("Обновляю…"));
                 } else if let Some(r) = &self.release {
                     let _ = AppendMenuW(m, MF_STRING, 7, &HSTRING::from(format!("Обновить до {}", crate::update::show(r.version))));
                 } else {
-                    let _ = AppendMenuW(m, MF_STRING, 8, &HSTRING::from(concat!("Проверить обновления (сейчас ", env!("CARGO_PKG_VERSION"), ")")));
+                    let _ = AppendMenuW(m, MF_STRING, 8, &HSTRING::from(format!("Проверить обновления (сейчас {})", crate::update::named())));
                 }
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(m, MF_STRING, 1, w!("Проверить предмет из буфера"));
@@ -1746,7 +1746,7 @@ pub fn run() {
         }
         let was = upgrade::close_former();
         crash::watch();
-        log(concat!("запуск ", env!("CARGO_PKG_VERSION")));
+        log(&format!("запуск {}", crate::update::named()));
         input::release_leftover();
         if !was {
             log("PoE2 Overlay не закрылся, клавиша может быть занята");
@@ -1824,7 +1824,7 @@ pub fn run() {
             a.ask_affixes();
             a.ask_quotes();
         }
-        a.balloon(if updated { concat!("WraeScope обновлён до ", env!("CARGO_PKG_VERSION")) } else { "WraeScope запущен" }, &format!("Наведи курсор на предмет, книгу экспедиции или пустую клетку ритуала и нажми {}.", a.cfg.hotkey));
+        a.balloon(&if updated { format!("WraeScope обновлён до {}", crate::update::VERSION) } else { format!("WraeScope {} запущен", crate::update::named()) }, &format!("Наведи курсор на предмет, книгу экспедиции или пустую клетку ритуала и нажми {}.", a.cfg.hotkey));
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetTimer(Some(hwnd), T_GAME, 1000, None);
         SetTimer(Some(hwnd), T_UPDATE, 3000, None);
