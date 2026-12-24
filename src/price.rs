@@ -18,10 +18,6 @@ pub struct Market {
 /// Меньше стольких проданных штук — сделок мало.
 const THIN_SITE: f32 = 20.0;
 const THIN_HOUR: f64 = 5.0;
-/// Дешевле стольких сфер товар в этой валюте оценивается слишком грубо.
-const COARSE: f64 = 5.0;
-/// Какой доли от самой ходовой пары хватает валюте помельче.
-const FAIR: f64 = 0.2;
 
 #[derive(Deserialize)]
 struct SiteItem<'a> {
@@ -56,6 +52,24 @@ struct GggBody<'a> {
 const EX: &str = "Metadata/Items/Currency/CurrencyAddModToRare";
 const DIV: &str = "Metadata/Items/Currency/CurrencyModValues";
 const CHAOS: &str = "Metadata/Items/Currency/CurrencyRerollRare";
+
+/// Цена, по которой ушла средняя по счёту штука: так же считает сайт. Все сделки (штук, цена) учитываются сразу,
+/// главной пары валют нет, поэтому перевес в пару штук цену не меняет. Между соседними сделками цена плавная.
+fn typical(mut all: Vec<(f64, f64)>) -> f64 {
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let half = all.iter().map(|o| o.0).sum::<f64>() / 2.0;
+    let (mut passed, mut prev) = (0.0, None::<(f64, f64)>);
+    for (n, p) in all {
+        let middle = passed + n / 2.0;
+        if middle >= half {
+            let Some((m, l)) = prev else { return p };
+            return (l + (p.ln() - l) * (half - m) / (middle - m)).exp();
+        }
+        prev = Some((middle, p.ln()));
+        passed += n;
+    }
+    prev.map_or(0.0, |x| x.1.exp())
+}
 
 impl Market {
     fn finish(mut self) -> Result<Market, String> {
@@ -100,23 +114,19 @@ impl Market {
         let chaos = rate(CHAOS, EX).or_else(|| rate(CHAOS, DIV).map(|r| r * div)).unwrap_or(0.0);
         let core = [(EX, 1.0), (DIV, div), (CHAOS, chaos)];
         let worth = |x: &str| core.iter().find(|c| c.0 == x).map(|c| c.1).filter(|v| *v > 0.0);
-        // товар -> (продано штук, курс валюты, цена штуки)
-        let mut offers: std::collections::HashMap<&str, Vec<(f64, f64, f64)>> = Default::default();
+        // товар -> (продано штук, цена штуки)
+        let mut offers: std::collections::HashMap<&str, Vec<(f64, f64)>> = Default::default();
         for &(a, va, b, vb) in &pairs {
             for (what, n, by, paid) in [(a, va, b, vb), (b, vb, a, va)] {
                 if let (None, Some(w)) = (worth(what), worth(by)) {
-                    offers.entry(what).or_default().push((n, w, paid * w / n));
+                    offers.entry(what).or_default().push((n, paid * w / n));
                 }
             }
         }
-        // Верим паре, где продано больше штук. Но вещь дешевле нескольких сфер продают за них с переплатой:
-        // сферу не разделить. Тогда решает валюта помельче, если и за неё продают заметно.
-        let best = offers.iter().map(|(what, all)| {
-            let mut top = *all.iter().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
-            if top.2 < top.1 * COARSE {
-                top = all.iter().filter(|o| o.1 < top.1 && o.0 >= THIN_HOUR && o.0 >= top.0 * FAIR).min_by(|a, b| a.1.total_cmp(&b.1)).copied().unwrap_or(top);
-            }
-            (*what, if top.0 < THIN_HOUR { -top.2 } else { top.2 })
+        let best = offers.into_iter().map(|(what, all)| {
+            let sold: f64 = all.iter().map(|o| o.0).sum();
+            let p = typical(all);
+            (what, if sold < THIN_HOUR { -p } else { p })
         });
         let mut m = Market { league: league.into(), epoch, ..Default::default() };
         m.items = core.iter().map(|c| (c.0, c.1)).chain(best).filter_map(|(k, p)| Some((fnv(&norm(pack.meta_name(k)?)), p as f32))).collect();
