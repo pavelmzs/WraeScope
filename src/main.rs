@@ -12,6 +12,7 @@ mod parse;
 mod png;
 mod price;
 mod scan;
+mod tags;
 #[cfg(test)]
 mod tests;
 mod trade;

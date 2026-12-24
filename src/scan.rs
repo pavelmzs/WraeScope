@@ -427,6 +427,11 @@ pub fn zoom(g: &Gray, f: &Found, right: f32) -> Gray {
 }
 
 impl Found {
+    /// Место на распознанной картинке перевести в пиксели экрана.
+    pub fn stretch(&mut self, k: f32) {
+        (self.x, self.y, self.h) = (self.x * k, self.y * k, self.h * k);
+    }
+
     /// Строка прочитана верно: предмет из базы или понятная общая награда. По этому выбирается язык.
     pub fn clear(&self) -> bool {
         !self.en.is_empty() || general(&self.name)

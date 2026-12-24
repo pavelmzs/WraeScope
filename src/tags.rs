@@ -1,0 +1,84 @@
+//! Цены прямо на наградах: что и где написать. Рисует их `win/marks.rs`.
+
+use crate::price::Market;
+use crate::scan::{self, Found};
+use crate::uniq::Reward;
+
+/// Плашка: одна строка или две, когда диапазон в одну не помещается.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tag {
+    /// Прямоугольник награды в пикселях экрана: x, y, ширина, высота.
+    pub on: (f32, f32, f32, f32),
+    /// Число и код валюты; у «?» валюты нет.
+    pub lines: Vec<(String, &'static str)>,
+    /// Самая ценная из показанных.
+    pub best: bool,
+}
+
+/// Число покороче: на плашке места на четыре-пять знаков.
+fn brief(v: f32) -> String {
+    let s = match v {
+        v if v >= 9_950.0 => return format!("{:.0}к", v / 1000.0),
+        v if v >= 999.5 => format!("{:.1}к", v / 1000.0),
+        v if v >= 9.95 => return format!("{v:.0}"),
+        v if v >= 0.995 => format!("{v:.1}"),
+        v if v >= 0.01 => format!("{v:.2}"),
+        _ => return "<0,01".into(),
+    };
+    // «5,0» — это «5», а «0,05» так и остаётся
+    s.trim_end_matches('к').trim_end_matches('0').trim_end_matches('.').replace('.', ",") + if s.ends_with('к') { "к" } else { "" }
+}
+
+fn coin(ex: f32, divine: f32) -> (String, &'static str) {
+    if divine > 0.0 && ex >= divine * 0.95 { (brief(ex / divine), "div") } else { (brief(ex), "ex") }
+}
+
+/// Сетка ритуала: `at` — её левый верхний угол на экране и сторона клетки.
+/// Вопрос стоит там, где значок не узнан или похож на несколько вещей сразу: общая цена обманула бы.
+pub fn ritual(list: &[Reward], strange: &[(usize, usize)], market: &Market, at: (f32, f32, f32)) -> Vec<Tag> {
+    let place = |(c, r, w, h): (usize, usize, usize, usize)| (at.0 + c as f32 * at.2, at.1 + r as f32 * at.2, w as f32 * at.2, h as f32 * at.2);
+    let ask = || vec![("?".to_string(), "")];
+    let mut out: Vec<Tag> = list
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let known = r.guesses.iter().any(|g| g.price.is_some());
+            let lines = match &r.guesses[..] {
+                [g] => match g.price {
+                    Some((low, high)) if high > low * 1.05 => {
+                        let (a, b) = (coin(low, market.divine), coin(high, market.divine));
+                        // «31–900» в одной валюте — одна строка, иначе две
+                        match a.1 == b.1 {
+                            _ if a == b => vec![a],
+                            true if a.0.chars().count() + b.0.chars().count() <= 3 * r.at.2 + 2 => vec![(format!("{}–{}", a.0, b.0), a.1)],
+                            _ => vec![a, (format!("–{}", b.0), b.1)],
+                        }
+                    }
+                    Some((p, _)) => {
+                        let (v, u) = coin(p, market.divine);
+                        vec![(if r.draft { format!("{v}+") } else { v }, u)]
+                    }
+                    None => ask(),
+                },
+                _ => ask(),
+            };
+            Tag { on: place(r.at), lines, best: i == 0 && known }
+        })
+        .collect();
+    out.extend(strange.iter().map(|&(c, r)| Tag { on: place((c, r, 1, 1)), lines: ask(), best: false }));
+    out
+}
+
+/// Строки книги, прочитанные последними. `book` — место книги на экране: x, y, ширина.
+/// `top` — цена самой выгодной строки списка: она могла остаться в прокрученной части книги.
+pub fn book(found: &[Found], market: &Market, top: Option<f32>, book: (f32, f32, f32)) -> Vec<Tag> {
+    scan::price(market, found)
+        .iter()
+        .filter_map(|p| {
+            let total = p.total()?;
+            let (v, u) = coin(total, market.divine);
+            let v = if p.found.unsure { format!("{v}+") } else { v };
+            Some(Tag { on: (book.0, book.1 + p.found.y, book.2, p.found.h), lines: vec![(v, u)], best: top.is_some_and(|t| total >= t * 0.999) })
+        })
+        .collect()
+}

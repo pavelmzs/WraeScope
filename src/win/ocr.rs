@@ -101,6 +101,7 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
     }
     let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
     let g = scan::prepare(&shot.px, shot.w, shot.h, max);
+    let shrink = shot.w as f32 / g.w as f32;
     drop(shot);
     let names = Names::new(pack, market);
     let last = LAST.load(Ordering::Relaxed);
@@ -139,6 +140,7 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
             break;
         }
     }
+    best.iter_mut().for_each(|f| f.stretch(shrink));
     match why {
         Some(e) if best.is_empty() => Err(format!("Windows не смогла прочитать экран: {e}")),
         _ => Ok(best),

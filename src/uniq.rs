@@ -175,6 +175,8 @@ pub struct Guess {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reward {
     pub place: String,
+    /// Клетки: столбец, строка, ширина, высота.
+    pub at: (usize, usize, usize, usize),
     /// Обычно одна вещь. Несколько — значки неотличимы, и у каждой своя цена: общая ничего бы не значила.
     pub guesses: Vec<Guess>,
     pub varied: bool,
@@ -199,7 +201,7 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
         .iter()
         .filter(|s| !s.names.is_empty())
         .map(|s| {
-            let mut r = Reward { place: s.place(), guesses: vec![], varied: false, draft: false, thin: false, days: 0 };
+            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, thin: false, days: 0 };
             for n in &s.names {
                 let unique = pack.item(Ns::Unique, n);
                 let name = unique.or_else(|| pack.item(Ns::Item, n)).map_or(n.as_str(), |e| e.ru).to_string();

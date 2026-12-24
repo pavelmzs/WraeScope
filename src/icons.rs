@@ -30,6 +30,11 @@ const SOCKET: f32 = 0.42;
 /// Оттенок слабее этого — значок серый.
 const GREY: f32 = 0.2;
 
+/// По одной верхней части узнаём строже.
+const SURE_TOP: f32 = 0.8;
+/// Доля высоты значка, которую не закрывает чужая цена.
+const PLATE: f32 = 0.62;
+
 struct Icon {
     en: String,
     w: usize,
@@ -68,6 +73,9 @@ pub struct Grid {
 pub struct Seen {
     pub col: usize,
     pub row: usize,
+    /// Сколько клеток занимает.
+    pub w: usize,
+    pub h: usize,
     /// Английские названия. Несколько — значки неотличимы; пусто — вещь незнакома.
     pub names: Vec<String>,
 }
@@ -302,7 +310,7 @@ impl Icons {
         let mut hits: Vec<(f32, usize, usize, usize, usize, Vec<usize>)> = vec![];
         for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
             for &(w, h) in sizes.iter().filter(|s| fits(&free, c, r, s.0, s.1)) {
-                if let Some((score, who)) = self.best(&lum, &g, c, r, w, h) {
+                if let Some((score, who)) = self.best(&lum, &g, c, r, w, h, false) {
                     hits.push((score, c, r, w, h, who));
                 }
             }
@@ -318,7 +326,17 @@ impl Icons {
             if who.len() > MANY {
                 who.clear();
             }
-            out.push(Seen { col: c, row: r, names: who.iter().map(|&i| self.list[i].en.clone()).collect() });
+            out.push(Seen { col: c, row: r, w, h, names: who.iter().map(|&i| self.list[i].en.clone()).collect() });
+        }
+        // другой оверлей мог закрыть низ значка своей ценой: смотрим на верх, но верим только одному названию
+        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
+            if !free[c][r] {
+                continue;
+            }
+            if let Some((_, who)) = self.best(&lum, &g, c, r, 1, 1, true).filter(|x| x.1.len() == 1) {
+                free[c][r] = false;
+                out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![self.list[who[0]].en.clone()] });
+            }
         }
         // занятые клетки, которые остались: соседние считаем одной незнакомой вещью
         for r in 0..ROWS {
@@ -330,7 +348,7 @@ impl Icons {
                             todo.extend([(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]);
                         }
                     }
-                    out.push(Seen { col: c, row: r, names: vec![] });
+                    out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![] });
                 }
             }
         }
@@ -339,9 +357,10 @@ impl Icons {
     }
 
     /// Самый похожий значок такого размера и все, кто от него почти не отличается.
-    fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize) -> Option<(f32, Vec<usize>)> {
+    #[allow(clippy::too_many_arguments)]
+    fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize, hidden: bool) -> Option<(f32, Vec<usize>)> {
         let n = self.list.iter().find(|i| (i.w, i.h) == (w, h))?.n;
-        let covers = covers(w, h, n);
+        let covers = if hidden { vec![(0..w * n * h * n).map(|i| ((i / (w * n)) as f32 <= (h * n) as f32 * PLATE) as u8 as f32).collect()] } else { covers(w, h, n) };
         let score = |i: &Icon, p: &[f32]| covers.iter().map(|seen| i.score(p, seen)).fold(-1.0, f32::max);
         let p = patch(lum, g, c, r, w, h, n, (0.0, 0.0));
         let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (score(i, &p), k)).collect();
@@ -361,7 +380,7 @@ impl Icons {
         let drawn: Vec<f32> = first.lum.iter().zip(&first.mask).map(|(l, m)| l * m).collect();
         let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &covers[0]) > TWIN;
         let who: Vec<usize> = v.iter().filter(|x| x.0 > top - NEAR || x.0 > top - 0.2 && twin(&self.list[x.1])).map(|x| x.1).collect();
-        (top >= SURE).then_some((top, who))
+        (top >= if hidden { SURE_TOP } else { SURE }).then_some((top, who))
     }
 
     /// Близнецы в одну клетку отличаются только искрами. Рисуем каждый так, как его нарисовала бы игра, цветным и серым,
