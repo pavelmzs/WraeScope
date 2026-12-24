@@ -354,6 +354,7 @@ impl Panel {
         }
         if let Some(list) = self.scan.clone().filter(|l| !l.is_empty()) {
             y = scan_rows(c, &list, market, x0, y, width);
+            y = self.hunt_button(c, x0, y, width);
         }
         if let Some(list) = self.ritual.take() {
             y = ritual_rows(c, &list, &self.strange, market, x0, y, width);
@@ -637,7 +638,7 @@ impl Panel {
         y + 38.0 + 8.0
     }
 
-    /// Кнопка под наградами ритуала. Нет вещей без цены — нет и кнопки.
+    /// Кнопка под наградами ритуала или книги экспедиции. Нет вещей без цены — нет и кнопки.
     fn hunt_button(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32) -> f32 {
         let left = self.wait();
         let busy = matches!(self.hunt, Hunt::Site | Hunt::Trade(..));
@@ -963,7 +964,10 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
         let r = Rect::new(x0 + 10.0, y, width - 20.0, h);
         c.fill(r, 6.0, if top { Color(0xE0AE4F, 0.2) } else { CARD });
         let name = if f.count > 1 { format!("{}× {}", f.count, f.name) } else { f.name.clone() };
-        c.text(&name, if top { F_BOLD } else { F_ROW }, Rect::new(left + 4.0, y, r.w - 118.0, 26.0), Align::Left, false, if p.each.is_some() { TEXT } else { DIM });
+        // «Уровень умения 20: Кольцо морозного пламени» обычным шрифтом не помещается
+        let (room, usual) = (r.w - 100.0, if top { F_BOLD } else { F_ROW });
+        let f_name = if c.measure(&name, usual, 900.0, false).0 > room { F_SMALL } else { usual };
+        c.text(&name, f_name, Rect::new(left + 4.0, y, room, 26.0), Align::Left, false, if p.each.is_some() { TEXT } else { DIM });
         if !notes.is_empty() {
             let col = if p.thin || f.unsure { BAD } else { DIM };
             c.text(&notes.join("  ·  "), F_SMALL, Rect::new(left + 4.0, y + 21.0, r.w - 20.0, 16.0), Align::Left, false, col);
@@ -977,12 +981,16 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
                 c.text(coin::short(u), F_SMALL, Rect::new(right - 30.0, y, 28.0, 26.0), Align::Left, false, GOLD);
             }
         } else {
-            c.text(if m.len() == 0 { "жду цены" } else { "нет цены" }, F_SMALL, Rect::new(right - 84.0, y, 80.0, 26.0), Align::Right, false, FAINT);
+            c.text(if p.unsold { "не продают" } else if m.len() == 0 { "жду цены" } else { "нет цены" }, F_SMALL, Rect::new(right - 84.0, y, 80.0, 26.0), Align::Right, false, FAINT);
         }
         y += h + 4.0;
     }
     let when = if m.len() == 0 { "Цены биржи ещё не загружены".to_string() } else { format!("Цены биржи за {}. Прокрутил книгу — нажми клавишу ещё раз", clock(m.epoch)) };
     c.text(&when, F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, FAINT);
+    if list.iter().any(|p| p.lots) {
+        y += 16.0;
+        c.text("Умения и уникальные вещи: цена по самым дешёвым лотам trade2", F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, FAINT);
+    }
     y + 22.0
 }
 

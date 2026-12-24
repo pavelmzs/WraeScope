@@ -164,6 +164,25 @@ pub fn unknown(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u
     out
 }
 
+/// Камень умения в базе цен: «Repulsion (Level 20)» или «Concussive Runes (Support)» -> имя на trade2 и уровень.
+/// Неогранённые камни — товары биржи, хотя уровень в названии есть и у них.
+pub fn gem(name: &str) -> Option<(&str, Option<u32>)> {
+    if let Some(n) = name.strip_suffix(" (Support)") {
+        return Some((n, None));
+    }
+    let (n, level) = name.strip_suffix(')')?.split_once(" (Level ")?;
+    (!n.starts_with("Uncut ")).then_some((n, Some(level.parse().ok()?)))
+}
+
+/// Награды книги экспедиции, о цене которых не известно ничего: умения и уникальные вещи.
+pub fn unpriced_book(pack: &Pack, list: &[crate::scan::Priced]) -> Vec<String> {
+    let ask = |n: &str| gem(n).is_some() || pack.item(Ns::Unique, n).is_some();
+    let mut out: Vec<String> = list.iter().filter(|p| p.each.is_none() && !p.unsold && ask(&p.found.en)).map(|p| p.found.en.clone()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Уникальные вещи на экране, о цене которых не известно ничего: их ищет кнопка «Найти цены».
 pub fn unpriced(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u64) -> Vec<String> {
     let mut out: Vec<String> = seen.iter().flat_map(|s| &s.names).filter(|n| pack.item(Ns::Unique, n).is_some() && quotes.get(league, n, now).is_none()).cloned().collect();

@@ -699,11 +699,11 @@ fn screen_list_keeps_the_order() {
         line("Warding Rune of Courage", 100.0, 300.0),
         line("Mageblood", 100.0, 340.0),
     ];
-    let v = scan::price(&m, &scan::items(&names, &lines, 480.0..520.0));
+    let v = scan::price(&m, &scan::items(&names, &lines, 480.0..520.0), |_| None);
     let got: Vec<(&str, u32)> = v.iter().map(|x| (x.found.en.as_str(), x.found.count)).collect();
-    assert_eq!(got, [("Chaos Orb", 3), ("Divine Orb", 2), ("Perfect Flux", 1), ("Verisium", 1250), ("Warding Rune of Courage", 1), ("Mageblood", 1)]);
-    assert_eq!((scan::best(&v), scan::best(&v[5..])), (Some(2), None));
-    assert!(v[4].thin && !v[0].thin && v[5].each.is_none());
+    assert_eq!(got, [("Chaos Orb", 3), ("Divine Orb", 2), ("Perfect Flux", 1), ("Verisium", 1250), ("Fireball (Level 20)", 1), ("Warding Rune of Courage", 1), ("Mageblood", 1)]);
+    assert_eq!((scan::best(&v), scan::best(&v[6..])), (Some(2), None));
+    assert!(v[5].thin && !v[0].thin && v[4].each.is_none() && v[6].each.is_none());
     // и после записи в файл цена остаётся ценой, а пометка пометкой
     let c = Market::from_bytes(&m.to_bytes()).unwrap();
     assert!(c.thin("Warding Rune of Courage") && c.get("Warding Rune of Courage") == Some(300.0));
@@ -791,7 +791,7 @@ fn book_rows_without_price() {
     let page = |l: &[Vec<Word>]| scan::items(&names, l, 480.0..520.0);
     let a = page(&[line("Рунотворческие комбинации", 100.0, 0.0), line("Уникальный шлем", 352.0, 50.0), line("Сфера хаоса (1)", 350.0, 100.0)]);
     let b = page(&[line("Сфера хаоса (1)", 350.0, 50.0), line("Divine Orb (1)", 360.0, 100.0)]);
-    let v = scan::price(&m, &scan::merge(a, b));
+    let v = scan::price(&m, &scan::merge(a, b, true), |_| None);
     let got: Vec<&str> = v.iter().map(|x| x.found.name.as_str()).collect();
     assert_eq!(got, ["Уникальный шлем", "Сфера хаоса", "Divine Orb"]);
     assert!(v[0].each.is_none() && scan::best(&v) == Some(2));
@@ -805,16 +805,142 @@ fn book_scrolls_in_order() {
     let page = |rows: &[&str]| scan::items(&names, &rows.iter().enumerate().map(|(i, s)| line(s, 0.0, i as f32 * 50.0)).collect::<Vec<_>>(), 480.0..520.0);
     let show = |v: Vec<scan::Found>| v.iter().map(|f| format!("{}{}", f.count, &f.en[..1])).collect::<Vec<_>>().join(" ");
     let (chaos, divine, flux, iron) = ("Chaos Orb (3)", "Divine Orb (1)", "Perfect Flux (2)", "Iron Rune (1)");
-    assert_eq!(show(scan::merge(page(&[chaos, divine, flux]), page(&[flux, iron]))), "3C 1D 2P 1I");
-    assert_eq!(show(scan::merge(page(&[flux, iron]), page(&[chaos, divine, flux]))), "3C 1D 2P 1I");
-    assert_eq!(show(scan::merge(page(&[chaos, flux, chaos]), page(&[chaos, flux, chaos]))), "3C 2P 3C");
-    assert_eq!(show(scan::merge(page(&[chaos, divine]), page(&[flux, iron]))), "3C 1D 2P 1I");
+    assert_eq!(show(scan::merge(page(&[chaos, divine, flux]), page(&[flux, iron]), true)), "3C 1D 2P 1I");
+    assert_eq!(show(scan::merge(page(&[flux, iron]), page(&[chaos, divine, flux]), true)), "3C 1D 2P 1I");
+    assert_eq!(show(scan::merge(page(&[chaos, flux, chaos]), page(&[chaos, flux, chaos]), true)), "3C 2P 3C");
+    assert_eq!(show(scan::merge(page(&[chaos, divine]), page(&[flux, iron]), true)), "2P 1I");
     // то же название с другим количеством — другая строка, а неразобранное количество уточняется
-    assert_eq!(show(scan::merge(page(&[chaos, divine]), page(&[divine, "Chaos Orb (2)"]))), "3C 1D 2C");
+    assert_eq!(show(scan::merge(page(&[chaos, divine]), page(&[divine, "Chaos Orb (2)"]), true)), "3C 1D 2C");
     let mut bad = page(&["Chaos Orb", divine]);
     scan::doubt(&mut bad, &m);
     assert!(bad[0].unsure && !bad[1].unsure);
-    assert_eq!(show(scan::merge(bad, page(&[chaos, divine]))), "3C 1D");
+    assert_eq!(show(scan::merge(bad, page(&[chaos, divine]), true)), "3C 1D");
+}
+
+/// Панель закреплена, а книга открыта уже другая: прежние строки к ней не добавляются (24.12.2026, было 13 строк вместо 6).
+#[test]
+fn another_book_starts_a_new_list() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let page = |rows: &[&str]| scan::items(&names, &rows.iter().enumerate().map(|(i, s)| line(s, 0.0, i as f32 * 50.0)).collect::<Vec<_>>(), 0.0..900.0);
+    let (alch, chaos, two, alloy, kings, one) = ("Сфера алхимии (1)", "Сфера хаоса (1)", "Сфера возвышения (2)", "Рунный сплав (1)", "Сфера царей (1)", "Сфера возвышения (1)");
+    let before = page(&["Сфера отмены (1)", "Большая руна железа (1)", alch, "Веризий (40)", chaos, "Руна железа (1)", one]);
+    let now = page(&[alch, chaos, two, alloy, kings, one]);
+    assert_eq!((before.len(), now.len()), (7, 6));
+    for bar in [false, true] {
+        assert_eq!(scan::merge(before.clone(), now.clone(), bar), now);
+        assert_eq!(scan::merge(now.clone(), before.clone(), bar), before);
+    }
+    // короткая книга, все строки которой случайно были и в прежней
+    let small = page(&[alch, chaos]);
+    assert_eq!(scan::merge(now.clone(), small.clone(), false), small);
+    // а это прокрутка: общие строки подряд, новые с одной стороны; одну строку закрыл чат
+    let next = page(&[two, alloy, one, "Веризий (40)", "Руна железа (1)"]);
+    assert_eq!(scan::merge(now.clone(), next, true).len(), 8);
+    // вернулись к началу книги — список остаётся полным
+    assert_eq!(scan::merge(now.clone(), page(&[alch, chaos, two]), true).len(), 6);
+}
+
+/// Полоса прокрутки на настоящих снимках: у длинной книги она есть, у короткой нет.
+#[test]
+fn book_scroll_bar() {
+    let see = |d: &[u8]| {
+        let i = crate::png::decode(d).unwrap();
+        let (w, h) = (1920, 1080);
+        let mut px = vec![0u8; w * h * 4];
+        for (y, row) in i.px.chunks_exact(i.w as usize * 4).enumerate() {
+            px[(y * w + 540) * 4..][..row.len()].copy_from_slice(row);
+        }
+        scan::bar(&px, w, h)
+    };
+    assert!(see(include_bytes!("shots/book_bar.png")));
+    assert!(!see(include_bytes!("shots/book_no_bar.png")));
+}
+
+/// Умения и камни поддержки, испорченное первое слово, груда веризия.
+#[test]
+fn book_reads_skills() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let one = |s: &str| {
+        let w = line(s, 0.0, 0.0);
+        let right = w.last().map_or(0.0, |w| w.x + w.w);
+        scan::items(&names, &[w], right - 1.0..right + 1.0).first().map(|f| (f.en.clone(), f.name.clone())).unwrap_or_default()
+    };
+    let is = |s: &str, en: &str, name: &str| assert_eq!(one(s), (en.into(), name.into()), "{s}");
+    is("4) Уровень умения 20: Взрывная агония", "Detonate Living (Level 20)", "Уровень умения 20: Взрывная агония");
+    is("4)Уровень умения 20: Взрывная агония", "Detonate Living (Level 20)", "Уровень умения 20: Взрывная агония");
+    is("Уровень умения 20: Кольцо морозного пламени", "Frostflame Nova (Level 20)", "Уровень умения 20: Кольцо морозного пламени");
+    is("® Уровенъ умения 2О: Отталкиванис", "Repulsion (Level 20)", "Уровень умения 20: Отталкивание");
+    is("Уровень умения 20 : Вечный марш", "Eternal March (Level 20)", "Уровень умения 20: Вечный марш");
+    is("Skill Level 19: Conductive Runes", "Conductive Runes (Level 19)", "Skill Level 19: Conductive Runes");
+    is("4) Уровень умения 20: Ыыыыы ъъъъ", "", "Уровень умения 20: Ыыыыы ъъъъ");
+    is("Поддержка: Сотрясающие руны", "Concussive Runes (Support)", "Поддержка: Сотрясающие руны");
+    is("Поддер*****Сотрясающие руны", "Concussive Runes (Support)", "Поддержка: Сотрясающие руны");
+    is("бро просто он *****бол Сотрясающие руны", "Concussive Runes (Support)", "Поддержка: Сотрясающие руны");
+    is("Миал руна барьера (1)", "Lesser Ward Rune", "Малая руна барьера");
+    is("Груда веризия", "Verisium Pile", "Груда веризия");
+    assert_eq!(one("Uncut Skill Gem (Level 20)").0, "Uncut Skill Gem (Level 20)");
+    // каждое умение находит само себя, на обоих языках
+    for e in p.entries().filter(|e| e.ns == Ns::Gem && !e.category.starts_with("Uncut") && !e.category.starts_with("Support")) {
+        for (head, s) in [("Skill Level", e.en), ("Уровень умения", e.ru)] {
+            assert_eq!(one(&format!("{head} 20: {s}")).0, format!("{} (Level 20)", e.en));
+        }
+    }
+}
+
+/// Цена умения берётся из базы цен по лотам, а чего там нет, ищет кнопка.
+#[test]
+fn book_prices_skills() {
+    use crate::uniq::{gem, unpriced_book, Quote};
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let rows = ["Уровень умения 20: Отталкивание", "Уровень умения 20: Вечный марш", "Уровень умения 20: Скайфолл", "Поддержка: Сотрясающие руны", "Груда веризия", "Сфера хаоса (3)", "Uncut Skill Gem (Level 20) (1)"];
+    let found = scan::items(&names, &rows.iter().enumerate().map(|(i, s)| line(s, 0.0, i as f32 * 50.0)).collect::<Vec<_>>(), 0.0..900.0);
+    let v = scan::price(&m, &found, |n| match n {
+        "Repulsion (Level 20)" => Some(Quote { low: 50.0, high: 50.0, ..Default::default() }),
+        "Eternal March (Level 20)" => Some(Quote::default()),
+        _ => None,
+    });
+    let got: Vec<_> = v.iter().map(|x| (x.total(), x.lots, x.unsold)).collect();
+    assert_eq!(got, [(Some(50.0), true, false), (None, false, true), (None, false, false), (None, false, false), (None, false, true), (Some(36.0), false, false), (Some(90.0), false, false)]);
+    assert_eq!(scan::best(&v), Some(6));
+    assert_eq!(unpriced_book(&p, &v), ["Concussive Runes (Support)"]);
+    assert_eq!((gem("Repulsion (Level 20)"), gem("Concussive Runes (Support)")), (Some(("Repulsion", Some(20))), Some(("Concussive Runes", None))));
+    assert_eq!((gem("Uncut Skill Gem (Level 20)"), gem("Mageblood")), (None, None));
+}
+
+/// Настоящий снимок книги, прочитанный программой tesseract вместо Windows: BOOK_SHOT=файл BGRA, BOOK_W=ширина.
+/// cargo test book_shot -- --ignored --nocapture
+#[test]
+#[ignore]
+fn book_shot() {
+    let px = std::fs::read(std::env::var("BOOK_SHOT").unwrap()).unwrap();
+    let w: usize = std::env::var("BOOK_W").unwrap().parse().unwrap();
+    let h = px.len() / 4 / w;
+    let k = |v: f32| (h as f32 * v) as usize;
+    let (x0, x1, y0, y1) = (k(0.045), k(0.502), k(0.08), k(0.68));
+    let part: Vec<u8> = (y0..y1).flat_map(|y| &px[(y * w + x0) * 4..(y * w + x1) * 4]).copied().collect();
+    let g = scan::prepare(&part, x1 - x0, y1 - y0, 10000);
+    let read = |g: &scan::Gray| {
+        use std::io::Write;
+        let mut c = std::process::Command::new("tesseract").args(["-", "-", "-l", "rus", "--psm", "11", "tsv"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let mut d = format!("P5 {} {} 255\n", g.w, g.h).into_bytes();
+        d.extend(&g.px);
+        c.stdin.take().unwrap().write_all(&d).unwrap();
+        let out = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
+        let mut lines: std::collections::BTreeMap<Vec<u32>, Vec<Word>> = Default::default();
+        for c in out.lines().skip(1).map(|l| l.split('\t').collect::<Vec<_>>()).filter(|c| c.len() == 12 && c[0] == "5" && !c[11].trim().is_empty()) {
+            let n = |i: usize| c[i].parse::<f32>().unwrap();
+            lines.entry((2..5).map(|i| n(i) as u32).collect()).or_default().push(Word { text: c[11].into(), x: n(6), y: n(7), w: n(8), h: n(9) });
+        }
+        lines.into_values().collect::<Vec<_>>()
+    };
+    let (p, m) = (Pack::load(), rates());
+    println!("полоса прокрутки: {}", scan::bar(&px, w, h));
+    for f in scan::page(&Names::new(&p, &m), &m, &g, 0.96..1.01, &read(&g), read, |s| println!("{s}")) {
+        println!("{:4.0} {}x {} [{}]", f.y, f.count, f.name, f.en);
+    }
 }
 
 /// «(3)» отдельно от названия: в другой строке, далеко справа или с буквой вместо цифры.
@@ -1956,11 +2082,11 @@ mod tags {
     fn book_marks_the_best_row() {
         let row = |en: &str, count, y, unsure| Found { en: en.into(), name: en.into(), count, unsure, counted: !unsure, x: 0.0, y, h: 20.0 };
         let rows = [row("Artificer's Orb", 2, 100.0, false), row("Vaal Orb", 3, 150.0, false), row("", 1, 200.0, false), row("Vaal Orb", 1, 250.0, true)];
-        let list = price(&market(), &rows);
-        let t = book(&rows, &market(), best(&list).and_then(|i| list[i].total()), (65.0, 115.0, 650.0));
+        let list = price(&market(), &rows, |_| None);
+        let t = book(&list, &market(), best(&list).and_then(|i| list[i].total()), (65.0, 115.0, 650.0));
         assert_eq!(t.iter().map(|t| (t.lines[0].0.as_str(), t.on.1, t.best)).collect::<Vec<_>>(), [("0,58", 215.0, false), ("12", 265.0, true), ("4,1+", 365.0, false)]);
         // самая выгодная строка осталась выше, в прокрученной части: ложно никого не выделяем
-        assert!(book(&rows, &market(), Some(50.0), (0.0, 0.0, 1.0)).iter().all(|t| !t.best));
+        assert!(book(&list, &market(), Some(50.0), (0.0, 0.0, 1.0)).iter().all(|t| !t.best));
     }
 }
 
