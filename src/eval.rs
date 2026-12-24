@@ -316,16 +316,16 @@ pub fn tidy(s: &str) -> String {
 }
 
 /// Сумма сопротивлений стихиям важна настолько, насколько рынок ценит сами сопротивления.
-fn res_score(class: Option<&Class>, sum: f32) -> f32 {
+fn res_score(class: Option<&Class>, name: Option<&str>, sum: f32) -> f32 {
     const RES: [&str; 3] = ["stat_3372524247", "stat_4220027924", "stat_1671376347"];
-    let w = RES.iter().map(|id| importance(class, id, "#% to Fire Resistance").0).sum::<f32>() / 3.0;
+    let w = RES.iter().map(|id| importance(class, name, id, "#% to Fire Resistance").0).sum::<f32>() / 3.0;
     ((w + 0.12) * (sum / 75.0).sqrt().clamp(0.35, 1.25) * 100.0).clamp(15.0, 92.0)
 }
 
 /// Сумма характеристик: 60 — хорошее число для одной вещи.
-fn attr_score(class: Option<&Class>, sum: f32) -> f32 {
+fn attr_score(class: Option<&Class>, name: Option<&str>, sum: f32) -> f32 {
     const ATTR: [&str; 3] = ["stat_4080418644", "stat_3261801346", "stat_328541901"];
-    let w = ATTR.iter().map(|id| importance(class, id, "# to Strength").0).sum::<f32>() / 3.0;
+    let w = ATTR.iter().map(|id| importance(class, name, id, "# to Strength").0).sum::<f32>() / 3.0;
     (w * (sum / 60.0).sqrt().clamp(0.35, 1.25) * 100.0).clamp(15.0, 85.0)
 }
 
@@ -516,7 +516,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             tiers.iter().position(|r| v >= r.0 - 0.01).map(|p| p as u32 + 1)
         });
         // Важность задаёт рынок, тир её только немного поправляет.
-        let (w, lift) = if l.kind.is_affix() { importance(class, &ids[0], st.en) } else { (importance(None, &ids[0], st.en).0, None) };
+        let (w, lift) = if l.kind.is_affix() { importance(class, category, &ids[0], st.en) } else { (importance(None, category, &ids[0], st.en).0, None) };
         let q = match (tier, count) {
             (Some(t), n) if n > 1 => 1.0 - (t.min(n) - 1) as f32 / (n - 1) as f32,
             (Some(1), _) => 1.0,
@@ -560,8 +560,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     let totals: [(f32, fn(&str) -> bool, String, &str, &str, f32); 2] = [
         // «огонь и хаос» остаётся отдельно: хаос в сумму стихий не входит
-        (res_sum, |en| ele_res(en) > 0.0 && !en.contains("Chaos"), t("Сумма сопротивлений стихиям:", "Total elemental resistance:"), "pseudo.pseudo_total_elemental_resistance", "%", res_score(class, res_sum)),
-        (attr_sum, |en| attribute(en) > 0.0, t("Сумма характеристик:", "Total attributes:"), "pseudo.pseudo_total_attributes", "", attr_score(class, attr_sum)),
+        (res_sum, |en| ele_res(en) > 0.0 && !en.contains("Chaos"), t("Сумма сопротивлений стихиям:", "Total elemental resistance:"), "pseudo.pseudo_total_elemental_resistance", "%", res_score(class, category, res_sum)),
+        (attr_sum, |en| attribute(en) > 0.0, t("Сумма характеристик:", "Total attributes:"), "pseudo.pseudo_total_attributes", "", attr_score(class, category, attr_sum)),
     ];
     for (sum, part, text, id, unit, score) in totals {
         if unique || sum <= 0.0 {

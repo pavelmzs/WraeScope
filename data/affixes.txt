@@ -1,0 +1,133 @@
+# Важность аффиксов до того, как известен рынок. Данные рынка (src/meta.rs) потом двигают эти числа.
+#
+# [классы]  — к каким вещам относятся строки ниже, имена как на trade2; [*] — ко всем, armour.* — ко всей броне.
+#             Строка для точного класса сильнее строки для группы, а та сильнее строки для всех.
+# число     — важность от 0 до 100. Дальше текст свойства, как его пишет trade2 по-английски.
+#             80 — отмечается всегда; 68 — отмечается, кроме самых слабых тиров; 60 — только хорошие тиры;
+#             50 — только лучший тир; 45 и меньше — само не отмечается.
+# Чего здесь нет: уровни умений (86) и особые эффекты (80) программа узнаёт сама, остальное считается за 45.
+
+[*]
+68 #% increased Critical Hit Chance
+68 #% increased Critical Damage Bonus
+68 #% increased Critical Hit Chance for Attacks
+68 #% increased Critical Damage Bonus for Attack Damage
+68 #% increased Critical Hit Chance for Spells
+68 #% increased Critical Spell Damage Bonus
+70 #% to Critical Hit Chance
+68 #% to Critical Damage Bonus
+68 #% increased Attack Speed
+68 #% increased Cast Speed
+80 #% increased Movement Speed
+66 # to maximum Life
+70 #% increased maximum Life
+62 # to maximum Energy Shield
+64 #% increased maximum Energy Shield
+47 # to maximum Mana
+60 #% increased maximum Mana
+74 # to Spirit
+74 #% increased Spirit
+66 #% increased Rarity of Items found
+64 #% to Chaos Resistance
+56 #% to Fire and Chaos Resistances
+56 #% to Cold and Chaos Resistances
+56 #% to Lightning and Chaos Resistances
+50 #% to Fire Resistance
+50 #% to Cold Resistance
+50 #% to Lightning Resistance
+60 #% to all Elemental Resistances
+78 #% to all maximum Resistances
+78 #% to all Maximum Elemental Resistances
+74 #% to Maximum Fire Resistance
+74 #% to Maximum Cold Resistance
+74 #% to Maximum Lightning Resistance
+74 #% to Maximum Chaos Resistance
+50 # to Strength
+50 # to Dexterity
+50 # to Intelligence
+55 # to all Attributes
+64 #% increased Elemental Damage with Attacks
+72 #% to Quality of all Skills
+68 #% to Maximum Quality
+20 #% increased Light Radius
+20 #% increased Attribute Requirements
+30 # to Stun Threshold
+30 #% increased Stun Buildup
+25 #% increased Stun Duration
+25 # to # Physical Thorns damage
+25 Gain # Life per enemy killed
+25 Gain # Mana per enemy killed
+40 # Life Regeneration per second
+42 #% increased Mana Regeneration Rate
+40 # to Accuracy Rating
+42 Leeches #% of Physical Damage as Life
+35 Leeches #% of Physical Damage as Mana
+42 Leech #% of Physical Attack Damage as Life
+35 Leech #% of Physical Attack Damage as Mana
+
+[accessory.amulet accessory.ring armour.gloves armour.quiver]
+60 Adds # to # Physical Damage to Attacks
+58 Adds # to # Fire damage to Attacks
+58 Adds # to # Cold damage to Attacks
+58 Adds # to # Lightning damage to Attacks
+
+[accessory.amulet]
+58 #% increased Spell Damage
+50 #% of Damage taken Recouped as Life
+
+[accessory.ring]
+52 #% increased Fire Damage
+52 #% increased Cold Damage
+52 #% increased Lightning Damage
+52 #% increased Chaos Damage
+
+[accessory.belt]
+62 Has # Charm Slot
+50 #% increased Flask Charges gained
+50 #% reduced Flask Charges used
+
+[armour.*]
+52 Hits against you have #% reduced Critical Damage Bonus
+60 #% additional Physical Damage Reduction
+
+[armour.towershield armour.crestshield armour.targe armour.buckler]
+64 #% increased Block chance
+
+[armour.quiver]
+62 #% increased Damage with Bow Skills
+58 #% increased Projectile Speed
+52 #% increased Arrow Speed
+
+[armour.focus weapon.wand weapon.staff]
+68 #% increased Spell Damage
+62 #% increased Elemental Damage
+62 #% increased Fire Damage
+62 #% increased Cold Damage
+62 #% increased Lightning Damage
+62 #% increased Chaos Damage
+62 #% increased Spell Physical Damage
+74 Gain #% of Damage as Extra Fire Damage
+74 Gain #% of Damage as Extra Cold Damage
+74 Gain #% of Damage as Extra Lightning Damage
+74 Gain #% of Damage as Extra Chaos Damage
+70 Gain #% of Elemental Damage as Extra Fire Damage
+70 Gain #% of Elemental Damage as Extra Cold Damage
+70 Gain #% of Elemental Damage as Extra Lightning Damage
+50 #% increased Mana Regeneration Rate
+
+[weapon.sceptre]
+66 Allies in your Presence deal #% increased Damage
+64 Allies in your Presence have #% increased Attack Speed
+64 Allies in your Presence have #% increased Cast Speed
+64 Allies in your Presence have #% increased Critical Hit Chance
+64 Allies in your Presence have #% increased Critical Damage Bonus
+58 Minions have #% increased maximum Life
+50 #% increased Mana Regeneration Rate
+
+# У самоцветов свойств очень много, и цена зависит от их сочетания. Здесь только то, что ценят почти все.
+[jewel]
+66 #% increased maximum Energy Shield
+62 Damage Penetrates #% Cold Resistance
+62 Damage Penetrates #% Fire Resistance
+62 Damage Penetrates #% Lightning Resistance
+58 #% increased Area of Effect

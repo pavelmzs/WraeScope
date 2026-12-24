@@ -197,6 +197,24 @@ fn second_address() {
     assert_eq!(log, ["POST www.pathofexile.com/api/trade2/sear", "POST pathofexile2.com/api/trade/search/p", "GET pathofexile2.com/api/trade/fetch/0,1", "GET pathofexile2.com/api/trade/fetch/10,"].map(String::from).to_vec());
 }
 
+/// Каждая строка списка важности — настоящий стат, иначе она молча не работала бы.
+#[test]
+fn affix_book_is_valid() {
+    let p = Pack::load();
+    let known: std::collections::HashSet<&str> = p.all_stats().iter().map(|o| p.stat_at(*o).en).collect();
+    let lines = include_str!("../data/affixes.txt").lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).count();
+    let book = crate::meta::book();
+    assert!(lines > 90 && book.len() == lines);
+    for (classes, en, w) in book {
+        assert!(known.contains(en), "нет такого стата: {en}");
+        assert!((0.05..=1.0).contains(w), "{en}");
+        for c in classes.split(' ') {
+            assert!(c.ends_with('*') || crate::meta::ALL.contains(&c), "нет такого класса: {c}");
+        }
+        assert_eq!(book.iter().filter(|b| b.0 == *classes && b.1 == *en).count(), 1, "дважды: {en}");
+    }
+}
+
 /// Файл сайта дополняет своё: берётся только то, чего нет или что новее, и свежим он считается при любой версии игры.
 #[test]
 fn site_file_fills_the_gaps() {
@@ -1388,4 +1406,23 @@ fn own_item_says_it_counts_quality() {
     let low = raw.replace("+20%", "+0%");
     let (text, v) = name(&low);
     assert!(text == "Armour at 20% quality:" && v > 1300.0, "{text} {v}");
+}
+
+/// Без сети и рынка криты и здоровье отмечаются сразу, а радиус обзора нет. Случайный перекос выборки криты не прячет.
+#[test]
+fn important_affixes_without_market() {
+    let p = Pack::load();
+    let ring = "Item Class: Amulets\nRarity: Rare\nX\nGold Amulet\n--------\nItem Level: 81\n--------\n\
+        { Prefix Modifier \"A\" (Tier: 3) }\n+120(100-120) to maximum Life\n\
+        { Suffix Modifier \"B\" (Tier: 3) }\n30(28-32)% increased Critical Hit Chance\n\
+        { Suffix Modifier \"C\" (Tier: 3) }\n30(28-32)% increased Critical Damage Bonus\n\
+        { Suffix Modifier \"D\" (Tier: 1) }\n15(13-15)% increased Light Radius\n";
+    let it = parse(&p, ring).unwrap();
+    let few = Class { hi: 60, lo: 40, stats: vec![(3556824919, 5, 7)], ..Default::default() };
+    for class in [None, Some(&few)] {
+        let pl = plan(&p, &it, 0.1, class);
+        draw(&pl);
+        let on = |t: &str| pl.rows.iter().find(|r| r.text.contains(t)).unwrap().on;
+        assert!(on("maximum Life") && on("Critical Hit Chance") && on("Critical Damage Bonus") && !on("Light Radius"));
+    }
 }
