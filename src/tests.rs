@@ -2142,11 +2142,9 @@ fn waystone_totals() {
         assert_eq!((pl.preset, pl.strict(), pl.levels()), (Preset::Exact, true, 1));
         let q = pl.query(&it, &Shop::default(), 0);
         assert_eq!(q["query"]["type"], "Waystone (Tier 15)");
-        let want = serde_json::json!({"map_iir": {"min": 29}, "map_packsize": {"min": 7}, "map_rare_monsters": {"min": 41}, "map_magic_monsters": {"min": 44}});
+        let want = serde_json::json!({"map_iir": {"min": 29}, "map_packsize": {"min": 7}, "map_rare_monsters": {"min": 41}, "map_magic_monsters": {"min": 44}, "map_bonus": {"min": 110}});
         assert_eq!(q["query"]["filters"]["map_filters"]["filters"], want);
         assert!(q["query"]["stats"][0]["filters"].as_array().unwrap().is_empty());
-        // шанс выпадения виден, но не отмечен
-        assert!(pl.rows.iter().any(|r| r.val == "+110%" && !r.on));
         pl.range(Preset::Wide);
         assert_eq!(pl.query(&it, &Shop::default(), 0)["query"]["filters"]["map_filters"]["filters"]["map_rare_monsters"]["min"], 36);
     }
