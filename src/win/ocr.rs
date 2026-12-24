@@ -60,7 +60,7 @@ pub fn capture(r: RECT) -> Option<Shot> {
 static LAST: AtomicUsize = AtomicUsize::new(usize::MAX);
 const LANGS: [&str; 2] = ["ru", "en-US"];
 
-fn recognize(lang: &str, g: &Gray) -> Result<Vec<Vec<Word>>> {
+pub fn recognize(lang: &str, g: &Gray) -> Result<Vec<Vec<Word>>> {
     let engine = OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(lang))?)?;
     let w = DataWriter::new()?;
     w.WriteBytes(&g.px)?;

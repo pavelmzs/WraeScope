@@ -2402,3 +2402,24 @@ fn book_with_one_row() {
     assert_eq!(f.iter().map(|f| (f.en.as_str(), f.count)).collect::<Vec<_>>(), [("Farrul's Rune of the Chase", 1)]);
     assert!((200.0..280.0).contains(&f[0].y), "{}", f[0].y);
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn windows_reads() {
+    let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let shots: &[(&str, &[u8])] = &[("one.png", include_bytes!("shots/one.png")), ("one_1440.png", include_bytes!("shots/one_1440.png")), ("r1.png", include_bytes!("shots/r1.png")), ("r2.png", include_bytes!("shots/r2.png")), ("r2_1440.png", include_bytes!("shots/r2_1440.png")), ("r3.png", include_bytes!("shots/r3.png")), ("six.png", include_bytes!("shots/six.png")), ("six_1440.png", include_bytes!("shots/six_1440.png")), ("ten.png", include_bytes!("shots/ten.png")), ("ten_1440.png", include_bytes!("shots/ten_1440.png"))];
+    for (n, d) in shots {
+        let i = crate::png::decode(d).unwrap();
+        let g = scan::prepare(&i.px, i.w as usize, i.h as usize, 2600);
+        println!("== {n}");
+        let t = std::time::Instant::now();
+        let read = |g: &scan::Gray| crate::win::ocr::recognize("ru", g).unwrap_or_default();
+        for f in scan::page(&names, &m, &g, 0.96..1.01, &read(&g), read, |s| println!("{s}")) {
+            println!("  {:4.0} {}x {} [{}]", f.y, f.count, f.name, f.en);
+        }
+        println!("{:?}", t.elapsed());
+    }
+}

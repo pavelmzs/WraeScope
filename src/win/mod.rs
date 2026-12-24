@@ -9,7 +9,7 @@ mod demo;
 mod input;
 mod marks;
 mod net;
-mod ocr;
+pub mod ocr;
 mod paint;
 mod ui;
 mod upgrade;

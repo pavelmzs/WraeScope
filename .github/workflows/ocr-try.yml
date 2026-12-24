@@ -1,0 +1,20 @@
+name: ocr-try
+on:
+  push:
+    branches: ["claude/project-thread-expbook-ocr"]
+permissions:
+  contents: read
+jobs:
+  try:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - shell: pwsh
+        run: |
+          Get-WindowsCapability -Online | Where-Object Name -like 'Language.OCR*ru-RU*' | Format-List Name,State
+          Add-WindowsCapability -Online -Name 'Language.OCR~~~ru-RU~0.0.1.0'
+      - shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          cargo test --release windows_reads -- --ignored --nocapture
