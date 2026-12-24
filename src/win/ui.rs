@@ -7,7 +7,7 @@ use super::paint::*;
 use crate::eval::{num, Plan, Preset, Row, Sect, Shop, Target};
 use crate::pack::Pack;
 use crate::parse::{translate, Item, Kind, Rarity};
-use crate::price::{estimate, money, pretty, Estimate, Listing, Market};
+use crate::price::{estimate, BASIS, money, pretty, Estimate, Listing, Market};
 use crate::trade::Found;
 use std::time::Instant;
 
@@ -56,6 +56,8 @@ pub enum Act {
     Min(usize),
     Max(usize),
     Preset(Preset),
+    /// Включить или выключить поиск базы для крафта.
+    Craft,
     Refresh,
     /// Искать мягче, чем отмечено: только по просьбе игрока.
     Similar,
@@ -103,8 +105,10 @@ pub struct Panel {
     pub gen: u32,
     /// Фильтры изменены, новый поиск вот-вот начнётся.
     pub dirty: bool,
-    /// Игрок сам менял фильтры у этого предмета.
-    pub touched: bool,
+    /// Числа введены вручную и не совпадают ни с одним режимом.
+    pub custom: bool,
+    /// Какие строки были выбраны до «базы для крафта» и выбирал ли их игрок.
+    pub before: Option<(Vec<bool>, bool)>,
     pub pinned: bool,
     pub shop: Shop,
     pub show_hidden: bool,
@@ -140,7 +144,8 @@ impl Panel {
             old: None,
             gen: 0,
             dirty: false,
-            touched: false,
+            custom: false,
+            before: None,
             pinned: false,
             shop: Shop::default(),
             show_hidden: false,
@@ -483,30 +488,37 @@ impl Panel {
 
     fn presets(&mut self, c: &mut Canvas, plan: &Plan, x0: f32, y: f32, ru: bool) -> f32 {
         let t = |a: &'static str, b: &'static str| if ru { a } else { b };
-        let list = [
-            (Preset::Quick, t("Быстрая цена", "Quick price")),
-            (Preset::Craft, t("База для крафта", "Crafting base")),
-            (Preset::Exact, t("Точное совпадение", "Exact match")),
-            (Preset::Wide, t("Расширенный (−20%)", "Wider (−20%)")),
-        ];
+        let wide = format!("{} (−{}%)", t("Расширенный", "Wider"), num(plan.slack * 100.0));
+        let list = [(Preset::Quick, t("Быстрая цена", "Quick price")), (Preset::Exact, t("Точное совпадение", "Exact match")), (Preset::Wide, wide.as_str())];
+        // меняют только диапазон чисел; какие строки выбраны, остаётся как было
+        let w = (WIDE - 28.0) / 3.0;
         for (n, (p, s)) in list.into_iter().enumerate() {
-            let r = Rect::new(x0 + 14.0 + (n % 2) as f32 * (MAIN - 28.0) / 2.0, y + (n / 2) as f32 * 23.0, (MAIN - 28.0) / 2.0, 22.0);
+            let r = Rect::new(x0 + 14.0 + n as f32 * w, y, w, 22.0);
             let hot = self.hit(r, Act::Preset(p));
-            let on = plan.preset == p && !self.touched;
-            let (cx, cy) = (r.x + 16.0, r.y + 11.0);
+            let on = plan.preset == p && !self.custom;
+            let (cx, cy) = (r.x + 12.0, r.y + 11.0);
             c.dot(cx, cy, 6.0, if on { GOLD } else if hot { DIM } else { FAINT });
             c.dot(cx, cy, 4.8, Color(BG.0, 1.0));
             if on {
                 c.dot(cx, cy, 2.8, GOLD);
             }
-            c.text(s, F_ROW, Rect::new(r.x + 30.0, r.y, r.w - 30.0, r.h), Align::Left, false, if on || hot { TEXT } else { DIM });
+            c.text(s, F_ROW, Rect::new(r.x + 24.0, r.y, r.w - 24.0, r.h), Align::Left, false, if on || hot { TEXT } else { DIM });
         }
+        // отдельный переключатель: он как раз меняет выбор строк, а выключенный возвращает прежний
+        let r = Rect::new(x0 + 14.0, y + 24.0, w * 2.0, 22.0);
+        let hot = self.hit(r, Act::Craft);
+        let b = Rect::new(r.x + 6.0, r.y + 5.0, 12.0, 12.0);
+        c.stroke(b, 3.0, 1.2, if plan.craft { GOLD } else if hot { DIM } else { FAINT });
+        if plan.craft {
+            c.fill(Rect::new(b.x + 3.0, b.y + 3.0, 6.0, 6.0), 1.5, GOLD);
+        }
+        c.text(t("Искать как базу для крафта", "Search as a crafting base"), F_ROW, Rect::new(r.x + 24.0, r.y, r.w - 24.0, r.h), Align::Left, false, if plan.craft || hot { TEXT } else { DIM });
         y + 46.0 + 8.0
     }
 
     /// Точных лотов меньше трёх, а мягче без спроса не ищем.
     fn lonely(&self) -> bool {
-        !self.dirty && self.plan.as_ref().is_some_and(|p| p.strict) && matches!(&self.state, State::Done(f, _) if f.total < 3)
+        !self.dirty && self.plan.as_ref().is_some_and(|p| p.strict()) && matches!(&self.state, State::Done(f, _) if f.total < 3)
     }
 
     // ------------------------------------------------------------------ кнопка поиска
@@ -598,10 +610,27 @@ impl Panel {
                 }
             }
             State::Done(f, Some(e)) => {
-                let head = if f.relaxed > 0 { t("Цена похожих вещей, не точно такой", "Price of similar items, not exact") } else { t("Оценочная стоимость", "Estimated value") };
+                let some;
+                let head = if e.few {
+                    let n = f.list.len().min(BASIS);
+                    some = if ru { format!("Мало лотов: {n}. Точной цены нет, просят") } else { format!("Few listings: {n}. No exact price, asking") };
+                    some.as_str()
+                } else if f.relaxed > 0 { t("Цена похожих вещей, не точно такой", "Price of similar items, not exact") } else { t("Оценочная стоимость", "Estimated value") };
                 let aged = f.at.and_then(|t| old(t, ru)).map(|a| format!("{head}  ·  {a}"));
                 line(c, 5.0, 16.0, aged.as_deref().unwrap_or(head), F_LABEL, DIM);
-                self.big(c, r, e.ex, m, true);
+                if e.few && e.high > e.low * 1.02 {
+                    // две цены рядом честнее одной посередине
+                    let ((lo, lu), (hi, hu)) = (pretty(e.low, m.divine), pretty(e.high, m.divine));
+                    let big = font(25.0, true);
+                    let mut bits = vec![Bit::Text(&lo, big, TEXT)];
+                    if lu != hu {
+                        bits.push(Bit::Coin(lu, 31.0));
+                    }
+                    bits.extend([Bit::Text(" – ", big, DIM), Bit::Text(&hi, big, TEXT), Bit::Coin(hu, 31.0)]);
+                    flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &bits);
+                } else {
+                    self.big(c, r, e.ex, m, !e.few);
+                }
                 // «Диапазон: 9,8–75 [значок]   Надёжность: средняя» — надёжность и словом, и цветом
                 let ((lo, lu), (hi, hu)) = (pretty(e.low, m.divine), pretty(e.high, m.divine));
                 let (word, col) = match e.trust {
@@ -611,6 +640,9 @@ impl Panel {
                 };
                 let head = format!("{} ", t("Диапазон:", "Range:"));
                 let conf = format!("      {} ", t("Надёжность:", "Confidence:"));
+                if e.few {
+                    return flow(c, Rect::new(r.x, r.y + 56.0, r.w, 16.0), &[Bit::Text(conf.trim_start(), F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                }
                 let mut bits = vec![Bit::Text(&head, F_SMALL, DIM)];
                 if (&lo, lu) != (&hi, hu) {
                     bits.push(Bit::Text(&lo, F_SMALL, TEXT));

@@ -119,11 +119,11 @@ impl Row {
     }
 
     /// Поставить границу от значения предмета с запасом: 0.1 — от 90%.
-    /// У уникальных запас считается от разброса: 90% от «56(50-70)» пропустило бы почти любую вещь.
+    /// У уникальных запас двойной и считается от разброса: 90% от «56(50-70)» пропустило бы почти любую вещь.
     fn bound(&mut self, slack: f32) {
         let Some(v) = self.value else { return };
         if let Some(r) = self.roll {
-            let gap = (r.hi - r.lo) * slack;
+            let gap = (r.hi - r.lo) * slack * 2.0;
             let near = |x: f32| if self.decimal { (x * 100.0).round() / 100.0 } else { x.round() };
             // граница не выходит за разброс и не отсекает сам предмет
             (self.min, self.max) = if self.upper { (None, Some(near((v + gap).min(r.hi)).max(v))) } else { (Some(near((v - gap).max(r.lo)).min(v)), None) };
@@ -146,17 +146,15 @@ impl Row {
     }
 }
 
-/// Готовые режимы поиска.
+/// Насколько близкие числа искать. Какие строки выбраны, режим не меняет.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Preset {
-    /// Самое ценное по рынку, от 90% значений.
+    /// Половина запаса: от 95% значений. Если точных лотов мало, ищем мягче сами.
     #[default]
     Quick,
-    /// Та же база, уровень предмета, гнёзда и всё, что нельзя получить обычным крафтом.
-    Craft,
-    /// Все аффиксы, не хуже этого предмета.
+    /// Не хуже этого предмета.
     Exact,
-    /// Главное от 80% значений.
+    /// Весь запас из настроек: от 90% значений.
     Wide,
 }
 
@@ -168,8 +166,14 @@ pub struct Plan {
     pub type_en: Option<String>,
     pub name_en: Option<String>,
     corrupted: bool,
-    /// Строки выбрал игрок: ищем ровно по ним и мягче сами не делаем.
-    pub strict: bool,
+    /// Запас из настроек: 0.1 — «Расширенный» ищет от 90%.
+    pub slack: f32,
+    /// Ищем базу для крафта, а не готовую вещь.
+    pub craft: bool,
+    /// Строки или числа менял игрок.
+    pub chosen: bool,
+    /// Игрок попросил показать похожие.
+    pub similar: bool,
 }
 
 /// Что показывать в списке лотов.
@@ -247,6 +251,26 @@ fn ele_res(en: &str) -> f32 {
     }
 }
 
+/// Вклад в сумму характеристик. Сайт считает так же: «ко всем характеристикам» идёт за три.
+fn attribute(en: &str) -> f32 {
+    match en {
+        "# to all Attributes" => 3.0,
+        "# to Strength and Dexterity" | "# to Strength and Intelligence" | "# to Dexterity and Intelligence" => 2.0,
+        "# to Strength" | "# to Dexterity" | "# to Intelligence" => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Стат, который уже сидит в итоговом числе вверху: какое это поле trade2.
+fn inside(en: &str, it: &Item, attack: bool) -> Option<&'static str> {
+    match en {
+        "#% increased Block chance" if it.block > 0.0 => Some("block"),
+        "#% to Critical Hit Chance" if attack && it.crit > 0.0 => Some("crit"),
+        "#% increased Spirit" | "# to Spirit" if it.spirit > 0.0 => Some("spirit"),
+        _ => None,
+    }
+}
+
 fn local_attack(en: &str) -> bool {
     matches!(
         en,
@@ -292,7 +316,14 @@ pub fn tidy(s: &str) -> String {
 fn res_score(class: Option<&Class>, sum: f32) -> f32 {
     const RES: [&str; 3] = ["stat_3372524247", "stat_4220027924", "stat_1671376347"];
     let w = RES.iter().map(|id| importance(class, id, "#% to Fire Resistance").0).sum::<f32>() / 3.0;
-    ((w + 0.12) * (sum / 90.0).clamp(0.35, 1.25) * 100.0).clamp(15.0, 92.0)
+    ((w + 0.12) * (sum / 75.0).sqrt().clamp(0.35, 1.25) * 100.0).clamp(15.0, 92.0)
+}
+
+/// Сумма характеристик: 60 — хорошее число для одной вещи.
+fn attr_score(class: Option<&Class>, sum: f32) -> f32 {
+    const ATTR: [&str; 3] = ["stat_4080418644", "stat_3261801346", "stat_328541901"];
+    let w = ATTR.iter().map(|id| importance(class, id, "# to Strength").0).sum::<f32>() / 3.0;
+    (w * (sum / 60.0).sqrt().clamp(0.35, 1.25) * 100.0).clamp(15.0, 85.0)
 }
 
 /// Подставляет сумму вместо числа первого аффикса.
@@ -307,7 +338,7 @@ fn roll_of(st: Stat, f: &Found, lo: f32, hi: f32) -> Option<Roll> {
     (hi - lo > 0.001 && st.better != 0).then(|| Roll { lo, hi, level: shape(st.en) == Shape::Level })
 }
 
-/// `slack` — запас: 0.1 значит искать от 90% значения предмета.
+/// `slack` — полный запас: 0.1 значит, что «Расширенный» ищет от 90% значения предмета, а «Быстрая цена» от 95%.
 /// `class` — данные рынка по этому классу вещей; None, пока они не собраны.
 pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     let ru = it.russian;
@@ -405,7 +436,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     prop(t("Дух:", "Spirit:"), "spirit", it.spirit, "", false, -1.0);
 
     // ---------------------------------------------------------------- свойства
-    let (mut res_sum, mut res_parts) = (0.0, 0);
+    let (mut res_sum, mut attr_sum) = (0.0, 0.0);
+    // оценка итогов, в которых сидят аффиксы: «Шанс блока» важен настолько, насколько важен его аффикс
+    let mut lent: Vec<(&str, f32)> = vec![];
     for l in &it.lines {
         let sect = match (l.kind, l.suffix) {
             (Kind::Rune, _) => Sect::Rune,
@@ -424,10 +457,13 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         };
         let st = pack.stat_at(f.off);
         let mut ids: Vec<String> = vec![];
-        if l.kind.is_affix() {
-            ids.extend(st.id("explicit").map(str::to_string));
-        }
-        for id in [st.id(l.kind.id()), f.twin.and_then(|t| pack.stat_at(t).id(l.kind.id()))].into_iter().flatten() {
+        // Код explicit на сайте сам находит и ремесленные, и расколотые, и очернённые свойства (проверено на живом trade2).
+        // Добавлять их отдельными кодами нельзя: одно свойство засчитается дважды.
+        let id_of = |off: u32| {
+            let s = pack.stat_at(off);
+            s.id("explicit").filter(|_| l.kind.is_affix()).or(s.id(l.kind.id()))
+        };
+        for id in [id_of(f.off), f.twin.and_then(id_of)].into_iter().flatten() {
             if !ids.iter().any(|i| i == id) {
                 ids.push(id.into())
             }
@@ -438,11 +474,10 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         if f.option != 0 {
             ids.iter_mut().filter(|i| !i.contains('|')).for_each(|i| *i = format!("{i}|{}", f.option));
         }
-        if let (Some(v), k) = (f.value, ele_res(st.en)) {
-            if k > 0.0 && l.kind != Kind::Rune {
-                res_sum += k * v;
-                res_parts += 1;
-            }
+        // руны сайт тоже кладёт в эти суммы
+        if let Some(v) = f.value {
+            res_sum += ele_res(st.en) * v;
+            attr_sum += attribute(st.en) * v;
         }
 
         // одинаковые статы из двух аффиксов на сайте складываются в одно число
@@ -487,7 +522,11 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             Kind::Rune => r.score *= 0.3, // руну может вставить любой
             _ => {}
         }
-        r.merged = !unique && l.kind.is_affix() && ((attack && local_attack(st.en)) || (gear && !weapon && local_defence(st.en)));
+        let part = inside(st.en, it, attack).filter(|_| !unique && l.kind != Kind::Skill);
+        if let Some(k) = part.filter(|_| l.kind.is_affix()) {
+            lent.push((k, r.score));
+        }
+        r.merged = part.is_some() || !unique && l.kind != Kind::Skill && ((attack && local_attack(st.en)) || (gear && !weapon && local_defence(st.en)));
         r.target = Target::Stat(ids);
         r.tier = tier.map(|t| (t, count));
         r.lift = lift;
@@ -505,17 +544,29 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
 
     // ---------------------------------------------------------------- итоги
-    if !unique && res_parts >= 2 && res_sum > 0.0 {
-        let mut r = Row::new(Sect::Total, t("Сумма сопротивлений стихиям:", "Total elemental resistance:"), Target::Stat(vec!["pseudo.pseudo_total_elemental_resistance".into()]));
-        r.val = format!("{}%", num(res_sum));
-        r.value = Some(res_sum);
-        r.score = res_score(class, res_sum);
-        rows.push(r);
+    for (k, score) in lent {
+        for r in rows.iter_mut().filter(|r| matches!(r.target, Target::Num(_, x) if x == k)) {
+            r.score = r.score.max(score);
+        }
+    }
+    let totals: [(f32, fn(&str) -> bool, String, &str, &str, f32); 2] = [
         // «огонь и хаос» остаётся отдельно: хаос в сумму стихий не входит
+        (res_sum, |en| ele_res(en) > 0.0 && !en.contains("Chaos"), t("Сумма сопротивлений стихиям:", "Total elemental resistance:"), "pseudo.pseudo_total_elemental_resistance", "%", res_score(class, res_sum)),
+        (attr_sum, |en| attribute(en) > 0.0, t("Сумма характеристик:", "Total attributes:"), "pseudo.pseudo_total_attributes", "", attr_score(class, attr_sum)),
+    ];
+    for (sum, part, text, id, unit, score) in totals {
+        if unique || sum <= 0.0 {
+            continue;
+        }
+        let mut r = Row::new(Sect::Total, text, Target::Stat(vec![id.into()]));
+        r.val = format!("{}{unit}", num(sum));
+        r.value = Some(sum);
+        r.score = score;
+        rows.push(r);
         for l in it.lines.iter().filter_map(|l| l.found.as_ref()) {
             let st = pack.stat_at(l.off);
-            if ele_res(st.en) > 0.0 && !st.en.contains("Chaos") {
-                for r in rows.iter_mut().filter(|r| r.is_mod()) {
+            if part(st.en) {
+                for r in rows.iter_mut().filter(|r| r.sect != Sect::Total) {
                     if matches!(&r.target, Target::Stat(i) if st.ids.split(' ').any(|x| i[0] == x)) {
                         r.merged = true
                     }
@@ -535,9 +586,10 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     rows.sort_by_key(|r| r.sect); // порядок внутри части остаётся как в игре
 
-    let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, strict: false };
+    let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, craft: false, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
-    p.apply(it, Preset::Quick, slack);
+    p.pick(it, false);
+    p.range(Preset::Quick);
     p
 }
 
@@ -546,30 +598,36 @@ fn by_type(c: &str) -> bool {
     matches!(c, "Map" | "Charm" | "Flask")
 }
 
+/// Какие строки программа выбрала у недавних предметов: тот же предмет не должен искаться по-разному
+/// только потому, что за это время доизучился рынок.
+#[derive(Default)]
+pub struct Picks(Vec<(String, std::time::Instant, Vec<bool>)>);
+
+impl Picks {
+    pub fn settle(&mut self, key: String, p: &mut Plan, now: std::time::Instant) {
+        self.0.retain(|x| now.duration_since(x.1) < crate::trade::Recent::KEEP);
+        match self.0.iter().find(|x| x.0 == key) {
+            Some(x) => p.mark(&x.2),
+            None => self.0.push((key, now, p.marks())),
+        }
+    }
+}
+
 pub fn num(v: f32) -> String {
     if (v - v.round()).abs() < 0.05 { format!("{}", v.round() as i64) } else { format!("{v:.1}") }
 }
 
 impl Plan {
-    /// Включить режим: заново выбрать строки и границы.
-    pub fn apply(&mut self, it: &Item, preset: Preset, slack: f32) {
-        self.preset = preset;
-        self.strict = preset == Preset::Exact;
-        let slack = match preset {
-            Preset::Exact => 0.0,
-            Preset::Wide => slack.max(0.1) * 2.0,
-            _ => slack,
-        };
+    /// Выбрать строки, по которым искать: самое ценное или, для `craft`, базу и то, чего крафтом не сделать.
+    pub fn pick(&mut self, it: &Item, craft: bool) {
+        (self.craft, self.chosen, self.similar) = (craft, false, false);
         let plain = matches!(it.rarity, Rarity::Normal | Rarity::Magic);
         let unique = it.rarity == Rarity::Unique;
-        let simple = by_type(&it.category);
         // вещи, у которых база сама по себе определяет, что это такое
         let narrow = plain || unique || it.unidentified || self.category.is_none() || matches!(it.category.as_str(), "Jewel" | "Charm" | "Flask" | "TowerAugment" | "Map" | "Relic");
-        let limit = match (preset, it.rarity) {
-            (_, Rarity::Unique) | (Preset::Craft, _) => 0,
-            _ if simple => 0,
-            (Preset::Wide, _) => 3,
-            (_, Rarity::Magic) => 2,
+        let limit = match it.rarity {
+            _ if unique || craft || by_type(&it.category) => 0,
+            Rarity::Magic => 2,
             _ => 5,
         };
 
@@ -590,49 +648,80 @@ impl Plan {
             best = any;
         }
 
-        if unique {
+        if unique && !craft {
             // Обычный экземпляр ищем по имени, удачный — ещё и по тем числам, которые у него лучше, чем у других.
-            let mut out: Vec<(usize, f32)> = match preset {
-                Preset::Craft => vec![],
-                Preset::Exact => (0..self.rows.len()).filter(|i| self.rows[*i].roll.is_some() || self.rows[*i].random).map(|i| (i, 0.0)).collect(),
-                _ => self.rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.stands_out()?))).collect(),
-            };
-            if preset != Preset::Exact {
-                out.sort_by(|a, b| b.1.total_cmp(&a.1));
-                out.truncate(3);
-            }
+            let mut out: Vec<(usize, f32)> = self.rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.stands_out()?))).collect();
+            out.sort_by(|a, b| b.1.total_cmp(&a.1));
+            out.truncate(3);
             best = out.into_iter().map(|x| x.0).collect();
         }
 
         for (i, r) in self.rows.iter_mut().enumerate() {
-            let exact_mod = preset == Preset::Exact && !unique && !simple;
             r.on = match &r.target {
                 Target::Unknown => false,
-                Target::Base => narrow || matches!(preset, Preset::Craft | Preset::Exact),
+                Target::Base => narrow || craft,
                 Target::Rarity => !unique,
-                Target::Corrupted => it.corrupted && preset == Preset::Exact || !it.corrupted && it.category != "Map",
-                Target::Num(_, "ilvl") => matches!(preset, Preset::Craft | Preset::Exact) || (it.rarity == Rarity::Normal && it.ilvl >= 80),
-                Target::Num(_, "rune_sockets") => it.sockets > 2 && preset != Preset::Wide,
+                Target::Corrupted => !it.corrupted && it.category != "Map",
+                Target::Num(_, "ilvl") => craft || (it.rarity == Rarity::Normal && it.ilvl >= 80),
+                Target::Num(_, "rune_sockets") => it.sockets > 2,
                 Target::Num(_, "gem_sockets") => it.sockets >= 4,
-                Target::Num(_, "gem_level") => it.gem_level >= 18 || preset == Preset::Exact,
-                Target::Num(_, "quality") => if it.is_gem { it.quality >= 20.0 } else { it.quality > 20.0 && (plain || preset != Preset::Quick) },
+                Target::Num(_, "gem_level") => it.gem_level >= 18,
+                Target::Num(_, "quality") => if it.is_gem { it.quality >= 20.0 } else { it.quality > 20.0 && (plain || craft) },
                 Target::Num(_, "map_tier") => it.base_en.is_empty(),
-                Target::Num(_, "pdps" | "edps" | "ar" | "ev" | "es") if exact_mod => true,
                 Target::Num(..) => best.contains(&i),
-                Target::Stat(_) if exact_mod => r.is_mod() && !r.merged,
                 // для крафта важно то, чего самому не сделать: расколотое, особые эффекты, умение, свойство базы
-                Target::Stat(ids) if preset == Preset::Craft => {
+                Target::Stat(ids) if craft => {
                     r.kind == Kind::Fractured || matches!(r.sect, Sect::Skill | Sect::Implicit) || (r.is_mod() && r.score >= 68.0 && r.value.is_none() && !ids.is_empty())
                 }
                 Target::Stat(_) => best.contains(&i),
             };
+        }
+    }
+
+    /// Поставить границы всех строк по режиму. Выбор строк остаётся как есть.
+    pub fn range(&mut self, preset: Preset) {
+        self.preset = preset;
+        self.similar = false;
+        let slack = self.slack * match preset {
+            Preset::Exact => 0.0,
+            Preset::Quick => 0.5,
+            Preset::Wide => 1.0,
+        };
+        let craft = self.craft;
+        for r in &mut self.rows {
             match r.target {
                 // эти числа без запаса: гнёзда, уровни и качество либо есть, либо нет
                 Target::Num(_, "ilvl" | "rune_sockets" | "gem_sockets" | "gem_level" | "quality" | "lvl" | "map_tier") => {}
-                _ if r.sect == Sect::Skill || (preset == Preset::Craft && r.sect == Sect::Implicit) => r.bound(0.0),
+                _ if r.sect == Sect::Skill || (craft && r.sect == Sect::Implicit) => r.bound(0.0),
                 _ => r.bound(slack),
             }
         }
+    }
+
+    pub fn marks(&self) -> Vec<bool> {
+        self.rows.iter().map(|r| r.on).collect()
+    }
+
+    pub fn mark(&mut self, on: &[bool]) {
+        if on.len() == self.rows.len() {
+            self.rows.iter_mut().zip(on).for_each(|(r, on)| r.on = *on);
+        }
+    }
+
+    /// Рынок доизучен, оценки строк новые, а всё, что уже выбрано на экране, остаётся прежним.
+    pub fn keep(&mut self, old: &Plan) {
+        if old.rows.len() != self.rows.len() {
+            return;
+        }
+        for (r, o) in self.rows.iter_mut().zip(&old.rows) {
+            (r.on, r.min, r.max) = (o.on, o.min, o.max);
+        }
+        (self.preset, self.craft, self.chosen, self.similar) = (old.preset, old.craft, old.chosen, old.similar);
+    }
+
+    /// Искать ровно по отмеченному и мягче самим не делать.
+    pub fn strict(&self) -> bool {
+        !self.similar && (self.chosen || self.preset == Preset::Exact)
     }
 
     pub fn active(&self) -> usize {
@@ -650,17 +739,19 @@ impl Plan {
 
     /// Сколько ступеней мягкости разрешено этому поиску.
     pub fn levels(&self) -> u8 {
-        if self.strict { 1 } else { 3 }
+        if self.strict() { 1 } else { 3 }
     }
 
     /// `level` — насколько мягко искать: 0 — всё как отмечено; 1 — можно без одного стата и без гнёзд, УВС и защита от 85%;
     /// 2 — только два главных стата, УВС и защита от 70%, а уникальная вещь — просто по имени, без значений.
     pub fn query(&self, it: &Item, shop: &Shop, level: u8) -> Value {
         let mut filters: Vec<Value> = vec![];
-        // Стат, у которого несколько ID (обычный или ремесленный). Все они лежат в одной группе «не меньше стольких-то»:
-        // отдельная группа на каждый стоит на trade2 около 12 единиц сложности из примерно 50 разрешённых.
+        // Стат, у которого несколько ID (одинаковый текст у местного и общего). Каждому своя группа «хотя бы один»,
+        // но группа стоит около 12 единиц сложности из примерно 50, поэтому от трёх и больше лежат в одной общей.
         let mut either: Vec<Value> = vec![];
         let mut pairs = 0;
+        let many = rows_with_twins(&self.rows) > 2;
+        let mut groups: Vec<Value> = vec![];
         let mut f: Map<String, Value> = Map::new();
         let mut put = |g: &str, k: &str, v: Value| {
             f.entry(g).or_insert_with(|| json!({"filters": {}}))["filters"][k] = v;
@@ -694,7 +785,12 @@ impl Plan {
                 Target::Stat(ids) if ids.len() == 1 => filters.push(json!({"id": ids[0], "value": range})),
                 Target::Stat(ids) => {
                     pairs += 1;
-                    either.extend(ids.iter().map(|i| json!({"id": i, "value": range})));
+                    let f = ids.iter().map(|i| json!({"id": i, "value": range}));
+                    if many || level == 1 {
+                        either.extend(f);
+                    } else {
+                        groups.push(json!({"type": "count", "value": {"min": 1}, "filters": f.collect::<Vec<_>>()}));
+                    }
                 }
                 _ => {}
             }
@@ -705,7 +801,8 @@ impl Plan {
             vec![json!({"type": "count", "value": {"min": all - 1}, "filters": filters})]
         } else {
             let mut s = vec![json!({"type": "and", "filters": filters})];
-            if pairs > 0 {
+            s.append(&mut groups);
+            if !either.is_empty() {
                 s.push(json!({"type": "count", "value": {"min": pairs}, "filters": either}));
             }
             s
@@ -745,6 +842,10 @@ impl Plan {
         q["filters"] = Value::Object(f);
         json!({"query": q, "sort": {"price": "asc"}})
     }
+}
+
+fn rows_with_twins(rows: &[Row]) -> usize {
+    rows.iter().filter(|r| r.on && matches!(&r.target, Target::Stat(i) if i.len() > 1)).count()
 }
 
 fn number(v: f32) -> Value {

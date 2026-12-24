@@ -57,9 +57,9 @@ impl Limiter {
         self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 2 < max)
     }
 
-    /// Занято две трети минутного или более долгого правила: запас пора беречь.
+    /// Занято две трети правила на минуту или на 5 минут: запас пора беречь.
     pub fn tight(&self, now: Instant) -> bool {
-        self.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 3 >= max * 2)
+        self.rules.iter().filter(|r| (60..=600).contains(&r.1)).any(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 3 >= max * 2)
     }
 
     pub fn hit(&mut self, now: Instant) {
@@ -74,20 +74,18 @@ impl Limiter {
             for n in names.split(',').map(str::trim) {
                 let limit = r.header(&format!("x-rate-limit-{n}")).unwrap_or("");
                 let state = r.header(&format!("x-rate-limit-{n}-state")).unwrap_or("");
+                let mut seen: Vec<(u64, u64)> = vec![];
                 for (l, s) in limit.split(',').zip(state.split(',').chain(std::iter::repeat(""))) {
                     let v: Vec<u64> = l.split(':').filter_map(|x| x.trim().parse().ok()).collect();
                     let st: Vec<u64> = s.split(':').filter_map(|x| x.trim().parse().ok()).collect();
                     let [max, win, ..] = v[..] else { continue };
                     rules.push((max as usize, win));
-                    // сервер насчитал больше (браузер, другая программа с того же IP)
-                    let mine = self.hits.iter().filter(|h| now.duration_since(**h).as_secs() < win).count() as u64;
-                    for _ in mine..st.first().copied().unwrap_or(0).min(max) {
-                        self.hits.push(now)
-                    }
+                    seen.push((win, st.first().copied().unwrap_or(0).min(max)));
                     if let Some(&p) = st.get(2).filter(|p| **p > 0) {
                         self.block(now, p);
                     }
                 }
+                self.foreign(seen, now);
             }
             if !rules.is_empty() {
                 self.rules = rules
@@ -96,6 +94,23 @@ impl Limiter {
         if r.status == 429 {
             let s = r.header("retry-after").and_then(|v| v.trim().parse().ok()).unwrap_or(60);
             self.block(now, s);
+        }
+    }
+
+    /// Сервер насчитал больше нашего: с того же адреса искали браузер или другой оверлей, либо программу
+    /// перезапускали. `seen` — окно и сколько в нём запросов. Чужой запрос, который есть в окне 6 часов,
+    /// но не в окне 5 минут, старше 5 минут: записать его как только что сделанный значит заблокировать самих себя.
+    fn foreign(&mut self, mut seen: Vec<(u64, u64)>, now: Instant) {
+        seen.sort();
+        let mut newest = 0;
+        for (win, n) in seen {
+            let mine = self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() as u64;
+            // компьютер включён недавно, и такого момента для него ещё не было
+            if let Some(t) = now.checked_sub(Duration::from_secs(newest)) {
+                (mine..n).for_each(|_| self.hits.push(t));
+            }
+            self.hits.sort();
+            newest = win + 1;
         }
     }
 
@@ -247,6 +262,8 @@ pub struct Desk {
     hold: Option<Instant>,
     /// Когда были последние поиски игрока, дошедшие до trade2.
     runs: Vec<Instant>,
+    /// Последний ответ взят из памяти.
+    pub cached: bool,
 }
 
 impl Desk {
@@ -277,12 +294,14 @@ impl Desk {
     }
 
     /// `again` — нажата кнопка поиска: она снимает паузу и просит свежий ответ вместо сохранённого.
-    /// `early` получает первые десять лотов, пока грузятся следующие.
+    /// Ответ приходит один раз, сразу с двадцатью лотами: по первым десяти цена получалась другой и прыгала.
     #[allow(clippy::too_many_arguments)]
-    pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, again: bool, early: &mut dyn FnMut(&Found)) -> Result<Found, Trouble> {
+    pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, again: bool) -> Result<Found, Trouble> {
         self.client.status = 0;
+        self.cached = false;
         let key = Recent::key(league, plan, it, shop);
         if let Some(f) = self.recent.get(&key, Instant::now()).filter(|_| !again) {
+            self.cached = true;
             return Ok(f.clone());
         }
         match self.hold {
@@ -299,7 +318,6 @@ impl Desk {
         let mut f = self.client.first(http, league, plan, it, shop).map_err(|e| self.trouble(e))?;
         f.at = Some(Instant::now());
         if f.more() {
-            early(&f);
             let _ = self.client.page(http, &mut f); // не вышло — хватит и десяти
         }
         self.recent.put(key, Instant::now(), f.clone());
@@ -342,12 +360,16 @@ pub struct Client {
     part: Option<Part>,
     /// Код последнего ответа; 0 — ответа не было.
     pub status: u32,
+    /// Когда ушёл последний запрос поиска.
+    asked: Option<Instant>,
+    /// Лимиты поиска словами сервера, для журнала.
+    pub state: String,
 }
 
 impl Default for Client {
     fn default() -> Self {
         // Осторожные значения до первого ответа сервера, потом берутся настоящие.
-        Client { search: Limiter::new(&[(5, 10), (15, 60), (30, 300)]), fetch: Limiter::new(&[(12, 4), (16, 12)]), host: 0, until: None, limited: None, part: None, status: 0 }
+        Client { search: Limiter::new(&[(5, 10), (15, 60), (30, 300)]), fetch: Limiter::new(&[(12, 4), (16, 12)]), host: 0, until: None, limited: None, part: None, status: 0, asked: None, state: String::new() }
     }
 }
 
@@ -387,6 +409,11 @@ impl Client {
         self.search.spare(Instant::now()) && self.fetch.spare(Instant::now())
     }
 
+    /// Фоновые поиски идут не чаще одного за 8 с: иначе изучение рынка съедает минутный лимит пачкой.
+    pub fn calm(&self, now: Instant) -> bool {
+        !self.asked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(8))
+    }
+
     fn tight(&self, now: Instant) -> bool {
         self.search.tight(now)
     }
@@ -411,11 +438,17 @@ impl Client {
             }
             std::thread::sleep(std::mem::take(&mut w));
             lim.hit(Instant::now());
+            if search {
+                self.asked = Some(Instant::now());
+            }
             match http.send(method, HOSTS[k].0, &format!("{}{path}", HOSTS[k].1), body) {
                 Ok(r) => {
                     self.host = k;
                     self.status = r.status;
                     lim.learn(&r, Instant::now());
+                    if search {
+                        self.state = format!("{} из {}", r.header("x-rate-limit-ip-state").unwrap_or("?"), r.header("x-rate-limit-ip").unwrap_or("?"));
+                    }
                     if r.status == 429 {
                         let w = lim.wait(Instant::now());
                         self.limited = Some(Instant::now() + w);

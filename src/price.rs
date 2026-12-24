@@ -190,9 +190,16 @@ pub struct Estimate {
     pub high: f32,
     /// Лоты дешевле этой цены сочтены приманкой (0 — таких нет).
     pub bait: f32,
+    /// Продавцов меньше `FEW`: это не оценка, а просто цены нескольких лотов от `low` до `high`.
+    pub few: bool,
     /// 1 — низкая надёжность, 2 — средняя, 3 — высокая.
     pub trust: u8,
 }
+
+/// С таким числом продавцов уже можно говорить о цене.
+pub const FEW: usize = 5;
+/// Оценка всегда считается по стольким самым дешёвым лотам: «Показать ещё» её не сдвигает.
+pub const BASIS: usize = 20;
 
 /// Точка на отсортированном списке: 0 — самый дешёвый, 1 — самый дорогой.
 fn quantile(s: &[f32], q: f32) -> f32 {
@@ -210,7 +217,7 @@ fn quantile(s: &[f32], q: f32) -> f32 {
 pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
     let mut seen: Vec<&str> = vec![];
     let mut p: Vec<f32> = vec![];
-    for l in list {
+    for l in list.iter().take(BASIS) {
         if let Some(ex) = l.ex {
             if l.seller.is_empty() || !seen.contains(&l.seller.as_str()) {
                 seen.push(&l.seller);
@@ -226,15 +233,16 @@ pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
     // если цены просто разбросаны, дешёвые лоты настоящие
     let skip = (1..=3).rev().find(|&i| p.len() >= i + 3 && p[i - 1] < p[i] * 0.4 && p[i + 2] <= p[i] * 2.0).unwrap_or(0);
     let s = &p[skip..];
-    let (low, high) = (quantile(s, 0.1), quantile(s, 0.4));
+    let few = s.len() < FEW;
+    let (low, high) = if few { (s[0], s[s.len() - 1]) } else { (quantile(s, 0.1), quantile(s, 0.4)) };
     let spread = quantile(s, 0.6) / low.max(1e-6);
     let trust = match (s.len(), total) {
-        _ if relaxed > 0 => 1, // это цена похожих вещей, а не такой же
+        _ if few || relaxed > 0 => 1, // это цена похожих вещей, а не такой же
         (8.., _) if spread <= 2.5 => 3,
         (5.., _) if spread <= 8.0 => 2,
         _ => 1,
     };
-    Some(Estimate { ex: quantile(s, 0.25), low, high, bait: if skip > 0 { s[0] } else { 0.0 }, trust })
+    Some(Estimate { ex: quantile(s, 0.25), low, high, bait: if skip > 0 { s[0] } else { 0.0 }, few, trust })
 }
 
 /// 1234.5 -> "1235", 12.34 -> "12.3", 0.034 -> "0.034"

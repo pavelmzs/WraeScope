@@ -78,6 +78,7 @@ struct App {
     store: Store,
     /// Когда просили изучить класс: чтобы не повторять подряд.
     learning: HashMap<String, u64>,
+    picks: eval::Picks,
     game: HWND,
     /// Время файла игры: сменилось — вышел патч, данные рынка устарели.
     game_stamp: u64,
@@ -173,7 +174,7 @@ impl App {
         self.panel.old = None;
         self.panel.state = State::Idle;
         // фильтры, которые игрок настроил сам, не трогаем
-        if !self.panel.touched && self.panel.edit.is_none() {
+        if !self.panel.plan.as_ref().is_some_and(|p| p.chosen) && self.panel.edit.is_none() {
             self.replan();
         }
         self.reprice();
@@ -217,7 +218,8 @@ impl App {
         p.old = None;
         p.open = None;
         coin::retry();
-        p.touched = false;
+        p.custom = false;
+        p.before = None;
         p.note.clear();
         p.message = None;
         p.scan = None;
@@ -338,7 +340,9 @@ impl App {
         let Some(it) = &self.panel.item else { return };
         let class = eval::trade_category(&it.category).filter(|c| ALL.contains(c));
         let known = class.and_then(|c| self.store.get(&league, c));
-        self.panel.plan = Some(eval::plan(self.pack, it, self.cfg.slack / 100.0, known));
+        let mut plan = eval::plan(self.pack, it, self.cfg.slack / 100.0, known);
+        self.picks.settle(format!("{league}\n{it:?}"), &mut plan, std::time::Instant::now());
+        self.panel.plan = Some(plan);
         let now = net::now();
         self.panel.note = match known {
             Some(c) => format!("важность по рынку: {} дорогих и {} дешёвых", c.hi, c.lo),
@@ -547,7 +551,7 @@ impl App {
             Act::Row(i) => {
                 if let Some(r) = self.panel.plan.as_mut().and_then(|p| p.rows.get_mut(i)) {
                     r.on = !r.on;
-                    self.changed();
+                    self.changed(true);
                 }
             }
             Act::Min(i) | Act::Max(i) => {
@@ -561,20 +565,37 @@ impl App {
                 }
             }
             Act::Preset(p) => {
-                if let (Some(plan), Some(it)) = (&mut self.panel.plan, &self.panel.item) {
-                    plan.apply(it, p, self.cfg.slack / 100.0);
-                }
-                self.changed();
-                self.panel.touched = false;
                 if let Some(plan) = &mut self.panel.plan {
-                    plan.strict = p == eval::Preset::Exact;
+                    plan.range(p);
                 }
+                self.panel.custom = false;
+                self.changed(false);
+            }
+            Act::Craft => {
+                let p = &mut self.panel;
+                if let (Some(plan), Some(it)) = (&mut p.plan, &p.item) {
+                    if plan.craft {
+                        // выключили: вернуть строки, которые были до этого
+                        plan.pick(it, false);
+                        if let Some((on, chosen)) = p.before.take() {
+                            plan.mark(&on);
+                            plan.chosen = chosen;
+                        }
+                    } else {
+                        p.before = Some((plan.marks(), plan.chosen));
+                        plan.pick(it, true);
+                    }
+                    if !p.custom {
+                        plan.range(plan.preset);
+                    }
+                }
+                self.changed(false);
             }
             Act::Refresh if self.panel.wait() > 0 => {}
             Act::Refresh => self.press(),
             Act::Similar => {
                 if let Some(p) = &mut self.panel.plan {
-                    p.strict = false;
+                    p.similar = true;
                 }
                 self.press();
             }
@@ -622,7 +643,8 @@ impl App {
                 if v.is_some() || s == "-" {
                     *(if max { &mut r.max } else { &mut r.min }) = v;
                     r.on = true;
-                    self.changed();
+                    self.panel.custom = true;
+                    self.changed(true);
                 }
             }
         }
@@ -630,11 +652,12 @@ impl App {
 
     /// Фильтры изменились: через мгновение искать заново. Биржевой товар сам не ищем,
     /// а если поиск уже ждёт кнопку, то ждём её и дальше.
-    fn changed(&mut self) {
+    /// `own` — игрок сам выбрал строку или число: дальше ищем ровно по ним.
+    fn changed(&mut self, own: bool) {
         self.panel.dirty = true;
-        self.panel.touched = true;
         if let Some(p) = &mut self.panel.plan {
-            p.strict = true;
+            p.similar = false;
+            p.chosen |= own;
         }
         if !matches!(self.panel.state, State::Exchange(_) | State::Ask | State::Limit) {
             unsafe { SetTimer(Some(self.hwnd), T_AUTO, 900, None) };
@@ -678,7 +701,8 @@ impl App {
                 let v = r.value;
                 let f = if matches!(a, Act::Max(_)) { &mut r.max } else { &mut r.min };
                 *f = f.or(v).map(|m| ((m + s) * 100.0).round() / 100.0);
-                self.changed();
+                self.panel.custom = true;
+                self.changed(true);
             }
         } else {
             self.panel.scroll = (self.panel.scroll + if up { -56.0 } else { 56.0 }).clamp(0.0, self.panel.max_scroll);
@@ -796,13 +820,12 @@ impl App {
                 if ours {
                     self.swept(true);
                 }
-                // игрок уже поменял фильтры сам: не трогаем его выбор
-                if here && self.visible && !self.panel.touched && !matches!(self.panel.state, State::Exchange(_)) {
-                    let picked = |p: &Panel| p.plan.as_ref().map(|p| p.rows.iter().filter(|r| r.on).map(|r| r.text.clone()).collect::<Vec<_>>());
-                    let before = picked(&self.panel);
+                // Новые оценки показываем, а выбор строк и цену на экране не трогаем: иначе она меняется сама собой.
+                if here && self.visible && !matches!(self.panel.state, State::Exchange(_)) {
+                    let old = self.panel.plan.take();
                     self.replan();
-                    if before != picked(&self.panel) && !matches!(self.panel.state, State::Ask | State::Limit) {
-                        self.search();
+                    if let (Some(p), Some(old)) = (&mut self.panel.plan, old) {
+                        p.keep(&old);
                     }
                 }
             }
@@ -989,7 +1012,10 @@ impl App {
                     self.cfg.league = if id == 100 { String::new() } else { list[id - 101].clone() };
                     self.cfg.save();
                     if self.league() != cur {
-                        self.panel.touched = false; // фильтры собираем заново под новую лигу
+                        // фильтры собираем заново под новую лигу
+                        if let Some(p) = &mut self.panel.plan {
+                            p.chosen = false;
+                        }
                     }
                     self.switched();
                     self.refresh_prices(true);
@@ -1194,7 +1220,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if let Act::Min(i) | Act::Max(i) = a {
                 if let Some(r) = app.panel.plan.as_mut().and_then(|p| p.rows.get_mut(i)) {
                     *(if matches!(a, Act::Max(_)) { &mut r.max } else { &mut r.min }) = None;
-                    app.changed();
+                    app.panel.custom = true;
+                    app.changed(true);
                 }
                 app.redraw();
             }
@@ -1291,6 +1318,7 @@ pub fn run() {
             net: net::start(hwnd, pack),
             store: Store::load(&std::fs::read_to_string(config::dir().join("market.cache")).unwrap_or_default()),
             learning: HashMap::new(),
+            picks: eval::Picks::default(),
             sweep: 0,
             sweep_missed: false,
             again: false,
