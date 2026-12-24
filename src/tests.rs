@@ -968,6 +968,31 @@ fn chosen_lines_are_never_loosened() {
     assert!(!pl.strict());
 }
 
+/// Белая, синяя и редкая вещь ищутся только среди своей редкости, как бы мягко ни искали. Снятая отметка убирает условие.
+#[test]
+fn rarity_is_strict() {
+    let p = Pack::load();
+    let shop = Shop::default();
+    let mut keys = vec![];
+    for (name, want) in [("Normal", "normal"), ("Magic", "magic"), ("Rare", "rare")] {
+        let it = parse(&p, &format!("Item Class: Rings\nRarity: {name}\n{}Sapphire Ring\n--------\nItem Level: 81\n", if name == "Rare" { "Doom Loop\n" } else { "" })).unwrap();
+        let mut pl = plan(&p, &it, 0.1, None);
+        let asked = |pl: &Plan| (0..3).map(|l| pl.query(&it, &shop, l)["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        for preset in [Preset::Exact, Preset::Quick, Preset::Wide] {
+            pl.range(preset);
+            assert_eq!(asked(&pl), [want; 3], "{name}");
+        }
+        pl.similar = true; // «Показать похожие»
+        assert_eq!(asked(&pl), [want; 3], "{name}");
+        // цена, найденная для другой редкости, из памяти не берётся
+        let key = Recent::key("L", &pl, &it, &shop);
+        assert!(!keys.contains(&key));
+        keys.push(key);
+        pl.rows.iter_mut().filter(|r| r.target == Target::Rarity).for_each(|r| r.on = false);
+        assert_eq!(asked(&pl), ["nonunique"; 3], "{name}");
+    }
+}
+
 /// Когда таких статов много, они лежат в одной группе: отдельные группы trade2 считает слишком сложным запросом.
 #[test]
 fn stats_with_two_ids_share_one_group() {
