@@ -197,6 +197,29 @@ fn second_address() {
     assert_eq!(log, ["POST www.pathofexile.com/api/trade2/sear", "POST pathofexile2.com/api/trade/search/p", "GET pathofexile2.com/api/trade/fetch/0,1", "GET pathofexile2.com/api/trade/fetch/10,"].map(String::from).to_vec());
 }
 
+/// Файл сайта дополняет своё: берётся только то, чего нет или что новее, и свежим он считается при любой версии игры.
+#[test]
+fn site_file_fills_the_gaps() {
+    let now = 1_000_000;
+    let site = "P2MARKET1\n\
+        L\taccessory.ring\t999000\t0\t60\t40\t0.0\t0.0\t7:60:40,9:60:0\n\
+        L\tweapon.bow\t999000\t0\t60\t40\t50.0\t200.5\t9:60:0\n\
+        L\tjewel\t999000\t0\t0\t0\t0.0\t0.0\t\n\
+        L\tweapon.claw\t9999000\t0\t60\t40\t50.0\t200.0\t9:60:0\n\
+        L\tброкен\n";
+    let own = |name: &str, when| Class { league: "L".into(), name: name.into(), when, game: 5, hi: 50, lo: 40, stats: vec![(1, 2, 3)], ..Default::default() };
+    let mut st = Store::default();
+    st.put(own("weapon.bow", 999_500));
+    st.put(own("accessory.ring", 500_000));
+    st.put(own("armour.boots", 500_000));
+    assert_eq!(st.merge(Store::load(site), now), 1);
+    let ring = st.get("L", "accessory.ring").unwrap();
+    assert!(ring.when == 999_000 && ring.fresh(now, 77) && ring.lift(9).0 > 20.0);
+    assert_eq!(st.get("L", "weapon.bow").unwrap().when, 999_500, "своё новее");
+    assert!(st.get("L", "armour.boots").is_some() && st.get("L", "jewel").is_none() && st.get("L", "weapon.claw").is_none());
+    assert_eq!(st.merge(Store::load("<html>502</html>"), now), 0);
+}
+
 /// Рынок собирается по шагам, и оценка меча меняется так, как просил игрок.
 #[test]
 fn market_decides_what_is_strong() {

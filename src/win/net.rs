@@ -4,7 +4,7 @@
 //! поэтому медленный сайт не может задержать поиск, а зависший запрос будет оборван.
 
 use crate::eval::{Plan, Shop};
-use crate::meta::{Class, Progress, Study};
+use crate::meta::{Class, Progress, Store, Study};
 use crate::pack::Pack;
 use crate::parse::Item;
 use crate::price::Market;
@@ -23,6 +23,8 @@ pub enum PriceJob {
     /// `league` пусто — текущая лига сайта; `guess` — её имя, если сайт не ответит.
     Prices { site: String, league: String, guess: String },
     Leagues { site: String },
+    /// Важность аффиксов, собранная сайтом для всех.
+    Affixes { site: String },
 }
 
 pub enum TradeJob {
@@ -39,6 +41,8 @@ pub enum Reply {
     /// Для какой лиги просили курсы (пусто — текущая лига сайта) и что пришло.
     Market(String, Result<Market, String>),
     Leagues(Vec<String>),
+    /// Файл важности с сайта. None: сайт молчит или файла у него нет.
+    Affixes(Option<Store>),
     Search(u32, Result<Found, Trouble>),
     /// Появились новые иконки, окно пора перерисовать.
     Icons,
@@ -270,6 +274,11 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                     if let Ok(r) = http.get(&format!("{}/api/leagues", site.trim_end_matches('/')), 20) {
                         post(target, Reply::Leagues(leagues(&r.body)))
                     }
+                }
+                PriceJob::Affixes { site } => {
+                    let r = http.get(&format!("{}/api/affixes", site.trim_end_matches('/')), 20);
+                    let s = r.ok().filter(|r| r.status == 200).map(|r| Store::load(&String::from_utf8_lossy(&r.body)));
+                    post(target, Reply::Affixes(s));
                 }
             }
         }

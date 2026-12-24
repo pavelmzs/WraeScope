@@ -79,6 +79,9 @@ struct App {
     store: Store,
     /// Когда просили изучить класс: чтобы не повторять подряд.
     learning: HashMap<String, u64>,
+    /// Когда просили у сайта файл важности и ждём ли его сейчас.
+    asked_affixes: u64,
+    affixes_due: bool,
     picks: eval::Picks,
     game: HWND,
     /// Время файла игры: сменилось — вышел патч, данные рынка устарели.
@@ -360,10 +363,34 @@ impl App {
         if known.is_none() {
             self.panel.note = "изучаю рынок таких вещей…".into();
         }
+        // сначала готовый файл сайта, и только чего в нём нет, изучаем сами
+        if self.ask_affixes() {
+            return;
+        }
         let asked = self.learning.entry(class.into()).or_insert(0);
         if now.saturating_sub(*asked) > 180 {
             *asked = now;
             let _ = self.net.trade.send(TradeJob::Learn { league, class: class.into(), game: self.game_stamp, urgent: true });
+        }
+    }
+
+    /// Попросить у сайта готовую важность аффиксов, не чаще раза в полчаса. true — ответ ещё впереди.
+    fn ask_affixes(&mut self) -> bool {
+        let now = net::now();
+        if !self.affixes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_affixes) > 1800 {
+            self.asked_affixes = now;
+            self.affixes_due = self.net.price.send(PriceJob::Affixes { site: self.cfg.site.clone() }).is_ok();
+        }
+        self.affixes_due
+    }
+
+    /// Важность пересчитана: оценки показываем новые, а выбор строк и цену на экране не трогаем,
+    /// иначе она меняется сама собой.
+    fn reweigh(&mut self) {
+        let old = self.panel.plan.take();
+        self.replan();
+        if let (Some(p), Some(old)) = (&mut self.panel.plan, old) {
+            p.keep(&old);
         }
     }
 
@@ -801,13 +828,25 @@ impl App {
                 if ours {
                     self.swept(true);
                 }
-                // Новые оценки показываем, а выбор строк и цену на экране не трогаем: иначе она меняется сама собой.
                 if here && self.visible && !matches!(self.panel.state, State::Exchange(_)) {
-                    let old = self.panel.plan.take();
-                    self.replan();
-                    if let (Some(p), Some(old)) = (&mut self.panel.plan, old) {
-                        p.keep(&old);
+                    self.reweigh();
+                }
+            }
+            Reply::Affixes(s) => {
+                self.affixes_due = false;
+                match s {
+                    Some(s) => {
+                        let (all, taken) = (s.list.len(), self.store.merge(s, net::now()));
+                        log(&format!("важность с сайта: классов {all}, взято {taken}"));
+                        if taken > 0 {
+                            let _ = std::fs::write(config::dir().join("market.cache"), self.store.save());
+                        }
                     }
+                    None => log("важность с сайта: файла нет, изучаю рынок сам"),
+                }
+                // предмет на экране ждал этого файла: оценить по нему или начать изучать самим
+                if self.visible && self.panel.item.is_some() && !matches!(self.panel.state, State::Exchange(_)) {
+                    self.reweigh();
                 }
             }
             Reply::Scan(gen, r) => {
@@ -1000,6 +1039,9 @@ impl App {
                 6 => {
                     let now = net::now();
                     let need: Vec<&str> = ALL.iter().copied().filter(|c| !self.store.get(&cur, c).is_some_and(|c| c.fresh(now, self.game_stamp))).collect();
+                    if need.is_empty() {
+                        return self.balloon("Рынок изучен", "Важность аффиксов уже свежая для всех классов предметов.");
+                    }
                     self.sweep = need.len();
                     self.sweep_missed = false;
                     for c in need {
@@ -1314,6 +1356,8 @@ pub fn run() {
             net: net::start(hwnd, pack),
             store: Store::load(&std::fs::read_to_string(config::dir().join("market.cache")).unwrap_or_default()),
             learning: HashMap::new(),
+            asked_affixes: 0,
+            affixes_due: false,
             picks: eval::Picks::default(),
             sweep: 0,
             sweep_missed: false,
@@ -1344,6 +1388,7 @@ pub fn run() {
         a.reload();
         if !site.is_empty() {
             let _ = a.net.price.send(PriceJob::Leagues { site });
+            a.ask_affixes();
         }
         a.balloon(if updated { concat!("WraeScope обновлён до ", env!("CARGO_PKG_VERSION")) } else { "WraeScope запущен" }, &format!("Наведи курсор на предмет или книгу экспедиции в игре и нажми {}.", a.cfg.hotkey));
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);

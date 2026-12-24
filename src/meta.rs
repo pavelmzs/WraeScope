@@ -3,7 +3,8 @@
 //! Для класса предметов берём с trade2 две выборки редких вещей: дорогие и дешёвые, и считаем,
 //! во сколько раз чаще стат встречается у дорогих. Списка «хороших» статов в программе нет.
 //! Данные хранятся в market.cache отдельно для каждой лиги и пересобираются, когда вышла новая
-//! лига, обновилась игра или прошло несколько дней.
+//! лига, обновилась игра или прошло несколько дней. Сначала берём готовый файл сайта, он собирает то же самое
+//! для всех сразу; сами изучаем только то, чего в нём нет.
 
 use crate::trade::{Client, Http};
 use crate::price::Listing;
@@ -118,6 +119,21 @@ impl Store {
     pub fn put(&mut self, c: Class) {
         self.list.retain(|x| !(x.league == c.league && x.name == c.name));
         self.list.push(c);
+    }
+
+    /// Готовый файл сайта: берём классы, которых у нас нет или которые там новее. Сколько взято.
+    /// Свой более свежий класс остаётся: игрок изучил его сам.
+    pub fn merge(&mut self, site: Store, now: u64) -> usize {
+        let mut taken = 0;
+        for c in site.list {
+            // время из будущего держало бы запись свежей вечно
+            let usable = c.hi > 0 && c.lo > 0 && !c.stats.is_empty() && c.when <= now + 3600;
+            if usable && self.get(&c.league, &c.name).map_or(true, |mine| mine.when < c.when) {
+                self.put(c);
+                taken += 1;
+            }
+        }
+        taken
     }
 
     pub fn save(&self) -> String {
