@@ -168,6 +168,8 @@ pub struct Plan {
     pub type_en: Option<String>,
     pub name_en: Option<String>,
     corrupted: bool,
+    /// Строки выбрал игрок: ищем ровно по ним и мягче сами не делаем.
+    pub strict: bool,
 }
 
 /// Что показывать в списке лотов.
@@ -533,7 +535,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     rows.sort_by_key(|r| r.sect); // порядок внутри части остаётся как в игре
 
-    let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted };
+    let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, strict: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
     p.apply(it, Preset::Quick, slack);
     p
@@ -552,6 +554,7 @@ impl Plan {
     /// Включить режим: заново выбрать строки и границы.
     pub fn apply(&mut self, it: &Item, preset: Preset, slack: f32) {
         self.preset = preset;
+        self.strict = preset == Preset::Exact;
         let slack = match preset {
             Preset::Exact => 0.0,
             Preset::Wide => slack.max(0.1) * 2.0,
@@ -645,11 +648,19 @@ impl Plan {
         self.name_en.is_some() || self.type_en.is_some() || (self.category.is_some() && self.active() > 0)
     }
 
-    /// `level` — насколько мягко искать: 0 — всё как отмечено; 1 — можно без одного стата, без характеристик и гнёзд;
-    /// 2 — только два главных стата, а уникальная вещь — просто по имени, без значений.
+    /// Сколько ступеней мягкости разрешено этому поиску.
+    pub fn levels(&self) -> u8 {
+        if self.strict { 1 } else { 3 }
+    }
+
+    /// `level` — насколько мягко искать: 0 — всё как отмечено; 1 — можно без одного стата и без гнёзд, УВС и защита от 85%;
+    /// 2 — только два главных стата, УВС и защита от 70%, а уникальная вещь — просто по имени, без значений.
     pub fn query(&self, it: &Item, shop: &Shop, level: u8) -> Value {
         let mut filters: Vec<Value> = vec![];
-        let mut groups: Vec<Value> = vec![];
+        // Стат, у которого несколько ID (обычный или ремесленный). Все они лежат в одной группе «не меньше стольких-то»:
+        // отдельная группа на каждый стоит на trade2 около 12 единиц сложности из примерно 50 разрешённых.
+        let mut either: Vec<Value> = vec![];
+        let mut pairs = 0;
         let mut f: Map<String, Value> = Map::new();
         let mut put = |g: &str, k: &str, v: Value| {
             f.entry(g).or_insert_with(|| json!({"filters": {}}))["filters"][k] = v;
@@ -666,29 +677,39 @@ impl Plan {
                 }
             }
             match &r.target {
-                Target::Num(_, _) if level > 0 && matches!(r.sect, Sect::Props | Sect::Sockets) && !it.is_gem => {}
+                Target::Num(..) if level > 0 && r.sect == Sect::Sockets && !it.is_gem => {}
+                Target::Num(g, k) if level > 0 && r.sect == Sect::Props && !it.is_gem => {
+                    // УВС и защиту не выбрасываем совсем: иначе к мечу на 700 подмешиваются мечи на 200
+                    if let Some(v) = r.min {
+                        put(g, k, json!({"min": number(round_min(v * if level == 1 { 0.85 } else { 0.7 }, r.decimal))}));
+                    }
+                }
                 Target::Num(g, k) => {
                     if !range.is_empty() {
                         put(g, k, Value::Object(range))
                     }
                 }
                 Target::Stat(_) if level == 2 && it.rarity == Rarity::Unique => {}
-                Target::Stat(_) if level == 2 && filters.len() + groups.len() >= 2 => {}
-                Target::Stat(ids) if ids.len() == 1 || level == 1 => filters.push(json!({"id": ids[0], "value": range})),
+                Target::Stat(_) if level == 2 && filters.len() + pairs >= 2 => {}
+                Target::Stat(ids) if ids.len() == 1 => filters.push(json!({"id": ids[0], "value": range})),
                 Target::Stat(ids) => {
-                    let f: Vec<Value> = ids.iter().map(|i| json!({"id": i, "value": range})).collect();
-                    groups.push(json!({"type": "count", "value": {"min": 1}, "filters": f}));
+                    pairs += 1;
+                    either.extend(ids.iter().map(|i| json!({"id": i, "value": range})));
                 }
                 _ => {}
             }
         }
-        let main = if level == 1 && filters.len() >= 2 {
-            json!({"type": "count", "value": {"min": filters.len() - 1}, "filters": filters})
+        let all = filters.len() + pairs;
+        let stats = if level == 1 && all >= 2 {
+            filters.append(&mut either);
+            vec![json!({"type": "count", "value": {"min": all - 1}, "filters": filters})]
         } else {
-            json!({"type": "and", "filters": filters})
+            let mut s = vec![json!({"type": "and", "filters": filters})];
+            if pairs > 0 {
+                s.push(json!({"type": "count", "value": {"min": pairs}, "filters": either}));
+            }
+            s
         };
-        let mut stats = vec![main];
-        stats.append(&mut groups);
 
         let mut q = json!({"status": {"option": shop.status}, "stats": stats});
         if let Some(n) = &self.name_en {

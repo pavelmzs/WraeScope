@@ -859,6 +859,98 @@ fn cut_search_goes_on() {
     assert_eq!(h.sent(), n + 1);
 }
 
+/// Строки выбрал игрок: чужих вещей вместо его меча не будет, и на поиск уходит один запрос.
+#[test]
+fn chosen_lines_are_never_loosened() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    for r in pl.rows.iter_mut().filter(|r| matches!(r.target, Target::Num(_, "dps"))) {
+        r.on = true;
+        r.min = Some(625.0);
+    }
+    let shop = Shop::default();
+    let dps = |pl: &Plan, l| pl.query(&it, &shop, l)["query"]["filters"]["equipment_filters"]["filters"]["dps"]["min"].as_f64();
+    // даже в мягком поиске УВС остаётся
+    assert_eq!([dps(&pl, 0), dps(&pl, 1), dps(&pl, 2)], [Some(625.0), Some(531.0), Some(437.0)]);
+    let soft = Recent::key("L", &pl, &it, &shop);
+    pl.strict = true;
+    assert_ne!(Recent::key("L", &pl, &it, &shop), soft);
+    let h = Fake::new(9);
+    let f = Client::default().first(&h, "L", &pl, &it, &shop).unwrap();
+    assert_eq!((f.total, f.relaxed, h.log.borrow().len()), (0, 0, 1));
+    pl.strict = false;
+    Client::default().first(&h, "L", &pl, &it, &shop).unwrap();
+    assert_eq!(h.log.borrow().len(), 4);
+    pl.apply(&it, Preset::Exact, 0.1);
+    assert!(pl.strict);
+    pl.apply(&it, Preset::Quick, 0.1);
+    assert!(!pl.strict);
+}
+
+/// Все варианты статов лежат в одной группе: отдельные группы trade2 считает слишком сложным запросом.
+#[test]
+fn stats_with_two_ids_share_one_group() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    let mut n = 0;
+    for r in pl.rows.iter_mut() {
+        r.on = false;
+        if let (true, Target::Stat(ids)) = (r.is_mod(), &mut r.target) {
+            let twin = ids[0].replace("explicit", "fractured");
+            *ids = vec![ids[0].clone(), twin];
+            r.on = true;
+            n += 1;
+        }
+    }
+    assert!(n >= 5);
+    let shape = |l| {
+        let q = pl.query(&it, &Shop::default(), l);
+        q["query"]["stats"].as_array().unwrap().iter().map(|g| (g["filters"].as_array().unwrap().len(), g["value"]["min"].as_u64())).collect::<Vec<_>>()
+    };
+    assert_eq!(shape(0), [(0, None), (n * 2, Some(n as u64))]);
+    assert_eq!(shape(1), [(n * 2, Some(n as u64 - 1))]);
+    assert_eq!(shape(2), [(0, None), (4, Some(2))]);
+}
+
+/// Три поиска за минуту идут сами, четвёртый ждёт кнопку. Память кнопки не ждёт, после лимита клик возвращает автопоиск.
+#[test]
+fn fourth_search_waits_for_the_button() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let (pl, shop) = (plan(&p, &it, 0.1, None), Shop::default());
+    let (h, mut d) = (Strict::new(), Desk::default());
+    let mut go = |league: &str, again: bool| d.search(&h, league, &pl, &it, &shop, again, &mut |_| ()).map(|_| h.sent());
+    assert_eq!([go("A", false), go("B", false), go("C", false)], [Ok(3), Ok(6), Ok(9)]);
+    assert_eq!(go("D", false), Err(Trouble::Ask));
+    assert_eq!(go("A", false), Ok(9));
+    assert_eq!(go("D", true), Ok(12));
+    assert_eq!(go("E", false), Err(Trouble::Ask));
+    // лимит: клик снимает паузу и снова включает автопоиск, хотя поисков за минуту уже много
+    let (h, mut d) = (Strict::new(), Desk::default());
+    let mut go = |league: &str, again: bool| d.search(&h, league, &pl, &it, &shop, again, &mut |_| ()).map(|_| ());
+    assert!(go("A", false).is_ok() && go("B", false).is_ok());
+    h.wait.set(Some(0));
+    assert!(matches!(go("C", false), Err(Trouble::Limit(_))));
+    h.wait.set(None);
+    assert!(matches!(go("C", false), Err(Trouble::Limit(_))));
+    assert_eq!([go("C", true), go("D", false)], [Ok(()), Ok(())]);
+    assert!(d.busy(Instant::now()) && !d.busy(Instant::now() + Duration::from_secs(12)));
+}
+
+#[test]
+fn nearly_spent_limit_needs_the_button() {
+    let (mut l, t) = (Limiter::new(&[(5, 10), (15, 60)]), Instant::now());
+    for i in 0..9 {
+        l.hit(t + Duration::from_secs(i * 3));
+    }
+    let now = t + Duration::from_secs(27);
+    assert!(!l.tight(now));
+    l.hit(now);
+    assert!(l.tight(now) && !l.tight(t + Duration::from_secs(70)));
+}
+
 mod updating {
     use crate::update::*;
     use sha2::{Digest, Sha256};

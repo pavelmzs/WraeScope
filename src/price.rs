@@ -229,8 +229,8 @@ pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
     let (low, high) = (quantile(s, 0.1), quantile(s, 0.4));
     let spread = quantile(s, 0.6) / low.max(1e-6);
     let trust = match (s.len(), total) {
-        _ if relaxed >= 2 => 1,
-        (8.., _) if spread <= 2.5 && relaxed == 0 => 3,
+        _ if relaxed > 0 => 1, // это цена похожих вещей, а не такой же
+        (8.., _) if spread <= 2.5 => 3,
         (5.., _) if spread <= 8.0 => 2,
         _ => 1,
     };

@@ -57,6 +57,8 @@ pub enum Act {
     Max(usize),
     Preset(Preset),
     Refresh,
+    /// Искать мягче, чем отмечено: только по просьбе игрока.
+    Similar,
     /// Список: 0 — валюта цены, 1 — кто продаёт, 2 — когда выставлено.
     Pick(u8),
     /// Раскрыть лот.
@@ -78,6 +80,8 @@ pub enum State {
     Fail(String),
     /// Упёрлись в лимит trade2; сколько ждать, лежит в `Panel::limit`.
     Limit,
+    /// Поисков подряд было много, следующий ждёт кнопку.
+    Ask,
 }
 
 /// Полоса о новой версии программы под заголовком.
@@ -298,6 +302,9 @@ impl Panel {
             }
         }
         if self.item.is_some() {
+            if self.plan.as_ref().is_some_and(|p| p.searchable()) {
+                y = self.go(c, x0, y, width, ru);
+            }
             let r = Rect::new(x0 + 10.0, y, width - 20.0, 78.0);
             c.fill(r, 8.0, CARD);
             self.price(c, r, market, ru);
@@ -306,7 +313,7 @@ impl Panel {
                 y = self.market_bar(c, x0, y, width, ru);
                 let (found, e, fresh) = match (&self.state, &self.old) {
                     (State::Done(f, e), _) => (Some(f.clone()), *e, true),
-                    (State::Busy | State::Limit, Some(f)) => (Some(f.clone()), None, false),
+                    (State::Busy | State::Limit | State::Ask, Some(f)) => (Some(f.clone()), None, false),
                     _ => (None, None, true),
                 };
                 if let Some(f) = found {
@@ -497,6 +504,40 @@ impl Panel {
         y + 46.0 + 8.0
     }
 
+    /// Точных лотов меньше трёх, а мягче без спроса не ищем.
+    fn lonely(&self) -> bool {
+        !self.dirty && self.plan.as_ref().is_some_and(|p| p.strict) && matches!(&self.state, State::Done(f, _) if f.total < 3)
+    }
+
+    // ------------------------------------------------------------------ кнопка поиска
+    /// Сразу под строками предмета, большая и по центру. Она же показывает отсчёт лимита.
+    fn go(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32, ru: bool) -> f32 {
+        let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+        let left = self.wait();
+        let busy = matches!(self.state, State::Busy);
+        let s = match &self.state {
+            _ if left > 0 => format!("{} {}", t("Лимит trade2, ещё", "trade2 limit,"), mmss(left)),
+            State::Busy => t("Ищу…", "Searching…").into(),
+            State::Fail(_) if !self.dirty => t("Повторить", "Retry").into(),
+            State::Exchange(_) => t("Найти лоты", "Find listings").into(),
+            State::Done(..) if !self.dirty && self.limit.is_none() => t("Обновить", "Refresh").into(),
+            _ => t("Искать", "Search").to_string(),
+        };
+        let w = (width - 20.0).min(300.0);
+        let r = Rect::new(x0 + (width - w) / 2.0, y, w, 38.0);
+        let hot = left == 0 && !busy && self.hit(r, Act::Refresh);
+        // золотая — поиск ждёт нажатия, серая — цена уже свежая
+        let need = left == 0 && !busy && (self.dirty || self.limit.is_some() || !matches!(self.state, State::Done(..)));
+        c.fill(r, 8.0, match (need, hot) {
+            (true, hot) => Color(GOLD.0, if hot { 0.45 } else { 0.3 }),
+            (_, true) => CARD_HOT,
+            _ => CARD,
+        });
+        c.stroke(r, 8.0, 1.0, if need { GOLD } else { LINE });
+        c.text(&s, font(16.0, true), r, Align::Center, false, if left > 0 || busy { DIM } else { TEXT });
+        y + 38.0 + 8.0
+    }
+
     // ------------------------------------------------------------------ цена
     fn price(&mut self, c: &mut Canvas, r: Rect, m: &Market, ru: bool) {
         let t = |a: &'static str, b: &'static str| if ru { a } else { b };
@@ -516,6 +557,10 @@ impl Panel {
                     t("Нажми «Искать», дальше поиск снова пойдёт сам", "Press Search to resume automatic search").into()
                 };
                 line(c, 38.0, 34.0, &s, F_SMALL, DIM);
+            }
+            State::Ask => {
+                line(c, 10.0, 26.0, t("Выбери строки и нажми «Искать»", "Pick the lines and press Search"), font(16.0, true), TEXT);
+                line(c, 38.0, 34.0, t("Поисков подряд было много, берегу лимит trade2. Через минуту предметы снова ищутся сами", "Many searches in a row, saving the trade2 limit. New items search by themselves again in a minute"), F_SMALL, DIM);
             }
             State::Fail(e) => {
                 line(c, 5.0, 20.0, t("Цена не получена", "No price"), F_BOLD, BAD);
@@ -537,7 +582,9 @@ impl Panel {
                 }
             }
             State::Done(f, None) => {
-                let (a, b) = if f.total == 0 {
+                let (a, b) = if self.lonely() && f.total == 0 {
+                    (t("Точно таких вещей на продаже нет", "Nothing exactly like this for sale"), t("Сними пару строк, уменьши числа или нажми «Показать похожие»", "Untick a few lines, lower the numbers or press Show similar"))
+                } else if f.total == 0 {
                     (t("Похожих вещей нет", "No similar items"), t("Сними пару строк или уменьши числа. Возможно, вещь редкая и дорогая.", "Untick a few lines or lower the numbers."))
                 } else if m.len() == 0 {
                     (t("Нет курса валют", "No currency rates"), t("Лоты ниже, но сложить их в одну цену не могу: курсы ещё не загрузились.", "Listings are below; the rates have not loaded yet."))
@@ -551,7 +598,7 @@ impl Panel {
                 }
             }
             State::Done(f, Some(e)) => {
-                let head = t("Оценочная стоимость", "Estimated value");
+                let head = if f.relaxed > 0 { t("Цена похожих вещей, не точно такой", "Price of similar items, not exact") } else { t("Оценочная стоимость", "Estimated value") };
                 let aged = f.at.and_then(|t| old(t, ru)).map(|a| format!("{head}  ·  {a}"));
                 line(c, 5.0, 16.0, aged.as_deref().unwrap_or(head), F_LABEL, DIM);
                 self.big(c, r, e.ex, m, true);
@@ -613,20 +660,14 @@ impl Panel {
         let hot = self.hit(web, Act::Web);
         c.text(how, F_SMALL, web, Align::Center, false, if hot { GOLD } else { DIM });
         c.line((web.x + 6.0, y + 19.0), (web.x + 6.0 + w, y + 19.0), 1.0, if hot { GOLD } else { LINE });
-        let left = self.wait();
-        let timer = format!("{} {}", t("Лимит", "Limit"), mmss(left));
-        let s = match (&self.state, self.dirty) {
-            _ if left > 0 => timer.as_str(),
-            _ if self.limit.is_some() => t("Искать", "Search"),
-            (State::Fail(_), _) => t("Повторить", "Retry"),
-            (State::Exchange(_) | State::Idle, _) => t("Найти лоты", "Find listings"),
-            _ => t("Обновить", "Refresh"),
-        };
-        let r = Rect::new(x0 + width - 102.0, y, 92.0, 22.0);
-        let hot = left == 0 && self.hit(r, Act::Refresh);
-        let need = left == 0 && (self.limit.is_some() || matches!(self.state, State::Fail(_) | State::Exchange(_) | State::Idle));
-        c.fill(r, 5.0, if hot { CARD_HOT } else { CARD });
-        c.text(s, F_SMALL, r, Align::Center, false, if need { GOLD } else if left > 0 { DIM } else { TEXT });
+        // строки выбрал игрок, а таких вещей почти нет: похожие — только по его просьбе
+        if self.lonely() {
+            let r = Rect::new(x0 + width - 130.0, y, 120.0, 22.0);
+            let ready = self.wait() == 0;
+            let hot = ready && self.hit(r, Act::Similar);
+            c.fill(r, 5.0, if hot { CARD_HOT } else { CARD });
+            c.text(t("Показать похожие", "Show similar"), F_SMALL, r, Align::Center, false, if ready { GOLD } else { FAINT });
+        }
         y += 28.0;
 
         let money = match self.shop.currency {

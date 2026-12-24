@@ -370,6 +370,17 @@ impl App {
         false
     }
 
+    /// Игрок сам начал поиск: кнопкой или клавишей Enter.
+    fn press(&mut self) {
+        if self.panel.wait() > 0 {
+            return;
+        }
+        self.panel.limit = None; // клик игрока снимает паузу, дальше поиск снова идёт сам
+        self.again = true;
+        self.search();
+        self.again = false;
+    }
+
     fn search(&mut self) {
         let (Some(it), Some(plan)) = (self.panel.item.clone(), self.panel.plan.clone()) else { return };
         if !plan.searchable() {
@@ -555,13 +566,17 @@ impl App {
                 }
                 self.changed();
                 self.panel.touched = false;
+                if let Some(plan) = &mut self.panel.plan {
+                    plan.strict = p == eval::Preset::Exact;
+                }
             }
             Act::Refresh if self.panel.wait() > 0 => {}
-            Act::Refresh => {
-                self.panel.limit = None; // клик игрока снимает паузу, дальше поиск снова идёт сам
-                self.again = true;
-                self.search();
-                self.again = false;
+            Act::Refresh => self.press(),
+            Act::Similar => {
+                if let Some(p) = &mut self.panel.plan {
+                    p.strict = false;
+                }
+                self.press();
             }
             Act::Update => return self.upgrade(),
             Act::Pick(n) => return self.pick(n),
@@ -613,11 +628,15 @@ impl App {
         }
     }
 
-    /// Фильтры изменились: через мгновение искать заново. Биржевой товар сам не ищем.
+    /// Фильтры изменились: через мгновение искать заново. Биржевой товар сам не ищем,
+    /// а если поиск уже ждёт кнопку, то ждём её и дальше.
     fn changed(&mut self) {
         self.panel.dirty = true;
         self.panel.touched = true;
-        if !matches!(self.panel.state, State::Exchange(_)) {
+        if let Some(p) = &mut self.panel.plan {
+            p.strict = true;
+        }
+        if !matches!(self.panel.state, State::Exchange(_) | State::Ask | State::Limit) {
             unsafe { SetTimer(Some(self.hwnd), T_AUTO, 900, None) };
         }
     }
@@ -674,7 +693,7 @@ impl App {
             '\r' => {
                 self.commit(true);
                 if self.panel.dirty {
-                    self.search();
+                    self.press();
                 }
             }
             c if s.len() < 7 => s.push(c),
@@ -722,7 +741,7 @@ impl App {
                 }
                 // цены пришли позже предмета: пересчитать то, что уже на экране
                 if self.visible {
-                    if matches!(self.panel.state, State::Idle | State::Limit | State::Fail(_) | State::Exchange(_)) && self.panel.item.is_some() {
+                    if matches!(self.panel.state, State::Idle | State::Limit | State::Ask | State::Fail(_) | State::Exchange(_)) && self.panel.item.is_some() {
                         // товара нет в курсах этой лиги: как и при проверке, искать лотами
                         if !self.exchange() && self.panel.item.as_ref().is_some_and(on_exchange) {
                             self.search();
@@ -782,7 +801,7 @@ impl App {
                     let picked = |p: &Panel| p.plan.as_ref().map(|p| p.rows.iter().filter(|r| r.on).map(|r| r.text.clone()).collect::<Vec<_>>());
                     let before = picked(&self.panel);
                     self.replan();
-                    if before != picked(&self.panel) {
+                    if before != picked(&self.panel) && !matches!(self.panel.state, State::Ask | State::Limit) {
                         self.search();
                     }
                 }
@@ -812,6 +831,7 @@ impl App {
                 match r {
                     Ok(f) => self.finish(f),
                     Err(Trouble::Other(e)) => self.panel.state = State::Fail(e),
+                    Err(Trouble::Ask) => self.panel.state = State::Ask,
                     Err(Trouble::Limit(_)) => {}
                 }
             }

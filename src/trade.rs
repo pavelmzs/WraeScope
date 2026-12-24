@@ -57,6 +57,11 @@ impl Limiter {
         self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 2 < max)
     }
 
+    /// Занято две трети минутного или более долгого правила: запас пора беречь.
+    pub fn tight(&self, now: Instant) -> bool {
+        self.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 3 >= max * 2)
+    }
+
     pub fn hit(&mut self, now: Instant) {
         let keep = Duration::from_secs(self.rules.iter().map(|r| r.1).max().unwrap_or(60) + 1);
         self.hits.retain(|h| now.duration_since(*h) < keep);
@@ -207,7 +212,7 @@ impl Recent {
 
     pub fn key(league: &str, plan: &Plan, it: &Item, shop: &Shop) -> String {
         // мягкие уровни входят в ключ: они зависят не только от точного запроса
-        (0..3).fold(league.to_string(), |k, level| format!("{k}\n{}", plan.query(it, shop, level)))
+        (0..plan.levels()).fold(league.to_string(), |k, level| format!("{k}\n{}", plan.query(it, shop, level)))
     }
 
     pub fn get(&self, key: &str, now: Instant) -> Option<&Found> {
@@ -228,6 +233,8 @@ impl Recent {
 pub enum Trouble {
     /// Лимит trade2: искать можно с этого момента, и только когда игрок нажмёт кнопку.
     Limit(Instant),
+    /// Поисков подряд уже много: следующий начнёт игрок кнопкой.
+    Ask,
     Other(String),
 }
 
@@ -238,9 +245,27 @@ pub struct Desk {
     pub client: Client,
     recent: Recent,
     hold: Option<Instant>,
+    /// Когда были последние поиски игрока, дошедшие до trade2.
+    runs: Vec<Instant>,
 }
 
 impl Desk {
+    /// Столько поисков за `CALM` начинаются сами, дальше нужна кнопка.
+    pub const BURST: usize = 3;
+    pub const CALM: Duration = Duration::from_secs(60);
+    /// Столько после поиска игрока фон не трогает trade2: на пять поисков в 10 секунд нужны все места.
+    const QUIET: Duration = Duration::from_secs(11);
+
+    /// Можно ли начать поиск без кнопки.
+    fn free(&self, now: Instant) -> bool {
+        self.runs.iter().filter(|t| now.duration_since(**t) < Self::CALM).count() < Self::BURST && !self.client.tight(now)
+    }
+
+    /// Игрок только что искал: фоновое изучение рынка ждёт.
+    pub fn busy(&self, now: Instant) -> bool {
+        self.runs.last().is_some_and(|t| now.duration_since(*t) < Self::QUIET)
+    }
+
     /// Ждём игрока: фоновое изучение рынка тоже стоит, чтобы не съедать освободившийся лимит.
     pub fn held(&self) -> bool {
         self.hold.is_some()
@@ -262,8 +287,15 @@ impl Desk {
         }
         match self.hold {
             Some(t) if !again || Instant::now() < t => return Err(Trouble::Limit(t)),
-            _ => self.hold = None,
+            Some(_) => {
+                self.hold = None;
+                self.runs.clear();
+            }
+            None if !again && !self.free(Instant::now()) => return Err(Trouble::Ask),
+            None => {}
         }
+        self.runs.retain(|t| t.elapsed() < Self::CALM);
+        self.runs.push(Instant::now());
         let mut f = self.client.first(http, league, plan, it, shop).map_err(|e| self.trouble(e))?;
         f.at = Some(Instant::now());
         if f.more() {
@@ -341,7 +373,7 @@ pub fn unix(iso: &str) -> Option<u64> {
 
 fn trouble(status: u32, api: Option<ApiError>) -> String {
     match (status, api) {
-        (_, Some(e)) if e.message.contains("too complex") => "Слишком сложный запрос. Сними пару галочек.".into(),
+        (_, Some(e)) if e.message.contains("too complex") => "Сайт trade2 не принимает столько условий сразу, это его ограничение. Сними пару строк.".into(),
         (_, Some(e)) => format!("trade2: {}", e.message),
         (401 | 403, _) => "trade2 не пускает запрос (доступ закрыт). Попробуй позже или открой поиск на сайте.".into(),
         (s, _) if s >= 500 => "trade2 сейчас не отвечает, такое бывает при обслуживании.".into(),
@@ -353,6 +385,10 @@ impl Client {
     /// Есть ли запас для фоновых запросов: занято меньше половины каждого лимита.
     pub fn spare(&self) -> bool {
         self.search.spare(Instant::now()) && self.fetch.spare(Instant::now())
+    }
+
+    fn tight(&self, now: Instant) -> bool {
+        self.search.tight(now)
     }
 
     fn call(&mut self, http: &dyn Http, search: bool, method: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
@@ -422,6 +458,7 @@ impl Client {
     }
 
     /// Поиск с первой страницей лотов: точный, а если лотов меньше трёх — всё мягче, пока не найдутся похожие.
+    /// Если строки выбрал игрок, поиск только точный.
     pub fn first(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop) -> Result<Found, String> {
         let mut best: Option<(u8, SearchBody)> = None;
         let mut sent = String::new();
@@ -443,7 +480,7 @@ impl Client {
         if from > 0 {
             sent = plan.query(it, shop, from - 1).to_string();
         }
-        for level in from..3u8 {
+        for level in from..plan.levels() {
             // Поиск по одному имени даёт цену худших экземпляров. Пара лотов с похожими значениями ближе к правде.
             if level == 2 && it.rarity == Rarity::Unique && best.as_ref().is_some_and(|x| !x.1.result.is_empty()) {
                 break;

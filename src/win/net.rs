@@ -324,6 +324,7 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                         Ok(f) if desk.client.status == 0 => format!("поиск {gen}: взят из памяти, лотов {}", f.list.len()),
                         Ok(f) => format!("поиск {gen}: найдено {}, загружено {}, мягкость {}", f.total, f.list.len(), f.relaxed),
                         Err(Trouble::Limit(t)) => format!("поиск {gen}: лимит trade2, ещё {} с, дальше жду кнопку", t.saturating_duration_since(Instant::now()).as_secs()),
+                        Err(Trouble::Ask) => format!("поиск {gen}: поисков подряд много, жду кнопку"),
                         Err(Trouble::Other(e)) => format!("поиск {gen}: {e}"),
                     });
                     post(target, Reply::Search(gen, r));
@@ -334,7 +335,7 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 }
                 _ => {
                     // сразу после новой задачи ждём: следом обычно приходит поиск игрока, он важнее
-                    if woken || desk.held() || !desk.client.spare() {
+                    if woken || desk.held() || desk.busy(Instant::now()) || !desk.client.spare() {
                         continue;
                     }
                     match study.step(&mut desk.client, &http, now(), Instant::now()) {
