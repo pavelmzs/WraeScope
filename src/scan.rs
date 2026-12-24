@@ -471,17 +471,52 @@ pub fn items(names: &Names, lines: &[Vec<Word>], edge: std::ops::Range<f32>) -> 
     out
 }
 
+/// Часть снимка по высоте, где лежат светлые строки книги: страница под ними темнее.
+fn paper(g: &Gray) -> Option<std::ops::Range<usize>> {
+    let (a, b) = (g.w * 60 / 100, g.w * 97 / 100);
+    let light = |y: usize| g.px[y * g.w + a..y * g.w + b].iter().filter(|p| **p >= 240).count() * 10 >= (b - a) * 4;
+    // тонкие светлые линии бывают и в рисунке переплёта
+    let thick = (g.h / 60).max(4);
+    let (mut run, mut out) = (0, None::<std::ops::Range<usize>>);
+    for y in 0..g.h {
+        run = if light(y) { run + 1 } else { 0 };
+        if run >= thick {
+            out = Some(out.map_or(y + 1 - run, |r| r.start)..y + 1);
+        }
+    }
+    out
+}
+
 /// Награды со снимка книги. `edge` — правый край строк в долях ширины, `again` читает кусок снимка ещё раз.
 /// Второй раз читаются только строки, где с первого не всё ясно.
 pub fn page(names: &Names, market: &Market, g: &Gray, edge: std::ops::Range<f32>, lines: &[Vec<Word>], again: impl Fn(&Gray) -> Vec<Vec<Word>>, log: impl Fn(String)) -> Vec<Found> {
     let w = g.w as f32;
     let border = edge.start * w..edge.end * w;
-    let mut f = items(names, lines, border.clone());
-    // строки книги прижаты к правому краю; если таких нет, это не книга
-    if !lines.iter().any(|l| l.last().is_some_and(|w| border.contains(&(w.x + w.w)))) || !f.iter().any(|x| x.clear()) {
-        return vec![];
-    }
     let text = |l: &[Vec<Word>]| l.iter().flatten().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    let clear = |f: &[Found]| f.iter().filter(|x| x.clear()).count();
+    // строки книги прижаты к правому краю; если таких нет, это не книга
+    let book = |l: &[Vec<Word>]| {
+        let f = items(names, l, border.clone());
+        if l.iter().any(|l| l.last().is_some_and(|w| border.contains(&(w.x + w.w)))) && clear(&f) > 0 { f } else { vec![] }
+    };
+    let mut f = book(lines);
+    // Почти пустую книгу Windows целиком не читает: рисунки на странице мешают найти в ней одну-две строки.
+    // Те же строки, вырезанные из страницы, читаются.
+    if let (true, Some(rows)) = (clear(&f) < 4, paper(g)) {
+        let (x0, tall) = ((w * 0.27) as usize, rows.len());
+        let one: Vec<u8> = rows.clone().flat_map(|y| &g.px[y * g.w + x0..(y + 1) * g.w]).copied().collect();
+        // три копии подряд: в какой-то из них буквы прочтутся верно
+        let mut l = again(&Gray { w: g.w - x0, h: tall * 3, px: one.repeat(3) });
+        log(format!("в книге мало строк, читаю только их: {}", text(&l)));
+        l.iter_mut().flatten().for_each(|w| (w.x, w.y) = (w.x + x0 as f32, w.y + rows.start as f32));
+        let copy = |f: &Found| ((f.y + f.h / 2.0 - rows.start as f32) / tall as f32) as usize;
+        let all = book(&l);
+        let best = (0..3).map(|n| all.iter().filter(|f| copy(f) == n).map(|f| Found { y: f.y - (n * tall) as f32, ..f.clone() }).collect::<Vec<_>>()).max_by_key(|f| clear(f));
+        f = best.filter(|b| clear(b) > clear(&f)).unwrap_or(f);
+    }
+    if f.is_empty() {
+        return f;
+    }
     let mut more = missed(&f, (g.w, g.h));
     let known: Vec<f32> = f.iter().filter(|x| !x.vague()).map(|x| x.y + x.h / 2.0).collect();
     for x in f.iter_mut().filter(|x| x.vague()).take(5).chain(more.iter_mut()) {
