@@ -324,7 +324,7 @@ impl App {
         }
         match shot {
             Some(s) => ocr::start(self.hwnd, self.panel.gen, s, ((at.x - a.left) as f32, (at.y - a.top) as f32), b, nothing, self.pack, self.market.clone()),
-            None => self.listed(Err("Не удалось сделать снимок экрана.".into())),
+            None => self.listed(Err("Не удалось сделать снимок экрана.".into()), false),
         }
     }
 
@@ -334,7 +334,7 @@ impl App {
             Spot::Ritual(at, strange) => tags::ritual(self.panel.ritual.as_deref().unwrap_or_default(), strange, &self.market, *at),
             Spot::Book(at, rows) => {
                 let list = self.panel.scan.as_deref().unwrap_or_default();
-                tags::book(rows, &self.market, crate::scan::best(list).and_then(|i| list[i].total()), *at)
+                tags::book(&self.price_book(rows), &self.market, crate::scan::best(list).and_then(|i| list[i].total()), *at)
             }
             Spot::None => vec![],
         }
@@ -362,7 +362,14 @@ impl App {
         self.marks.clear();
     }
 
-    fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>) {
+    /// Цены строк книги: с биржи, а у умений и уникальных вещей из базы цен по лотам.
+    fn price_book(&self, rows: &[crate::scan::Found]) -> Vec<crate::scan::Priced> {
+        let (league, now) = (self.league(), net::now());
+        crate::scan::price(&self.market, rows, |n| self.quotes.get(&league, n, now).cloned())
+    }
+
+    /// `bar` — у книги видна полоса прокрутки.
+    fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>, bar: bool) {
         self.forget_ritual();
         let old: Vec<_> = self.panel.scan.take().unwrap_or_default().into_iter().map(|x| x.found).collect();
         let p = &mut self.panel;
@@ -390,8 +397,16 @@ impl App {
             }
         };
         let rows = found.clone();
-        p.scan = Some(crate::scan::price(&self.market, &crate::scan::merge(old, found)));
+        // не прочиталось — прежний список остаётся, иначе решает merge: та же это книга или уже другая
+        let list = if found.is_empty() { old } else { crate::scan::merge(old, found, bar) };
+        self.panel.scan = Some(self.price_book(&list));
         self.panel.league = self.league();
+        let want = self.unpriced();
+        self.panel.unpriced = want.len();
+        if !want.is_empty() {
+            self.ask_quotes();
+            self.tell(uniq::letter(&self.league(), &[], &want));
+        }
         let fresh = !self.visible;
         self.show();
         if fresh {
@@ -406,15 +421,16 @@ impl App {
 
     /// Нет ни предмета, ни списка: сказать об этом.
     fn nothing(&mut self, why: String) {
-        let _ = self.listed(Err(why));
+        self.listed(Err(why), false);
         self.panel.scan = None;
+        self.panel.unpriced = 0;
         self.redraw();
     }
 
     /// Награды ритуала узнаны по значкам. `at` — место сетки на снимке игры.
     fn ritual(&mut self, seen: Vec<crate::icons::Seen>, at: RECT) {
         let fresh = !self.visible;
-        let _ = self.listed(Ok(vec![]));
+        self.listed(Ok(vec![]), false);
         self.panel.message = seen.is_empty().then(|| "В окне «Дары» пусто.".into());
         self.panel.scan = None;
         self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
@@ -455,7 +471,10 @@ impl App {
     }
 
     fn unpriced(&self) -> Vec<String> {
-        uniq::unpriced(self.pack, &self.quotes, &self.league(), &self.seen_items, net::now())
+        match &self.panel.scan {
+            Some(list) => uniq::unpriced_book(self.pack, list),
+            None => uniq::unpriced(self.pack, &self.quotes, &self.league(), &self.seen_items, net::now()),
+        }
     }
 
     /// Кнопка «Найти цены»: сначала свежий файл сайта, потом trade2, по одному поиску на вещь.
@@ -530,11 +549,13 @@ impl App {
     fn reprice_list(&mut self) {
         if self.panel.ritual.is_some() {
             self.panel.ritual = Some(self.rewards());
-            self.panel.unpriced = self.unpriced().len();
         }
         if let Some(s) = &self.panel.scan {
             let found: Vec<_> = s.iter().map(|x| x.found.clone()).collect();
-            self.panel.scan = Some(crate::scan::price(&self.market, &found));
+            self.panel.scan = Some(self.price_book(&found));
+        }
+        if self.panel.ritual.is_some() || self.panel.scan.is_some() {
+            self.panel.unpriced = self.unpriced().len();
         }
         self.marks.update(self.tags());
     }
@@ -830,7 +851,7 @@ impl App {
         if closed || fresh && past && !self.over_grid(p) && (!self.from_game || under == self.game) {
             self.unmark();
         }
-        if self.panel.ritual.is_some() && self.panel.unpriced > 0 {
+        if self.panel.unpriced > 0 {
             self.ask_quotes();
         }
         self.marks.appear(self.front || !self.from_game, self.hwnd);
@@ -1253,9 +1274,9 @@ impl App {
                     self.reweigh();
                 }
             }
-            Reply::Scan(gen, r) => {
+            Reply::Scan(gen, r, bar) => {
                 if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
-                    self.listed(r);
+                    self.listed(r, bar);
                 }
                 return;
             }
@@ -1837,7 +1858,7 @@ pub fn run() {
                 let _ = GetCursorPos(&mut at);
                 a.list(true, at, "Под курсором ничего нет.".into());
             } else {
-                a.listed(Ok(demo::rewards(pack, &a.market, &l)));
+                a.listed(Ok(demo::rewards(pack, &a.market, &l)), false);
             }
         }
         #[cfg(feature = "demo")]

@@ -1,7 +1,7 @@
 //! Цены прямо на наградах: что и где написать. Рисует их `win/marks.rs`.
 
 use crate::price::Market;
-use crate::scan::{self, Found};
+use crate::scan::Priced;
 use crate::uniq::Reward;
 
 /// Плашка: одна строка или две, когда диапазон в одну не помещается.
@@ -71,9 +71,8 @@ pub fn ritual(list: &[Reward], strange: &[(usize, usize)], market: &Market, at: 
 
 /// Строки книги, прочитанные последними. `book` — место книги на экране: x, y, ширина.
 /// `top` — цена самой выгодной строки списка: она могла остаться в прокрученной части книги.
-pub fn book(found: &[Found], market: &Market, top: Option<f32>, book: (f32, f32, f32)) -> Vec<Tag> {
-    scan::price(market, found)
-        .iter()
+pub fn book(rows: &[Priced], market: &Market, top: Option<f32>, book: (f32, f32, f32)) -> Vec<Tag> {
+    rows.iter()
         .filter_map(|p| {
             let total = p.total()?;
             let (v, u) = coin(total, market.divine);

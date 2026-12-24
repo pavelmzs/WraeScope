@@ -331,11 +331,23 @@ impl Desk {
         calm.max(hold).max(self.client.search.wait(now))
     }
 
-    /// Самые дешёвые лоты уникальной вещи: один поиск и десять лотов. Вызывать, когда `next` вернул ноль.
+    /// Самые дешёвые лоты уникальной вещи или камня умения: один поиск и десять лотов. Вызывать, когда `next` вернул ноль.
     /// Условия те же, что у сайта в unique_market.py: цены должны совпадать.
     pub fn named(&mut self, http: &dyn Http, league: &str, name: &str) -> Result<Found, Trouble> {
         self.hold = None; // список ищет только кнопка, а она снимает прошедшую паузу
-        let q = json!({"query": {"status": {"option": "securable"}, "name": name, "stats": [{"type": "and", "filters": []}]}, "sort": {"price": "asc"}});
+        let mut q = json!({"query": {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": []}]}, "sort": {"price": "asc"}});
+        match crate::uniq::gem(name) {
+            Some((gem, level)) => {
+                // награда не осквернена, а осквернённые камни дешевле
+                let mut f = json!({"corrupted": {"option": "false"}});
+                if let Some(n) = level {
+                    f["gem_level"] = json!({"min": n, "max": n});
+                }
+                q["query"]["type"] = json!(gem);
+                q["query"]["filters"] = json!({"misc_filters": {"filters": f}});
+            }
+            None => q["query"]["name"] = json!(name),
+        }
         let b = self.client.find(http, league, &q.to_string()).map_err(|e| self.trouble(e))?;
         let mut f = Found { id: b.id, total: b.total.max(b.result.len() as u64), host: self.client.host, rest: b.result, ..Default::default() };
         if f.more() {
