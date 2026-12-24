@@ -225,13 +225,11 @@ fn market_decides_what_is_strong() {
         let find = |pl: &Plan, t: &str| pl.rows.iter().find(|r| r.text.contains(t)).unwrap().clone();
         assert!(find(&pl, "становятся вампирскими").on && find(&pl, "срабатывание Лужи крови").on && find(&pl, "уровню всех умений атак").on, "{name}");
         let stun = find(&pl, "накопление оглушения");
-        assert_eq!((stun.min, stun.on), (Some(60.0), false));
+        assert_eq!((stun.min, stun.on), (Some(63.0), false));
         // порядок как в игре: префиксы раньше суффиксов
         let sect: Vec<Sect> = pl.rows.iter().map(|r| r.sect).collect();
         assert!(sect.windows(2).all(|w| w[0] <= w[1]));
-        pl.apply(&it, Preset::Craft, 0.1);
-        assert!(find(&pl, "Большой меч").on && find(&pl, "Уровень предмета").on && find(&pl, "Гнёзда").on && find(&pl, "Дарует умение").on && find(&pl, "вампирскими").on && !find(&pl, "Физический УВС").on);
-        pl.apply(&it, Preset::Exact, 0.1);
+        pl.range(Preset::Exact);
         assert_eq!(find(&pl, "накопление оглушения").min, Some(67.0));
     }
     let lev = plan(&p, &it, 0.1, Some(&class)).rows.iter().find(|r| r.text.contains("умений атак")).unwrap().lift.unwrap();
@@ -460,13 +458,10 @@ fn unique_rolls_change_the_query() {
     // постоянные числа (+5%, 40%) не выбираются и оценки не имеют
     assert!(pl.rows.iter().filter(|r| r.is_mod() && r.roll.is_none()).all(|r| !r.on && r.score < 0.0));
 
-    pl.apply(&it, Preset::Wide, 0.1);
+    pl.range(Preset::Wide);
     assert_eq!(picked(&pl), [(69.0, Some(65.0), None), (30.0, Some(28.0), None)]);
-    pl.apply(&it, Preset::Craft, 0.1);
-    assert!(picked(&pl).is_empty());
-    let (it, mut pl) = unique_plan(&p, &spark(56, 26));
-    pl.apply(&it, Preset::Exact, 0.1);
-    assert_eq!(picked(&pl), [(56.0, Some(56.0), None), (26.0, Some(26.0), None)]);
+    pl.range(Preset::Exact);
+    assert_eq!(picked(&pl), [(69.0, Some(69.0), None), (30.0, Some(30.0), None)]);
 
     // обычное Ctrl+C разброса не показывает: остаётся цена по имени
     let plain = spark(69, 30).replace("(50-70)", "").replace("(20-30)", "");
@@ -607,12 +602,12 @@ fn recent_answers() {
     assert!(r.get(&key, t + Duration::from_secs(901)).is_none());
     assert_ne!(Recent::key("M", &pl, &it, &shop), key);
     assert_ne!(Recent::key("L", &pl, &it, &Shop { currency: "divine", ..Default::default() }), key);
-    pl.apply(&it, Preset::Exact, 0.1);
+    pl.range(Preset::Exact);
     assert_ne!(Recent::key("L", &pl, &it, &shop), key);
-    for i in 0..70 {
+    for i in 0..110 {
         r.put(i.to_string(), t, Default::default());
     }
-    assert!(r.get(&key, t).is_none() && r.get("69", t).is_some());
+    assert!(r.get(&key, t).is_none() && r.get("109", t).is_some());
 }
 
 // ---------------------------------------------------------------- список цен с экрана
@@ -785,35 +780,35 @@ fn limit_waits_for_the_click() {
     let mut pl = plan(&p, &it, 0.1, None);
     let shop = Shop::default();
     let (h, mut d) = (Strict::new(), Desk::default());
-    let mut early = 0;
-    let first = d.search(&h, "L", &pl, &it, &shop, false, &mut |f| early += f.list.len()).unwrap();
-    assert_eq!((early, first.list.len(), h.sent()), (10, 20, 3));
+    let first = d.search(&h, "L", &pl, &it, &shop, How::Auto).unwrap();
+    assert_eq!((first.list.len(), h.sent()), (20, 3));
     let saved = pl.clone();
 
-    // другой предмет, сервер отвечает 429 и велит ждать 2 с
-    pl.apply(&it, Preset::Exact, 0.1);
+    // другие условия, сервер отвечает 429 и велит ждать 2 с
+    pl.rows.iter_mut().filter(|r| r.target == Target::Num("equipment_filters", "dps")).for_each(|r| r.on = true);
+    pl.range(Preset::Exact);
     h.wait.set(Some(2));
     let t = Instant::now();
-    let Err(Trouble::Limit(until)) = d.search(&h, "L", &pl, &it, &shop, false, &mut |_| ()) else { panic!() };
+    let Err(Trouble::Limit(until)) = d.search(&h, "L", &pl, &it, &shop, How::Auto) else { panic!() };
     let wait = until.duration_since(t).as_secs_f32();
     assert!((1.9..2.5).contains(&wait), "время берём из ответа сервера: {wait}");
     h.wait.set(None);
     let n = h.sent();
     assert!(d.held());
     // во время отсчёта не помогает и кнопка, сохранённая цена видна
-    for again in [false, true] {
-        assert_eq!(d.search(&h, "L", &pl, &it, &shop, again, &mut |_| ()).err(), Some(Trouble::Limit(until)));
+    for again in [How::Auto, How::Click, How::Fresh] {
+        assert_eq!(d.search(&h, "L", &pl, &it, &shop, again).err(), Some(Trouble::Limit(until)));
     }
-    assert_eq!(d.search(&h, "L", &saved, &it, &shop, false, &mut |_| ()).unwrap().at, first.at);
+    assert_eq!(d.search(&h, "L", &saved, &it, &shop, How::Auto).unwrap().at, first.at);
     assert!(d.more(&h, first).is_err());
     // время вышло, но кнопку не нажимали
     std::thread::sleep(until.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
-    assert!(matches!(d.search(&h, "L", &pl, &it, &shop, false, &mut |_| ()), Err(Trouble::Limit(_))));
+    assert!(matches!(d.search(&h, "L", &pl, &it, &shop, How::Auto), Err(Trouble::Limit(_))));
     assert_eq!(h.sent(), n);
     // клик снимает паузу, следующий поиск идёт сам
-    assert!(d.search(&h, "L", &pl, &it, &shop, true, &mut |_| ()).is_ok() && !d.held());
-    pl.apply(&it, Preset::Craft, 0.1);
-    assert!(d.search(&h, "L", &pl, &it, &shop, false, &mut |_| ()).is_ok());
+    assert!(d.search(&h, "L", &pl, &it, &shop, How::Fresh).is_ok() && !d.held());
+    pl.range(Preset::Wide);
+    assert!(d.search(&h, "L", &pl, &it, &shop, How::Auto).is_ok());
 }
 
 /// Тот же предмет не тратит запрос, другая лига не получает чужую цену.
@@ -822,15 +817,15 @@ fn same_item_is_free() {
     let p = Pack::load();
     let shop = Shop::default();
     let (h, mut d) = (Strict::new(), Desk::default());
-    let mut go = |league: &str, again: bool| {
+    let mut go = |league: &str, again: How| {
         // предмет каждый раз разбирается заново, как при новом Alt+E
         let it = parse(&p, SWORD).unwrap();
-        d.search(&h, league, &plan(&p, &it, 0.1, None), &it, &shop, again, &mut |_| ()).unwrap();
+        d.search(&h, league, &plan(&p, &it, 0.1, None), &it, &shop, again).unwrap();
         h.sent()
     };
-    assert_eq!([go("A", false), go("A", false), go("B", false), go("A", false), go("B", false)], [3, 3, 6, 6, 6]);
+    assert_eq!([go("A", How::Auto), go("A", How::Auto), go("B", How::Auto), go("A", How::Auto), go("B", How::Auto)], [3, 3, 6, 6, 6]);
     assert!(h.log.borrow()[3].ends_with("/B"));
-    assert_eq!(go("A", true), 9);
+    assert_eq!(go("A", How::Fresh), 9);
 }
 
 /// Поиск, оборванный лимитом, продолжается с того же места: сделанные запросы не повторяются.
@@ -857,6 +852,330 @@ fn cut_search_goes_on() {
     assert!(c.first(&h, "L", &pl, &it, &shop).is_err());
     assert!(c.limited.is_some_and(|t| t > Instant::now() + Duration::from_secs(8)));
     assert_eq!(h.sent(), n + 1);
+}
+
+/// Строки выбрал игрок: чужих вещей вместо его меча не будет, и на поиск уходит один запрос.
+#[test]
+fn chosen_lines_are_never_loosened() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    for r in pl.rows.iter_mut().filter(|r| matches!(r.target, Target::Num(_, "dps"))) {
+        r.on = true;
+        r.min = Some(625.0);
+    }
+    let shop = Shop::default();
+    let dps = |pl: &Plan, l| pl.query(&it, &shop, l)["query"]["filters"]["equipment_filters"]["filters"]["dps"]["min"].as_f64();
+    // даже в мягком поиске УВС остаётся
+    assert_eq!([dps(&pl, 0), dps(&pl, 1), dps(&pl, 2)], [Some(625.0), Some(531.0), Some(437.0)]);
+    let soft = Recent::key("L", &pl, &it, &shop);
+    pl.chosen = true;
+    assert_ne!(Recent::key("L", &pl, &it, &shop), soft);
+    let h = Fake::new(9);
+    let f = Client::default().first(&h, "L", &pl, &it, &shop).unwrap();
+    assert_eq!((f.total, f.relaxed, h.log.borrow().len()), (0, 0, 1));
+    pl.similar = true;
+    Client::default().first(&h, "L", &pl, &it, &shop).unwrap();
+    assert_eq!(h.log.borrow().len(), 4);
+    pl.chosen = false;
+    pl.range(Preset::Exact);
+    assert!(pl.strict());
+    pl.range(Preset::Quick);
+    assert!(!pl.strict());
+}
+
+/// Когда таких статов много, они лежат в одной группе: отдельные группы trade2 считает слишком сложным запросом.
+#[test]
+fn stats_with_two_ids_share_one_group() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    let mut n = 0;
+    for r in pl.rows.iter_mut() {
+        r.on = false;
+        if let (true, Target::Stat(ids)) = (r.is_mod(), &mut r.target) {
+            let twin = ids[0].replace("explicit", "fractured");
+            *ids = vec![ids[0].clone(), twin];
+            r.on = true;
+            n += 1;
+        }
+    }
+    assert!(n >= 5);
+    let shape = |l| {
+        let q = pl.query(&it, &Shop::default(), l);
+        q["query"]["stats"].as_array().unwrap().iter().map(|g| (g["filters"].as_array().unwrap().len(), g["value"]["min"].as_u64())).collect::<Vec<_>>()
+    };
+    assert_eq!(shape(0), [(0, None), (n * 2, Some(n as u64))]);
+    assert_eq!(shape(1), [(n * 2, Some(n as u64 - 1))]);
+    assert_eq!(shape(2), [(0, None), (4, Some(2))]);
+}
+
+/// Четыре поиска за минуту, и следующий новый предмет ждёт кнопку. Память кнопки не ждёт, после лимита клик возвращает автопоиск.
+#[test]
+fn many_searches_wait_for_the_button() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let (pl, shop) = (plan(&p, &it, 0.1, None), Shop::default());
+    let (h, mut d) = (Strict::new(), Desk::default());
+    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &it, &shop, again).map(|_| h.sent());
+    for (i, l) in ["A", "B", "C", "F"].into_iter().enumerate() {
+        assert_eq!(go(l, How::Auto), Ok(3 * (i + 1)));
+    }
+    assert_eq!(go("D", How::Auto), Err(Trouble::Ask));
+    assert_eq!(go("A", How::Auto), Ok(12));
+    // кнопка с новыми условиями: недавний ответ берём из памяти, незнакомое ищем
+    assert_eq!([go("A", How::Click), go("D", How::Click), go("D", How::Click)], [Ok(12), Ok(15), Ok(15)]);
+    assert_eq!(go("E", How::Auto), Err(Trouble::Ask));
+    // игрок переключил строку и вернул обратно: точный ответ уже есть
+    let mut own = pl.clone();
+    own.chosen = true;
+    let n = h.sent();
+    assert!(d.search(&h, "A", &own, &it, &shop, How::Click).unwrap().at.is_some() && h.sent() == n);
+    // лимит: клик снимает паузу и снова включает автопоиск, хотя поисков за минуту уже много
+    let (h, mut d) = (Strict::new(), Desk::default());
+    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &it, &shop, again).map(|_| ());
+    assert!(go("A", How::Auto).is_ok() && go("B", How::Auto).is_ok());
+    h.wait.set(Some(0));
+    assert!(matches!(go("C", How::Auto), Err(Trouble::Limit(_))));
+    h.wait.set(None);
+    assert!(matches!(go("C", How::Auto), Err(Trouble::Limit(_))));
+    assert_eq!([go("C", How::Fresh), go("D", How::Auto)], [Ok(()), Ok(())]);
+    assert!(d.busy(Instant::now()) && !d.busy(Instant::now() + Duration::from_secs(12)));
+}
+
+#[test]
+fn nearly_spent_limit_needs_the_button() {
+    let (mut l, t) = (Limiter::new(&[(5, 10), (15, 60)]), Instant::now());
+    for i in 0..9 {
+        l.hit(t + Duration::from_secs(i * 3));
+    }
+    let now = t + Duration::from_secs(27);
+    assert!(!l.tight(now));
+    l.hit(now);
+    assert!(l.tight(now) && !l.tight(t + Duration::from_secs(70)));
+}
+
+/// Режим меняет только числа. Какие строки выбраны, не меняет ни он, ни доизученный рынок.
+#[test]
+fn modes_change_numbers_only() {
+    let p = Pack::load();
+    for (n, t) in samples(EN).into_iter().chain(samples(RU)).chain([("меч", SWORD)]) {
+        let it = parse(&p, t).unwrap();
+        let mut pl = plan(&p, &it, 0.1, None);
+        let on = pl.marks();
+        for (m, k) in [(Preset::Exact, 1.0), (Preset::Wide, 0.9), (Preset::Quick, 0.95)] {
+            pl.range(m);
+            assert_eq!(pl.marks(), on, "{n}");
+            for r in pl.rows.iter().filter(|r| r.sect == Sect::Props && matches!(r.target, Target::Num(_, "dps" | "pdps" | "ar" | "ev" | "es"))) {
+                let (v, min) = (r.value.unwrap(), r.min.unwrap());
+                assert!(min <= v * k + 0.01 && min > v * k - 1.01, "{n} {m:?}: {} {v} -> {min}", r.text);
+            }
+        }
+    }
+}
+
+#[test]
+fn same_item_keeps_its_lines() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let (mut mem, t) = (Picks::default(), Instant::now());
+    let mut a = plan(&p, &it, 0.1, None);
+    mem.settle("меч".into(), &mut a, t);
+    // рынок доизучился, и программа выбрала бы иначе
+    let mut b = plan(&p, &it, 0.1, None);
+    b.rows.iter_mut().for_each(|r| r.on = false);
+    let mut c = b.clone();
+    mem.settle("меч".into(), &mut b, t + Duration::from_secs(600));
+    assert_eq!(b.marks(), a.marks());
+    mem.settle("меч".into(), &mut c, t + Duration::from_secs(1000));
+    assert_ne!(c.marks(), a.marks());
+    // на экране при этом остаются и числа, введённые игроком
+    a.rows[3].min = Some(7.0);
+    a.chosen = true;
+    c.keep(&a);
+    assert!(c.marks() == a.marks() && c.rows[3].min == Some(7.0) && c.strict());
+}
+
+/// Основа программы: в запросе ровно то, что отмечено в окне, с теми же числами. Все предметы, случайный выбор строк.
+#[test]
+fn query_is_what_the_window_shows() {
+    let p = Pack::load();
+    let mut seed = 11u32;
+    let mut rnd = |n: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) % n
+    };
+    let mut checked = 0;
+    for (n, t) in samples(EN).into_iter().chain(samples(RU)).chain([("меч", SWORD)]) {
+        let it = parse(&p, t).unwrap();
+        for _ in 0..40 {
+            let mut pl = plan(&p, &it, 0.1, None);
+            pl.range([Preset::Quick, Preset::Exact, Preset::Wide][rnd(3) as usize]);
+            pl.chosen = true;
+            for r in pl.rows.iter_mut().filter(|r| r.target != Target::Unknown) {
+                r.on = rnd(2) == 0;
+                if r.value.is_some() && rnd(4) == 0 {
+                    (r.min, r.max) = (Some(rnd(50) as f32), (rnd(2) == 0).then(|| 50.0 + rnd(50) as f32));
+                }
+            }
+            let shop = Shop { status: ["securable", "online", "any"][rnd(3) as usize], currency: ["", "divine", "chaos"][rnd(3) as usize], listed: ["", "1day"][rnd(2) as usize] };
+            let q = pl.query(&it, &shop, 0);
+            assert_eq!((q.to_string(), pl.levels()), (pl.clone().query(&it, &shop, 0).to_string(), 1));
+            let q = &q["query"];
+            let f = |g: &str, k: &str| q["filters"][g]["filters"][k].clone();
+            let near = |v: &serde_json::Value, x: Option<f32>| match x { None => v.is_null(), Some(x) => (v.as_f64().unwrap() as f32 - x).abs() < 0.006 };
+            assert_eq!(q["status"]["option"], shop.status);
+            assert_eq!(f("trade_filters", "price")["option"].as_str().unwrap_or(""), shop.currency);
+            assert_eq!(f("trade_filters", "indexed")["option"].as_str().unwrap_or(""), shop.listed);
+            let stats: Vec<&serde_json::Value> = q["stats"].as_array().unwrap().iter().flat_map(|g| g["filters"].as_array().unwrap()).collect();
+            let (mut want, mut nums, mut pairs) = (0, 0, 0);
+            for r in &pl.rows {
+                match &r.target {
+                    Target::Num(g, k) => {
+                        let v = f(g, k);
+                        if r.on && (r.min.is_some() || r.max.is_some()) {
+                            nums += 1;
+                            assert!(near(&v["min"], r.min) && near(&v["max"], r.max), "{n}: {} {v}", r.text);
+                        } else {
+                            assert!(v.is_null(), "{n}: лишнее условие {k} {v}");
+                        }
+                    }
+                    Target::Stat(ids) if r.on => {
+                        want += ids.len();
+                        pairs += (ids.len() > 1) as u64;
+                        for id in ids {
+                            assert!(stats.iter().any(|s| s["id"] == *id && near(&s["value"]["min"], r.min) && near(&s["value"]["max"], r.max)), "{n}: нет {id}");
+                        }
+                    }
+                    Target::Corrupted => assert_eq!(f("misc_filters", "corrupted").is_null(), !r.on, "{n}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(stats.len(), want, "{n}: лишние свойства");
+            let need: u64 = q["stats"].as_array().unwrap().iter().skip(1).map(|g| g["value"]["min"].as_u64().unwrap()).sum();
+            assert_eq!(need, pairs, "{n}");
+            checked += nums + want;
+        }
+    }
+    println!("сверено условий: {checked}");
+    assert!(checked > 3000);
+}
+
+/// Так отвечает trade2: 14 запросов за 6 часов, но за последнюю минуту всего один. Ждать нечего.
+#[test]
+fn old_searches_do_not_block() {
+    let reply = |state: &str| Resp { status: 200, body: vec![], headers: vec![
+        ("x-rate-limit-rules".into(), "Ip".into()),
+        ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,600:21600:3600".into()),
+        ("x-rate-limit-ip-state".into(), state.into())] };
+    let t = Instant::now() + Duration::from_secs(30000);
+    let fresh = |state: &str| {
+        let mut l = Limiter::new(&[(5, 10), (15, 60), (30, 300)]);
+        l.hit(t);
+        l.learn(&reply(state), t);
+        l
+    };
+    let l = fresh("1:10:0,1:60:0,1:300:0,200:21600:0");
+    assert!(l.wait(t).is_zero() && !l.tight(t) && l.spare(t));
+    // чужие запросы за минуту есть: место в 10 секундах свободно, минутное правило помнит о них
+    let l = fresh("1:10:0,14:60:0,14:300:0,200:21600:0");
+    assert!(l.wait(t).is_zero() && l.tight(t));
+    let l = fresh("1:10:0,15:60:0,15:300:0,200:21600:0");
+    assert!((45..=61).contains(&l.wait(t).as_secs()), "{:?}", l.wait(t));
+    // лимит на 6 часов действительно выбран
+    assert!(fresh("1:10:0,1:60:0,1:300:0,600:21600:0").wait(t).as_secs() > 3600);
+    // и в сумме за всё время ни одно правило не нарушено
+    let mut l = fresh("3:10:0,9:60:0,20:300:0,300:21600:0");
+    let (mut now, mut sent) = (t, vec![]);
+    for _ in 0..200 {
+        now += l.wait(now);
+        l.hit(now);
+        sent.push(now);
+        now += Duration::from_millis(300);
+    }
+    for (max, win) in [(5, 10), (15, 60), (30, 300)] {
+        assert!(sent.windows(max + 1).all(|w| w[max].duration_since(w[0]).as_secs() >= win));
+    }
+}
+
+/// При паре лотов цена не выглядит точной, а «Показать ещё» оценку не сдвигает.
+#[test]
+fn few_lots_are_not_an_estimate() {
+    let mk = |v: &[f32]| -> Vec<Listing> { v.iter().map(|x| Listing { ex: Some(*x), amount: *x, ..Default::default() }).collect() };
+    let e = estimate(&mk(&[298.0, 457.0]), 2, 0).unwrap();
+    assert!(e.few && e.trust == 1 && (e.low, e.high) == (298.0, 457.0));
+    let v: Vec<f32> = (0..40).map(|i| 10.0 + i as f32).collect();
+    let (a, b) = (estimate(&mk(&v[..20]), 227, 0).unwrap(), estimate(&mk(&v), 227, 0).unwrap());
+    assert!(!a.few && a == b);
+}
+
+const SHIELD: &str = "Item Class: Shields
+Rarity: Rare
+Sage Rock
+Vaal Tower Shield
+--------
+Quality: +20% (augmented)
+Block chance: 37% (augmented)
+Armour: 1169 (augmented)
+--------
+Requires: Level 75, 100 Str
+--------
+Sockets: S S 
+--------
+Item Level: 81
+--------
+15% increased Block chance (rune)
++12 to Strength (rune)
+--------
+Grants Skill: Raise Shield
+--------
+{ Prefix Modifier \"A\" (Tier: 1) }
++253(226-256) to Armour
+{ Prefix Modifier \"B\" (Tier: 2) }
+96(92-100)% increased Armour
+{ Prefix Modifier \"C\" (Tier: 1) }
+30(27-30)% increased Block chance
+{ Suffix Modifier \"D\" (Tier: 3) }
++25(25-27) to Strength
+{ Suffix Modifier \"E\" (Tier: 3) }
+6% additional Physical Damage Reduction
+{ Suffix Modifier \"F\" (Tier: 2) }
++40(36-40)% to Cold Resistance
+--------
+Corrupted";
+
+/// Щит со скриншота: блок сидит в «Шансе блока», сила с аффикса и руны и сопротивление — в суммах.
+#[test]
+fn shield_totals() {
+    let p = Pack::load();
+    let it = parse(&p, SHIELD).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    draw(&pl);
+    let find = |pl: &Plan, t: &str| pl.rows.iter().find(|r| r.text.contains(t)).unwrap().clone();
+    for t in ["15% increased Block", "30% increased Block", "+12 to Strength", "+25 to Strength", "to Cold Resistance", "increased Armour"] {
+        let r = find(&pl, t);
+        assert!(r.merged && !r.on, "{t}");
+    }
+    let (a, r, b) = (find(&pl, "Total attributes"), find(&pl, "Total elemental"), find(&pl, "Block chance:"));
+    assert_eq!((a.value, r.value, b.value), (Some(37.0), Some(40.0), Some(37.0)));
+    assert!(b.on && b.score >= STRONG && find(&pl, "Armour:").on);
+    pl.range(Preset::Exact);
+    assert_eq!(find(&pl, "Block chance:").min, Some(37.0));
+    pl.rows.iter_mut().for_each(|r| r.on = r.sect == Sect::Total);
+    let q = pl.query(&it, &Shop::default(), 0);
+    let ids: Vec<&str> = q["query"]["stats"][0]["filters"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["pseudo.pseudo_total_elemental_resistance", "pseudo.pseudo_total_attributes"]);
+}
+
+/// Ремесленное и расколотое свойство ищется одним кодом explicit: сайт находит его сам.
+#[test]
+fn affix_has_one_code() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let r = pl.rows.iter().find(|r| r.kind == Kind::Crafted).unwrap();
+    assert_eq!(r.target, Target::Stat(vec!["explicit.stat_3035140377".into()]));
+    assert_eq!(pl.query(&it, &Shop::default(), 0)["query"]["stats"].as_array().unwrap().len(), 1);
 }
 
 mod updating {
@@ -961,4 +1280,89 @@ mod updating {
         assert_eq!(files(), 1);
         let _ = std::fs::remove_dir_all(d);
     }
+}
+
+// ---------------------------------------------------------------- карточка лота
+use crate::lot::Lot;
+
+/// Щит с образца пользователя: броня, требования, руны, суммы и «Осквернено» видны, лишних запросов нет.
+const LOT_SHIELD: &str = r#"{"w":2,"h":4,"icon":"https://web.poecdn.com/gen/image/abc/shield.png","name":"Doom Ward","baseType":"Vaal Tower Shield","rarity":"Rare","ilvl":77,"identified":true,"corrupted":true,
+ "sockets":[{"group":0,"type":"rune"},{"group":1,"type":"rune"}],
+ "properties":[{"name":"[Shield|Tower Shield]","values":[],"displayMode":0},{"name":"[Quality]","values":[["+20%",1]],"displayMode":0},{"name":"[Block] chance","values":[["26%",0]],"displayMode":0},{"name":"[Armour]","values":[["1247",1]],"displayMode":0}],
+ "requirements":[{"name":"Level","values":[["65",0]],"displayMode":0},{"name":"[Strength|Str]","values":[["91",0]],"displayMode":1}],
+ "grantedSkills":[{"name":"Grants Skill","values":[["Raise Shield",25]],"displayMode":0}],
+ "runeMods":[{"description":"+15 to [Strength|Strength]"},{"description":"[ShamanOnlyMods|Bonded]: +40 to maximum Life"}],
+ "explicitMods":[{"description":"+276 to [Armour]","mods":[{"tier":"P1"}]},{"description":"117% increased [Armour]","mods":[{"tier":"P4"},{"tier":"P1"}]},
+  {"description":"+38% to [Resistances|Cold Resistance]","mods":[{"tier":"S2"}]},{"description":"+34% to [Resistances|Lightning Resistance]","mods":[{"tier":"S3"}]},{"description":"+32 to [Strength|Strength]","mods":[{"tier":"S1"}]}],
+ "extended":{"ar":1247}}"#;
+
+#[test]
+fn lot_card_has_everything() {
+    let p = Pack::load();
+    let l = Lot::read(&serde_json::from_str(LOT_SHIELD).unwrap());
+    assert_eq!(l.class(&p, true), "Ростовой щит");
+    assert_eq!((l.icon.as_str(), l.cells, l.sockets, l.ilvl), ("/gen/image/abc/shield.png", (2, 4), 2, 77));
+    assert_eq!(l.requires(true), "уровень 65, 91 силы");
+    let props: Vec<String> = l.props.iter().map(|x| format!("{}: {}", crate::lot::label(&x.name), x.value)).collect();
+    assert_eq!(props, ["Качество: +20%", "Шанс блока: 26%", "Броня: 1247"]);
+    assert_eq!(l.totals(true), ["Всего +72% сопротивления стихиям", "Всего +47 к характеристикам"]);
+    assert_eq!((l.marks(true), l.mods[3].tier.as_str()), (vec!["Осквернено"], "P4+P1"));
+    assert_eq!(Lot::skill(&p, &l.skills[0], true), "Поднять щит");
+    assert_eq!(Lot::skill(&p, "Level 18 Spark", true), "Искра 18 уровня");
+    assert!(l.power(true).is_none());
+    // картинку с чужого адреса не берём; пустой ответ ничего не роняет
+    assert_eq!(Lot::read(&serde_json::json!({"icon": "https://example.com/gen/image/x.png"})).icon, "");
+    assert!(Lot::read(&serde_json::Value::Null).mods.is_empty());
+}
+
+/// «Неизвестно» рукописным шрифтом в список не попадает, а настоящие строки без цены остаются.
+#[test]
+fn book_skips_undiscovered() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let one = |s: &str| {
+        let w = line(s, 0.0, 0.0);
+        let right = w.last().map_or(0.0, |w| w.x + w.w);
+        scan::items(&names, &[w], right - 1.0..right + 1.0).len()
+    };
+    for s in ["НечСесжно", "Неизвестно", "! Неизвестно", "Неиз вестно", "Нецзвесmно", "Unknown"] {
+        assert_eq!(one(s), 0, "{s}");
+    }
+    for s in ["Уникальный шлем", "Чужая неведомая награда", "Неведомое (1)", "Сфера хаоса (1)"] {
+        assert_eq!(one(s), 1, "{s}");
+    }
+}
+
+/// Лот нашёлся по броне с качеством 20%, а на нём самом написано меньше: карточка показывает оба числа.
+#[test]
+fn lot_shows_numbers_at_full_quality() {
+    let shield = |own: &str, ar: f32| Lot::read(&serde_json::json!({"properties": [{"name": "[Armour]", "values": [[own, 1]]}], "extended": {"ar": ar}}));
+    let say = |l: Lot, ru| l.value(&l.props[0], ru);
+    assert_eq!(say(shield("982", 1178.0), true), "982 (1178 при качестве 20%)");
+    assert_eq!(say(shield("982", 1178.0), false), "982 (1178 at 20% quality)");
+    assert_eq!(say(shield("1247", 1247.0), true), "1247");
+    // настоящий меч с trade2: качество 2%, физический УВС 358, а в поиске 421
+    let sword = |dmg: &str, dps: [f32; 3]| {
+        let v = serde_json::json!({"properties": [{"name": "[Physical] Damage", "values": [[dmg, 1]]}, {"name": "Attacks per Second", "values": [["1.25", 0]]}], "extended": {"dps": dps[0], "pdps": dps[1], "edps": dps[2]}});
+        Lot::read(&v).power(true).unwrap().1
+    };
+    assert_eq!(sword("198-375", [479.38, 421.25, 58.13]), "416 (479 при качестве 20%)  ·  физ. 358, стихии 58");
+    assert_eq!(sword("226-460", [428.75, 428.75, 0.0]), "429");
+}
+
+/// У своей вещи без полного качества число тоже пересчитано, и строка об этом говорит.
+#[test]
+fn own_item_says_it_counts_quality() {
+    let p = Pack::load();
+    let name = |t: &str| {
+        let it = parse(&p, t).unwrap();
+        let pl = plan(&p, &it, 0.1, None);
+        let r = pl.rows.iter().find(|r| r.target == Target::Num("equipment_filters", "ar")).unwrap();
+        (r.text.clone(), r.value.unwrap().round())
+    };
+    let raw = SHIELD.replace("Corrupted", "");
+    assert_eq!(name(&raw).0, "Armour:");
+    let low = raw.replace("+20%", "+0%");
+    let (text, v) = name(&low);
+    assert!(text == "Armour at 20% quality:" && v > 1300.0, "{text} {v}");
 }

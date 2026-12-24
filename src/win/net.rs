@@ -8,7 +8,7 @@ use crate::meta::{Class, Progress, Study};
 use crate::pack::Pack;
 use crate::parse::Item;
 use crate::price::Market;
-use crate::trade::{encode, Desk, Found, Http, Resp, Trouble};
+use crate::trade::{encode, Desk, Found, How, Http, Resp, Trouble};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,8 +27,7 @@ pub enum PriceJob {
 
 pub enum TradeJob {
     /// После `until` новых запросов для этого поиска не будет.
-    /// `again` — игрок нажал «Обновить»: недавний ответ не годится.
-    Search { gen: u32, league: String, plan: Plan, item: Item, shop: Shop, until: Instant, again: bool },
+    Search { gen: u32, league: String, plan: Plan, item: Item, shop: Shop, until: Instant, how: How },
     More { gen: u32, found: Found },
     /// Изучить рынок класса; `urgent` — раньше остальных в очереди.
     Learn { league: String, class: String, game: u64, urgent: bool },
@@ -313,19 +312,23 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 }
             }
             match work {
-                Some(TradeJob::Search { gen, league, plan, item, shop, until, again }) => {
+                Some(TradeJob::Search { gen, league, plan, item, shop, until, how }) => {
                     desk.client.until = Some(until);
-                    let r = desk.search(&http, &league, &plan, &item, &shop, again, &mut |f| post(target, Reply::Search(gen, Ok(f.clone()))));
+                    let r = desk.search(&http, &league, &plan, &item, &shop, how);
                     desk.client.until = None;
                     if r.is_ok() && desk.client.status != 0 {
                         study.resume();
                     }
                     log(&match &r {
-                        Ok(f) if desk.client.status == 0 => format!("поиск {gen}: взят из памяти, лотов {}", f.list.len()),
+                        Ok(f) if desk.cached => format!("поиск {gen}: взят из памяти, лотов {}", f.list.len()),
                         Ok(f) => format!("поиск {gen}: найдено {}, загружено {}, мягкость {}", f.total, f.list.len(), f.relaxed),
                         Err(Trouble::Limit(t)) => format!("поиск {gen}: лимит trade2, ещё {} с, дальше жду кнопку", t.saturating_duration_since(Instant::now()).as_secs()),
+                        Err(Trouble::Ask) => format!("поиск {gen}: поисков подряд много, жду кнопку"),
                         Err(Trouble::Other(e)) => format!("поиск {gen}: {e}"),
                     });
+                    if !desk.cached && desk.client.status != 0 {
+                        log(&format!("лимит поиска: {}", desk.client.state));
+                    }
                     post(target, Reply::Search(gen, r));
                 }
                 Some(TradeJob::More { gen, found }) => {
@@ -334,7 +337,7 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 }
                 _ => {
                     // сразу после новой задачи ждём: следом обычно приходит поиск игрока, он важнее
-                    if woken || desk.held() || !desk.client.spare() {
+                    if woken || desk.held() || desk.busy(Instant::now()) || !desk.client.spare() || !desk.client.calm(Instant::now()) {
                         continue;
                     }
                     match study.step(&mut desk.client, &http, now(), Instant::now()) {

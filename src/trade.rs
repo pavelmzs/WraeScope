@@ -57,6 +57,11 @@ impl Limiter {
         self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 2 < max)
     }
 
+    /// Занято две трети правила на минуту или на 5 минут: запас пора беречь.
+    pub fn tight(&self, now: Instant) -> bool {
+        self.rules.iter().filter(|r| (60..=600).contains(&r.1)).any(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 3 >= max * 2)
+    }
+
     pub fn hit(&mut self, now: Instant) {
         let keep = Duration::from_secs(self.rules.iter().map(|r| r.1).max().unwrap_or(60) + 1);
         self.hits.retain(|h| now.duration_since(*h) < keep);
@@ -69,20 +74,18 @@ impl Limiter {
             for n in names.split(',').map(str::trim) {
                 let limit = r.header(&format!("x-rate-limit-{n}")).unwrap_or("");
                 let state = r.header(&format!("x-rate-limit-{n}-state")).unwrap_or("");
+                let mut seen: Vec<(u64, u64)> = vec![];
                 for (l, s) in limit.split(',').zip(state.split(',').chain(std::iter::repeat(""))) {
                     let v: Vec<u64> = l.split(':').filter_map(|x| x.trim().parse().ok()).collect();
                     let st: Vec<u64> = s.split(':').filter_map(|x| x.trim().parse().ok()).collect();
                     let [max, win, ..] = v[..] else { continue };
                     rules.push((max as usize, win));
-                    // сервер насчитал больше (браузер, другая программа с того же IP)
-                    let mine = self.hits.iter().filter(|h| now.duration_since(**h).as_secs() < win).count() as u64;
-                    for _ in mine..st.first().copied().unwrap_or(0).min(max) {
-                        self.hits.push(now)
-                    }
+                    seen.push((win, st.first().copied().unwrap_or(0).min(max)));
                     if let Some(&p) = st.get(2).filter(|p| **p > 0) {
                         self.block(now, p);
                     }
                 }
+                self.foreign(seen, now);
             }
             if !rules.is_empty() {
                 self.rules = rules
@@ -91,6 +94,23 @@ impl Limiter {
         if r.status == 429 {
             let s = r.header("retry-after").and_then(|v| v.trim().parse().ok()).unwrap_or(60);
             self.block(now, s);
+        }
+    }
+
+    /// Сервер насчитал больше нашего: с того же адреса искали браузер или другой оверлей, либо программу
+    /// перезапускали. `seen` — окно и сколько в нём запросов. Чужой запрос, который есть в окне 6 часов,
+    /// но не в окне 5 минут, старше 5 минут: записать его как только что сделанный значит заблокировать самих себя.
+    fn foreign(&mut self, mut seen: Vec<(u64, u64)>, now: Instant) {
+        seen.sort();
+        let mut newest = 0;
+        for (win, n) in seen {
+            let mine = self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() as u64;
+            // компьютер включён недавно, и такого момента для него ещё не было
+            if let Some(t) = now.checked_sub(Duration::from_secs(newest)) {
+                (mine..n).for_each(|_| self.hits.push(t));
+            }
+            self.hits.sort();
+            newest = win + 1;
         }
     }
 
@@ -141,31 +161,8 @@ fn listing(v: &Value) -> Option<Listing> {
     }
     stats.sort();
     stats.dedup();
-    // «[Physical|Physical] Damage» -> «Physical Damage»
-    let clean = |s: &str| {
-        let mut o = String::new();
-        let mut r = s;
-        while let Some(a) = r.find('[') {
-            o.push_str(&r[..a]);
-            let Some(b) = r[a..].find(']') else { break };
-            o.push_str(r[a + 1..a + b].rsplit('|').next().unwrap_or(""));
-            r = &r[a + b + 1..];
-        }
-        o + r
-    };
-    let mut mods = vec![];
-    for k in ["runeMods", "implicitMods", "explicitMods", "fracturedMods", "desecratedMods", "craftedMods"] {
-        for m in i[k].as_array().into_iter().flatten() {
-            let text = clean(m["description"].as_str().or(m.as_str()).unwrap_or(""));
-            let tier = m["mods"].as_array().into_iter().flatten().filter_map(|x| x["tier"].as_str()).collect::<Vec<_>>().join("+");
-            if !text.is_empty() {
-                mods.push((if k == "runeMods" { "руна".into() } else { tier }, text));
-            }
-        }
-    }
     Some(Listing {
-        name: i["baseType"].as_str().unwrap_or("").into(),
-        mods,
+        item: crate::lot::Lot::read(i),
         amount: f(&p["amount"]),
         currency: p["currency"].as_str()?.into(),
         ex: None,
@@ -207,7 +204,7 @@ impl Recent {
 
     pub fn key(league: &str, plan: &Plan, it: &Item, shop: &Shop) -> String {
         // мягкие уровни входят в ключ: они зависят не только от точного запроса
-        (0..3).fold(league.to_string(), |k, level| format!("{k}\n{}", plan.query(it, shop, level)))
+        (0..plan.levels()).fold(league.to_string(), |k, level| format!("{k}\n{}", plan.query(it, shop, level)))
     }
 
     pub fn get(&self, key: &str, now: Instant) -> Option<&Found> {
@@ -216,7 +213,7 @@ impl Recent {
 
     pub fn put(&mut self, key: String, now: Instant, f: Found) {
         self.0.retain(|x| x.0 != key && now.duration_since(x.1) < Self::KEEP);
-        if self.0.len() >= 64 {
+        if self.0.len() >= 96 {
             self.0.remove(0);
         }
         self.0.push((key, now, f));
@@ -228,7 +225,20 @@ impl Recent {
 pub enum Trouble {
     /// Лимит trade2: искать можно с этого момента, и только когда игрок нажмёт кнопку.
     Limit(Instant),
+    /// Поисков подряд уже много: следующий начнёт игрок кнопкой.
+    Ask,
     Other(String),
+}
+
+/// Кто начал поиск.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// Программа сама: на экране новый предмет.
+    Auto,
+    /// Игрок нажал «Искать» с новыми условиями: такой же недавний ответ подойдёт.
+    Click,
+    /// Игрок нажал «Обновить»: нужен свежий ответ.
+    Fresh,
 }
 
 /// Все поиски игрока идут через этот стол: память ответов, лимит, сам поиск.
@@ -238,9 +248,29 @@ pub struct Desk {
     pub client: Client,
     recent: Recent,
     hold: Option<Instant>,
+    /// Когда были последние поиски игрока, дошедшие до trade2.
+    runs: Vec<Instant>,
+    /// Последний ответ взят из памяти.
+    pub cached: bool,
 }
 
 impl Desk {
+    /// После стольких поисков за `CALM` новый предмет сам не ищется. Сайт даёт пять за 10 секунд, один остаётся кнопке.
+    pub const BURST: usize = 4;
+    pub const CALM: Duration = Duration::from_secs(60);
+    /// Столько после поиска игрока фон не трогает trade2: на пять поисков в 10 секунд нужны все места.
+    const QUIET: Duration = Duration::from_secs(11);
+
+    /// Можно ли начать поиск без кнопки.
+    fn free(&self, now: Instant) -> bool {
+        self.runs.iter().filter(|t| now.duration_since(**t) < Self::CALM).count() < Self::BURST && !self.client.tight(now)
+    }
+
+    /// Игрок только что искал: фоновое изучение рынка ждёт.
+    pub fn busy(&self, now: Instant) -> bool {
+        self.runs.last().is_some_and(|t| now.duration_since(*t) < Self::QUIET)
+    }
+
     /// Ждём игрока: фоновое изучение рынка тоже стоит, чтобы не съедать освободившийся лимит.
     pub fn held(&self) -> bool {
         self.hold.is_some()
@@ -251,24 +281,39 @@ impl Desk {
         self.hold.map_or(Trouble::Other(e), Trouble::Limit)
     }
 
-    /// `again` — нажата кнопка поиска: она снимает паузу и просит свежий ответ вместо сохранённого.
-    /// `early` получает первые десять лотов, пока грузятся следующие.
+    /// Кнопка снимает прошедшую паузу и не ждёт других поисков.
+    /// Ответ приходит один раз, сразу с двадцатью лотами: по первым десяти цена получалась другой и прыгала.
     #[allow(clippy::too_many_arguments)]
-    pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, again: bool, early: &mut dyn FnMut(&Found)) -> Result<Found, Trouble> {
+    pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, how: How) -> Result<Found, Trouble> {
         self.client.status = 0;
+        self.cached = false;
+        let click = how != How::Auto;
+        if click && self.hold.is_some_and(|t| Instant::now() >= t) {
+            self.hold = None;
+            self.runs.clear();
+        }
         let key = Recent::key(league, plan, it, shop);
-        if let Some(f) = self.recent.get(&key, Instant::now()).filter(|_| !again) {
+        if let Some(f) = self.recent.get(&key, Instant::now()).filter(|_| how != How::Fresh) {
+            self.cached = true;
             return Ok(f.clone());
         }
         match self.hold {
-            Some(t) if !again || Instant::now() < t => return Err(Trouble::Limit(t)),
-            _ => self.hold = None,
+            Some(t) => return Err(Trouble::Limit(t)),
+            None if !click && !self.free(Instant::now()) => return Err(Trouble::Ask),
+            None => {}
         }
+        self.runs.retain(|t| t.elapsed() < Self::CALM);
+        self.runs.push(Instant::now());
         let mut f = self.client.first(http, league, plan, it, shop).map_err(|e| self.trouble(e))?;
         f.at = Some(Instant::now());
         if f.more() {
-            early(&f);
             let _ = self.client.page(http, &mut f); // не вышло — хватит и десяти
+        }
+        if f.relaxed == 0 && !plan.strict() {
+            // точный ответ годится и тогда, когда игрок потом сам вернёт те же строки
+            let mut exact = plan.clone();
+            (exact.chosen, exact.similar) = (true, false);
+            self.recent.put(Recent::key(league, &exact, it, shop), Instant::now(), f.clone());
         }
         self.recent.put(key, Instant::now(), f.clone());
         Ok(f)
@@ -310,12 +355,16 @@ pub struct Client {
     part: Option<Part>,
     /// Код последнего ответа; 0 — ответа не было.
     pub status: u32,
+    /// Когда ушёл последний запрос поиска.
+    asked: Option<Instant>,
+    /// Лимиты поиска словами сервера, для журнала.
+    pub state: String,
 }
 
 impl Default for Client {
     fn default() -> Self {
         // Осторожные значения до первого ответа сервера, потом берутся настоящие.
-        Client { search: Limiter::new(&[(5, 10), (15, 60), (30, 300)]), fetch: Limiter::new(&[(12, 4), (16, 12)]), host: 0, until: None, limited: None, part: None, status: 0 }
+        Client { search: Limiter::new(&[(5, 10), (15, 60), (30, 300)]), fetch: Limiter::new(&[(12, 4), (16, 12)]), host: 0, until: None, limited: None, part: None, status: 0, asked: None, state: String::new() }
     }
 }
 
@@ -341,7 +390,7 @@ pub fn unix(iso: &str) -> Option<u64> {
 
 fn trouble(status: u32, api: Option<ApiError>) -> String {
     match (status, api) {
-        (_, Some(e)) if e.message.contains("too complex") => "Слишком сложный запрос. Сними пару галочек.".into(),
+        (_, Some(e)) if e.message.contains("too complex") => "Сайт trade2 не принимает столько условий сразу, это его ограничение. Сними пару строк.".into(),
         (_, Some(e)) => format!("trade2: {}", e.message),
         (401 | 403, _) => "trade2 не пускает запрос (доступ закрыт). Попробуй позже или открой поиск на сайте.".into(),
         (s, _) if s >= 500 => "trade2 сейчас не отвечает, такое бывает при обслуживании.".into(),
@@ -353,6 +402,15 @@ impl Client {
     /// Есть ли запас для фоновых запросов: занято меньше половины каждого лимита.
     pub fn spare(&self) -> bool {
         self.search.spare(Instant::now()) && self.fetch.spare(Instant::now())
+    }
+
+    /// Фоновые поиски идут не чаще одного за 8 с: иначе изучение рынка съедает минутный лимит пачкой.
+    pub fn calm(&self, now: Instant) -> bool {
+        !self.asked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(8))
+    }
+
+    fn tight(&self, now: Instant) -> bool {
+        self.search.tight(now)
     }
 
     fn call(&mut self, http: &dyn Http, search: bool, method: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
@@ -375,11 +433,17 @@ impl Client {
             }
             std::thread::sleep(std::mem::take(&mut w));
             lim.hit(Instant::now());
+            if search {
+                self.asked = Some(Instant::now());
+            }
             match http.send(method, HOSTS[k].0, &format!("{}{path}", HOSTS[k].1), body) {
                 Ok(r) => {
                     self.host = k;
                     self.status = r.status;
                     lim.learn(&r, Instant::now());
+                    if search {
+                        self.state = format!("{} из {}", r.header("x-rate-limit-ip-state").unwrap_or("?"), r.header("x-rate-limit-ip").unwrap_or("?"));
+                    }
                     if r.status == 429 {
                         let w = lim.wait(Instant::now());
                         self.limited = Some(Instant::now() + w);
@@ -422,6 +486,7 @@ impl Client {
     }
 
     /// Поиск с первой страницей лотов: точный, а если лотов меньше трёх — всё мягче, пока не найдутся похожие.
+    /// Если строки выбрал игрок, поиск только точный.
     pub fn first(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop) -> Result<Found, String> {
         let mut best: Option<(u8, SearchBody)> = None;
         let mut sent = String::new();
@@ -443,7 +508,7 @@ impl Client {
         if from > 0 {
             sent = plan.query(it, shop, from - 1).to_string();
         }
-        for level in from..3u8 {
+        for level in from..plan.levels() {
             // Поиск по одному имени даёт цену худших экземпляров. Пара лотов с похожими значениями ближе к правде.
             if level == 2 && it.rarity == Rarity::Unique && best.as_ref().is_some_and(|x| !x.1.result.is_empty()) {
                 break;

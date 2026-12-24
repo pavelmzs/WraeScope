@@ -265,12 +265,17 @@ impl Canvas {
 
     /// Картинка, уменьшенная до `size`: каждая точка — среднее по накрытому участку, поэтому мелкие детали не рябят.
     pub fn image(&self, i: &crate::png::Img, x: f32, y: f32, size: f32, alpha: f32) {
+        self.picture(i, Rect::new(x, y, size, size), alpha)
+    }
+
+    /// То же для картинки любой формы: она заполняет весь прямоугольник.
+    pub fn picture(&self, i: &crate::png::Img, r: Rect, alpha: f32) {
         let k = self.k;
-        let (x0, y0, side) = ((x * k).round(), (y * k).round(), (size * k).round().max(1.0));
-        let (sx, sy) = (i.w as f32 / side, i.h as f32 / side);
-        for ty in self.px.span(y0, y0 + side, 1) {
+        let (x0, y0, wide, high) = ((r.x * k).round(), (r.y * k).round(), (r.w * k).round().max(1.0), (r.h * k).round().max(1.0));
+        let (sx, sy) = (i.w as f32 / wide, i.h as f32 / high);
+        for ty in self.px.span(y0, y0 + high, 1) {
             let (v0, v1) = ((ty as f32 - y0) * sy, (ty as f32 - y0 + 1.0) * sy);
-            for tx in self.px.span(x0, x0 + side, 0) {
+            for tx in self.px.span(x0, x0 + wide, 0) {
                 let (u0, u1) = ((tx as f32 - x0) * sx, (tx as f32 - x0 + 1.0) * sx);
                 let (mut c, mut a, mut all) = ([0.0f32; 3], 0.0, 0.0);
                 for v in v0 as usize..(v1.ceil() as usize).min(i.h) {
