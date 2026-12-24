@@ -7,6 +7,7 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 pub fn down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0 }
@@ -175,6 +176,7 @@ fn press_copy(hwnd: HWND, with: &[(VIRTUAL_KEY, u16)], seq: u32, wait: u64) -> O
 /// Просит игру скопировать предмет под курсором. Старый текст буфера возвращается на место.
 pub fn copy_item(hwnd: HWND) -> Result<String, String> {
     let old = clipboard(hwnd);
+    let alt = down(VK_MENU); // для журнала: от этого зависит, что увидит игра
     let seq = unsafe { GetClipboardSequenceNumber() };
     // с Alt игра пишет тиры и границы свойств, но на стопки (осколки, валюту) не отвечает вовсе: им нужен простой Ctrl+C
     let found = press_copy(hwnd, &[CTRL, ALT], seq, 250).or_else(|| {
@@ -194,7 +196,9 @@ pub fn copy_item(hwnd: HWND) -> Result<String, String> {
         }
         return Ok(s);
     }
-    super::net::log(&format!("предмет не скопирован, буфер {}", if unsafe { GetClipboardSequenceNumber() } == seq { "не менялся" } else { "изменился, но это не предмет" }));
+    let buffer = if unsafe { GetClipboardSequenceNumber() } == seq { "не менялся" } else { "изменился, но это не предмет" };
+    let front = super::is_game(unsafe { GetForegroundWindow() });
+    super::net::log(&format!("предмет не скопирован, буфер {buffer}, Alt игрока {}, {}", if alt { "нажат" } else { "отпущен" }, if front { "игра впереди" } else { "впереди не игра" }));
     Err("Игра не отдала предмет. Наведи курсор на вещь и нажми ещё раз. Если не помогает, а игра запущена от имени администратора, запусти так же и оверлей.".into())
 }
 
