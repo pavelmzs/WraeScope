@@ -2129,3 +2129,25 @@ fn reduced_numbers_look_for_better() {
         assert_eq!((r.min, r.max), (min, max), "{line}");
     }
 }
+
+/// Путевой камень ищется точно по итогам из шапки: 29/7/41/44 стоит в сотни раз дороже любого камня того же уровня.
+#[test]
+fn waystone_totals() {
+    let p = Pack::load();
+    let ru = "Класс предмета: Путевые камни\nРедкость: Редкий\nНечестивая экспедиция\nПутевой камень (Ур. 15)\n--------\nУровень монстров: 79\nДоступно возрождений: 0 (augmented)\nРедкость предметов: +29% (augmented)\nРазмер групп монстров: +7% (augmented)\nРедкость монстров: +41% (augmented)\nЭффективность монстров: +44% (augmented)\nШанс выпадения путевого камня: +110% (augmented)\n--------\nУровень предмета: 82\n--------\n{ Префикс \"Tough\" (Уровень: 1) }\nНа 20(20-25)% больше здоровья монстров\n--------\nОсквернено";
+    let en = "Item Class: Waystones\nRarity: Rare\nUnholy Expedition\nWaystone (Tier 15)\n--------\nMonster Level: 79\nRevives Available: 0 (augmented)\nItem Rarity: +29% (augmented)\nPack Size: +7% (augmented)\nMonster Rarity: +41% (augmented)\nMonster Effectiveness: +44% (augmented)\nWaystone Drop Chance: +110% (augmented)\n--------\nItem Level: 82\n--------\nCorrupted";
+    for text in [ru, en] {
+        let it = parse(&p, text).unwrap();
+        let mut pl = plan(&p, &it, 0.1, None);
+        assert_eq!((pl.preset, pl.strict(), pl.levels()), (Preset::Exact, true, 1));
+        let q = pl.query(&it, &Shop::default(), 0);
+        assert_eq!(q["query"]["type"], "Waystone (Tier 15)");
+        let want = serde_json::json!({"map_iir": {"min": 29}, "map_packsize": {"min": 7}, "map_rare_monsters": {"min": 41}, "map_magic_monsters": {"min": 44}});
+        assert_eq!(q["query"]["filters"]["map_filters"]["filters"], want);
+        assert!(q["query"]["stats"][0]["filters"].as_array().unwrap().is_empty());
+        // шанс выпадения виден, но не отмечен
+        assert!(pl.rows.iter().any(|r| r.val == "+110%" && !r.on));
+        pl.range(Preset::Wide);
+        assert_eq!(pl.query(&it, &Shop::default(), 0)["query"]["filters"]["map_filters"]["filters"]["map_rare_monsters"]["min"], 36);
+    }
+}

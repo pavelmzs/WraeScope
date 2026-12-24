@@ -398,6 +398,18 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         r.max = r.min;
         rows.push(r);
     }
+    // Цену камня держат итоги из шапки, а не отдельные свойства. Эффективность на сайте лежит в поле map_magic_monsters.
+    for (v, ru, en, key) in [
+        (it.map[0], "Редкость предметов:", "Item rarity:", "map_iir"),
+        (it.map[1], "Размер групп монстров:", "Pack size:", "map_packsize"),
+        (it.map[2], "Редкость монстров:", "Monster rarity:", "map_rare_monsters"),
+        (it.map[3], "Эффективность монстров:", "Monster effectiveness:", "map_magic_monsters"),
+        (it.map[4], "Шанс выпадения камня:", "Waystone drop chance:", MAP_BONUS),
+    ] {
+        if v > 0.0 {
+            rows.push(num_row(Sect::Props, t(ru, en), format!("+{}%", num(v)), "map_filters", key, v));
+        }
+    }
     if it.gem_level > 0 {
         rows.push(num_row(Sect::Info, t("Уровень камня:", "Gem level:"), it.gem_level.to_string(), "misc_filters", "gem_level", it.gem_level as f32));
     }
@@ -626,10 +638,13 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
     p.pick(it);
-    // у уникальных пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
-    p.range(if unique { Preset::Exact } else { Preset::Quick });
+    // у уникальных и путевых камней пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
+    p.range(if unique || it.category == "Map" { Preset::Exact } else { Preset::Quick });
     p
 }
+
+/// Шанс выпадения путевого камня: строка есть, но сама не отмечается (решение пользователя).
+const MAP_BONUS: &str = "map_bonus";
 
 /// Дешёвые расходники ищем просто по типу, аффиксы почти не влияют на цену.
 fn by_type(c: &str) -> bool {
@@ -702,6 +717,7 @@ impl Plan {
                 Target::Num(_, "gem_level") => it.gem_level >= 18,
                 Target::Num(_, "quality") => if it.is_gem { it.quality >= 20.0 } else { it.quality > 20.0 && plain },
                 Target::Num(_, "map_tier") => it.base_en.is_empty(),
+                Target::Num("map_filters", k) => *k != MAP_BONUS,
                 Target::Num(..) => best.contains(&i),
                 Target::Stat(_) => best.contains(&i),
             };
