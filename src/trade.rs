@@ -6,7 +6,7 @@ use crate::parse::{Item, Rarity};
 use crate::price::Listing;
 use crate::meta::stat_no;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 /// Адреса поиска: домен и начало пути. Второй — новый сайт PoE 2, правила и лимиты у них общие.
@@ -320,6 +320,27 @@ impl Desk {
             self.recent.put(Recent::key(league, &exact, it, shop), Instant::now(), f.clone());
         }
         self.recent.put(key, Instant::now(), f.clone());
+        Ok(f)
+    }
+
+    /// Когда можно искать следующую вещь из списка. Не чаще одной за 2,5 с: на пять поисков в 10 секунд
+    /// одно место остаётся игроку, который наведёт курсор на вещь.
+    pub fn next(&self, now: Instant) -> Duration {
+        let calm = self.client.asked.map_or(Duration::ZERO, |t| Duration::from_millis(2500).saturating_sub(now.duration_since(t)));
+        let hold = self.hold.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
+        calm.max(hold).max(self.client.search.wait(now))
+    }
+
+    /// Самые дешёвые лоты уникальной вещи: один поиск и десять лотов. Вызывать, когда `next` вернул ноль.
+    /// Условия те же, что у сайта в unique_market.py: цены должны совпадать.
+    pub fn named(&mut self, http: &dyn Http, league: &str, name: &str) -> Result<Found, Trouble> {
+        self.hold = None; // список ищет только кнопка, а она снимает прошедшую паузу
+        let q = json!({"query": {"status": {"option": "securable"}, "name": name, "stats": [{"type": "and", "filters": []}]}, "sort": {"price": "asc"}});
+        let b = self.client.find(http, league, &q.to_string()).map_err(|e| self.trouble(e))?;
+        let mut f = Found { id: b.id, total: b.total.max(b.result.len() as u64), host: self.client.host, rest: b.result, ..Default::default() };
+        if f.more() {
+            self.client.page(http, &mut f).map_err(|e| self.trouble(e))?;
+        }
         Ok(f)
     }
 

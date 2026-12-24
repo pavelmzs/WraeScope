@@ -25,7 +25,7 @@ use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
 use std::collections::HashMap;
-use ui::{Act, Fresh, Panel, State, LISTED, MARGIN};
+use ui::{Act, Fresh, Hunt, Panel, State, LISTED, MARGIN};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -409,6 +409,7 @@ impl App {
         self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
         let strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| (s.col, s.row)).collect();
         self.seen_items = seen;
+        self.panel.unpriced = self.unpriced().len();
         self.ask_quotes();
         let league = self.league();
         let want = uniq::unknown(self.pack, &self.quotes, &league, &self.seen_items, net::now());
@@ -428,9 +429,11 @@ impl App {
     }
 
     /// Взять у сайта готовые цены уникальных вещей, не чаще раза в полчаса. Старые тем временем уже на экране.
+    /// Ждёт цены вещь из открытого списка — раз в минуту: сайт ищет её прямо сейчас, а лимит trade2 это не тратит.
     fn ask_quotes(&mut self) {
         let now = net::now();
-        if !self.quotes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_quotes) > 1800 {
+        let every = if self.panel.unpriced > 0 || self.panel.hunt == Hunt::Site { 60 } else { 1800 };
+        if !self.quotes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_quotes) > every {
             self.asked_quotes = now;
             self.quotes_due = self.net.price.send(PriceJob::Uniques { site: self.cfg.site.clone() }).is_ok();
         }
@@ -440,8 +443,70 @@ impl App {
         uniq::rewards(self.pack, &self.market, &self.quotes, &self.league(), &self.seen_items, net::now())
     }
 
+    fn unpriced(&self) -> Vec<String> {
+        uniq::unpriced(self.pack, &self.quotes, &self.league(), &self.seen_items, net::now())
+    }
+
+    /// Кнопка «Найти цены»: сначала свежий файл сайта, потом trade2, по одному поиску на вещь.
+    fn hunt(&mut self) {
+        if self.panel.wait() > 0 || matches!(self.panel.hunt, Hunt::Site | Hunt::Trade(..)) {
+            return;
+        }
+        self.panel.hunt = Hunt::Site;
+        self.ask_quotes();
+        if !self.quotes_due {
+            self.hunt_trade();
+        }
+    }
+
+    fn hunt_trade(&mut self) {
+        let names = self.unpriced();
+        self.panel.hunt = if names.is_empty() { Hunt::None } else { Hunt::Trade(0, names.len()) };
+        if !names.is_empty() {
+            let _ = self.net.trade.send(TradeJob::Names { league: self.league(), names });
+        }
+    }
+
+    /// Ответ на поиск одной вещи из списка. Цену запоминаем, даже если список уже закрыт.
+    fn named(&mut self, league: String, name: String, r: Result<crate::trade::Found, Trouble>) {
+        let mut fail = None;
+        match r {
+            Ok(mut f) => {
+                for l in &mut f.list {
+                    l.ex = self.market.to_ex(self.pack, l.amount, &l.currency);
+                }
+                if let Some((s, tell)) = uniq::found(&name, &f.list, f.total).filter(|_| league == self.league()) {
+                    self.quotes.learn(&league, &s, net::now());
+                    self.save_quotes();
+                    if tell {
+                        self.tell(uniq::letter(&league, &[s], &[]));
+                    }
+                }
+            }
+            Err(Trouble::Limit(t)) => {
+                self.panel.limit = Some(t);
+                unsafe { SetTimer(Some(self.hwnd), T_LIMIT, 1000, None) };
+                fail = Some("Остальные цены можно найти, когда лимит пройдёт.".to_string());
+            }
+            Err(Trouble::Other(e)) => fail = Some(e),
+            Err(Trouble::Ask) => {}
+        }
+        if let Hunt::Trade(n, all) = self.panel.hunt {
+            self.panel.hunt = match fail {
+                Some(e) => Hunt::Fail(e),
+                None if n + 1 >= all => Hunt::None,
+                None => Hunt::Trade(n + 1, all),
+            };
+        }
+        self.reprice_list();
+    }
+
     fn forget_ritual(&mut self) {
         self.unmark();
+        if matches!(self.panel.hunt, Hunt::Trade(..)) {
+            let _ = self.net.trade.send(TradeJob::Names { league: String::new(), names: vec![] });
+        }
+        (self.panel.hunt, self.panel.unpriced) = (Hunt::None, 0);
         self.panel.ritual = None;
         self.seen_items.clear();
     }
@@ -454,6 +519,7 @@ impl App {
     fn reprice_list(&mut self) {
         if self.panel.ritual.is_some() {
             self.panel.ritual = Some(self.rewards());
+            self.panel.unpriced = self.unpriced().len();
         }
         if let Some(s) = &self.panel.scan {
             let found: Vec<_> = s.iter().map(|x| x.found.clone()).collect();
@@ -722,6 +788,13 @@ impl App {
         x >= 0 && y >= 0 && x < self.size.0 && y < self.size.1
     }
 
+    /// Курсор над сеткой наград, у которой стоят плашки.
+    fn over_grid(&self, p: POINT) -> bool {
+        let Spot::Ritual((x, y, cell), _) = self.spot else { return false };
+        let (dx, dy) = ((p.x as f32 - x) / cell, (p.y as f32 - y) / cell);
+        dx >= 0.0 && dy >= 0.0 && dx < crate::icons::COLS as f32 && dy < crate::icons::ROWS as f32
+    }
+
     /// Щелчок с прошлой проверки. Без булавки окно закрывает только щелчок по самой игре,
     /// и только если игрок уже был в ней: щелчок, которым в игру вернулись, не считается.
     fn watch(&mut self) {
@@ -735,16 +808,24 @@ impl App {
         self.press = raw & 0x8000 != 0;
         let mut p = POINT::default();
         let _ = unsafe { GetCursorPos(&mut p) };
-        // клавиша или щелчок мимо панели: награду могли забрать, а окно закрыть
         let past = !self.over_panel(p);
-        if self.marks.check(p) || fresh && past {
+        let under = unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) };
+        // Плашки живут вместе со списком. Esc и пробел закрывают окно игры, а с ним и то и другое.
+        // С булавкой список остаётся, а плашки снимает и щелчок по игре мимо сетки: окно могли закрыть.
+        let closed = self.marks.check(p) && (self.front || !self.from_game);
+        if closed && !self.panel.pinned {
+            return self.hide();
+        }
+        if closed || fresh && past && !self.over_grid(p) && (!self.from_game || under == self.game) {
             self.unmark();
+        }
+        if self.panel.ritual.is_some() && self.panel.unpriced > 0 {
+            self.ask_quotes();
         }
         self.marks.appear(self.front || !self.from_game, self.hwnd);
         if !fresh || self.panel.pinned {
             return;
         }
-        let under = unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) };
         if !past && (!self.behind || under == self.hwnd) {
             return;
         }
@@ -855,6 +936,7 @@ impl App {
                 self.press();
             }
             Act::Update => return self.upgrade(),
+            Act::Prices => self.hunt(),
             Act::Pick(n) => return self.pick(n),
             Act::Lot(i) => self.panel.open = if self.panel.open == Some(i) { None } else { Some(i) },
             Act::Hidden => self.panel.show_hidden = !self.panel.show_hidden,
@@ -1144,7 +1226,11 @@ impl App {
                     None => log("цены уникальных вещей: сайт молчит, остаются прежние"),
                 }
                 self.reprice_list();
+                if self.panel.hunt == Hunt::Site {
+                    self.hunt_trade();
+                }
             }
+            Reply::Named(league, name, r) => self.named(league, name, r),
             Reply::Search(gen, Err(Trouble::Limit(t))) => {
                 self.panel.limit = Some(t);
                 if gen != self.panel.gen || !self.visible {

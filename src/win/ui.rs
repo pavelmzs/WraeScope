@@ -72,6 +72,19 @@ pub enum Act {
     More,
     /// Поставить новую версию программы.
     Update,
+    /// Найти цены вещей ритуала, которых нет в базе.
+    Prices,
+}
+
+/// Поиск цен для списка ритуала, по кнопке под ним.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hunt {
+    None,
+    /// Сначала свежий файл сайта: он не тратит лимит trade2.
+    Site,
+    /// Найдено, всего.
+    Trade(usize, usize),
+    Fail(String),
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +148,9 @@ pub struct Panel {
     pub scan: Option<Vec<crate::scan::Priced>>,
     /// Награды ритуала и пояснение, если цены не узнать.
     pub ritual: Option<Vec<crate::uniq::Reward>>,
+    /// Сколько разных вещей в нём без цены и что с их поиском.
+    pub unpriced: usize,
+    pub hunt: Hunt,
     /// Места вещей, которых нет в базе значков.
     pub strange: Vec<String>,
     pub now: u64,
@@ -169,6 +185,8 @@ impl Panel {
             message: None,
             scan: None,
             ritual: None,
+            unpriced: 0,
+            hunt: Hunt::None,
             strange: vec![],
             now: 0,
         }
@@ -329,6 +347,7 @@ impl Panel {
         if let Some(list) = self.ritual.take() {
             y = ritual_rows(c, &list, &self.strange, market, x0, y, width);
             self.ritual = Some(list);
+            y = self.hunt_button(c, x0, y, width);
         }
         if let Some(plan) = self.plan.clone() {
             y = self.item_rows(c, &plan, x0, y, ru);
@@ -594,6 +613,35 @@ impl Panel {
         c.stroke(r, 8.0, 1.0, if need { GOLD } else { LINE });
         c.text(&s, font(16.0, true), r, Align::Center, false, if left > 0 || busy { DIM } else { TEXT });
         y + 38.0 + 8.0
+    }
+
+    /// Кнопка под наградами ритуала. Нет вещей без цены — нет и кнопки.
+    fn hunt_button(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32) -> f32 {
+        let left = self.wait();
+        let busy = matches!(self.hunt, Hunt::Site | Hunt::Trade(..));
+        if self.unpriced == 0 && !busy {
+            return y;
+        }
+        let s = match &self.hunt {
+            Hunt::Site => "Смотрю цены на сайте…".into(),
+            Hunt::Trade(n, all) => format!("Ищу цены: {} из {all}", (n + 1).min(*all)),
+            _ if left > 0 => format!("Лимит trade2, ещё {}", mmss(left)),
+            _ => format!("Найти цены ({})", self.unpriced),
+        };
+        let w = (width - 20.0).min(300.0);
+        let r = Rect::new(x0 + (width - w) / 2.0, y + 2.0, w, 38.0);
+        let ready = left == 0 && !busy;
+        let hot = ready && self.hit(r, Act::Prices);
+        c.fill(r, 8.0, if ready { Color(GOLD.0, if hot { 0.45 } else { 0.3 }) } else { CARD });
+        c.stroke(r, 8.0, 1.0, if ready { GOLD } else { LINE });
+        c.text(&s, font(16.0, true), r, Align::Center, false, if ready { TEXT } else { DIM });
+        let mut y = y + 2.0 + 38.0 + 8.0;
+        if let Hunt::Fail(e) = &self.hunt {
+            let h = c.measure(e, F_SMALL, width - 40.0, true).1;
+            c.text(e, F_SMALL, Rect::new(x0 + 20.0, y, width - 40.0, h), Align::Center, true, DIM);
+            y += h + 8.0;
+        }
+        y
     }
 
     // ------------------------------------------------------------------ цена
@@ -989,7 +1037,7 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
                         c.text("от", F_SMALL, Rect::new(x - 24.0, line, 20.0, 26.0), Align::Right, false, DIM);
                     }
                 }
-                None => c.text("нет цены", F_SMALL, Rect::new(right - 80.0, line, 80.0, 26.0), Align::Right, false, FAINT),
+                None => c.text(if r.unsold && r.guesses.len() == 1 { "не продают" } else { "нет цены" }, F_SMALL, Rect::new(right - 80.0, line, 80.0, 26.0), Align::Right, false, FAINT),
             }
             line += nh;
         }
@@ -1001,9 +1049,6 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
     let mut foot = vec![];
     if !strange.is_empty() {
         foot.push(format!("Не узнал: {}. Наведи курсор на вещь и нажми клавишу", strange.join(", ")));
-    }
-    if list.iter().any(|r| r.guesses.iter().all(|g| g.price.is_none())) {
-        foot.push("Где нет цены, наведи курсор на вещь и нажми клавишу".into());
     }
     foot.push("Цена от обычного экземпляра до удачного".into());
     if list.iter().any(|r| r.draft) {

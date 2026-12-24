@@ -163,6 +163,25 @@ pub fn unknown(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u
     out
 }
 
+/// Уникальные вещи на экране, о цене которых не известно ничего: их ищет кнопка «Найти цены».
+pub fn unpriced(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u64) -> Vec<String> {
+    let mut out: Vec<String> = seen.iter().flat_map(|s| &s.names).filter(|n| pack.item(Ns::Unique, n).is_some() && quotes.get(league, n, now).is_none()).cloned().collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Обычная цена по самым дешёвым лотам, найденным кнопкой. Лотов нет — цена 0: вещь не продают.
+/// По одному лоту цену показываем, но сайту не отправляем, поэтому второе значение — можно ли поделиться.
+pub fn found(name: &str, list: &[crate::price::Listing], total: u64) -> Option<(Sight, bool)> {
+    let price = match estimate(&list[..list.len().min(10)], total, 0) {
+        Some(e) => e.ex,
+        None if total == 0 => 0.0,
+        None => return None, // лоты есть, но курс их валюты не известен
+    };
+    Some((Sight { name: name.into(), price, rolled: false }, price > 0.0 && list.len() >= 2))
+}
+
 /// Одна вещь, на которую похож значок.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Guess {
@@ -182,6 +201,8 @@ pub struct Reward {
     pub varied: bool,
     /// Цена удачных экземпляров ещё не собрана.
     pub draft: bool,
+    /// Искали, но никто такое не продаёт.
+    pub unsold: bool,
     /// Товар биржи, который бывает стопкой: цена за одну штуку, число в углу значка мы не читаем.
     pub each: bool,
     /// Сделок на бирже почти не было.
@@ -203,7 +224,7 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
         .iter()
         .filter(|s| !s.names.is_empty())
         .map(|s| {
-            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, each: false, thin: false, days: 0 };
+            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, unsold: false, each: false, thin: false, days: 0 };
             for n in &s.names {
                 let unique = pack.item(Ns::Unique, n);
                 let name = unique.or_else(|| pack.item(Ns::Item, n)).map_or(n.as_str(), |e| e.ru).to_string();
@@ -211,7 +232,8 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                     let q = quotes.get(league, n, now);
                     if let Some(q) = q {
                         r.varied |= q.varied;
-                        r.draft |= q.draft;
+                        r.draft |= q.draft && q.low > 0.0;
+                        r.unsold |= q.low <= 0.0;
                         let age = now.saturating_sub(q.when);
                         r.days = r.days.max(if age > OLD { age / 86400 } else { 0 });
                     }

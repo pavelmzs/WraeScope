@@ -1,5 +1,5 @@
 //! Цены прямо на наградах: отдельное прозрачное окно поверх игры, щелчки проходят сквозь него.
-//! Экран за ним не следит: плашки стоят, пока игрок ничего не нажал, а новый снимок бывает только по клавише.
+//! Экран за ним не следит: плашки стоят, пока открыт список, а новый снимок бывает только по клавише.
 
 use super::coin;
 use super::paint::{Align, Canvas, Color, Font, Rect};
@@ -8,7 +8,7 @@ use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_SPACE};
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -121,7 +121,7 @@ impl Marks {
         }
     }
 
-    /// Раз в 50 мс, пока открыта панель. true — игрок нажал клавишу, и окно игры могло закрыться.
+    /// Раз в 50 мс, пока открыта панель. true — игрок нажал Esc или пробел, окно игры закрылось.
     pub fn check(&mut self, cursor: POINT) -> bool {
         if self.is_empty() {
             return false;
@@ -196,15 +196,11 @@ pub fn settle() {
     }
 }
 
-/// Клавиши, от которых окно игры могло закрыться: держат ли их сейчас и нажимали ли с прошлой проверки.
-/// Shift, Ctrl, Alt, снимок экрана и сочетания с Win не считаются. Какая именно клавиша, программа не запоминает.
+/// Esc и пробел закрывают окна игры, остальные клавиши наград не трогают: держат ли их сейчас и нажимали ли с прошлой проверки.
 fn keys() -> (bool, bool) {
-    let raw = |k: i32| unsafe { GetAsyncKeyState(k) } as u16;
-    let skip = |k: i32| matches!(k, 0x10..=0x14 | 0x2C | 0x5B | 0x5C | 0x5F);
-    // отметка «нажимали» снимается чтением, поэтому читаем все клавиши до одной
-    let all = (0x08..=0x7B).chain(0xBA..=0xE2).filter(|k| !skip(*k)).fold(0, |a, k| a | raw(k));
-    let win = (raw(0x5B) | raw(0x5C)) & 0x8000 != 0;
-    (all & 0x8000 != 0, all & 0x8001 != 0 && !win)
+    // отметка «нажимали» снимается чтением, поэтому читаем обе
+    let all = [VK_ESCAPE, VK_SPACE].iter().fold(0, |a, k| a | unsafe { GetAsyncKeyState(k.0 as i32) } as u16);
+    (all & 0x8000 != 0, all & 0x8001 != 0)
 }
 
 /// Сообщение WM_INPUT — это колесо мыши?

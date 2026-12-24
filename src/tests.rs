@@ -1731,6 +1731,42 @@ mod ritual {
         assert_eq!((r[1].days, rewards(&pack, &market(), &q, "L", &things, 5 + 5 * 86400)[1].days), (0, 5));
     }
 
+    #[test]
+    fn button_asks_only_what_is_missing() {
+        let pack = Pack::load();
+        let seen = |names: &[&str]| crate::icons::Seen { col: 0, row: 0, w: 1, h: 1, names: names.iter().map(|s| s.to_string()).collect() };
+        let things = [seen(&["Sculpted Suffering"]), seen(&["Sculpted Suffering"]), seen(&["Slivertongue"]), seen(&["Redbeak"]), seen(&["Omen of Corruption"]), seen(&[])];
+        let mut q = Quotes::default();
+        q.put("L", "Redbeak", Quote { low: 1.0, high: 2.0, when: 5, draft: true, ..Default::default() });
+        assert_eq!(unpriced(&pack, &q, "L", &things, 5), ["Sculpted Suffering", "Slivertongue"]);
+
+        let lot = |ex: Option<f32>, i: usize| crate::price::Listing { ex, seller: format!("s{i}"), ..Default::default() };
+        let many: Vec<_> = (0..10).map(|i| lot(Some(30.0 + i as f32), i)).collect();
+        let (s, tell) = found("Slivertongue", &many, 100).unwrap();
+        assert_eq!((s.price, s.rolled, tell), (32.25, false, true));
+        assert!(!found("Slivertongue", &many[..1], 1).unwrap().1);
+        assert!(found("Slivertongue", &[lot(None, 0)], 1).is_none());
+        // никто не продаёт: второй раз кнопка об этой вещи не спросит
+        let (s, tell) = found("Slivertongue", &[], 0).unwrap();
+        q.learn("L", &s, 5);
+        assert!(!tell && unpriced(&pack, &q, "L", &things, 5) == ["Sculpted Suffering"]);
+        let r = rewards(&pack, &market(), &q, "L", &things[2..3], 5);
+        assert!(r[0].unsold && !r[0].draft && r[0].guesses[0].price.is_none());
+    }
+
+    #[test]
+    fn button_spends_one_search_per_item() {
+        let (h, mut d) = (super::Fake::new(0), crate::trade::Desk::default());
+        assert!(d.next(std::time::Instant::now()).is_zero());
+        let f = d.named(&h, "L", "Slivertongue").unwrap();
+        assert!(!f.list.is_empty());
+        let log = h.log.borrow();
+        assert_eq!(log.len(), 2); // один поиск и одна страница лотов
+        assert!(log[0].1.contains(r#""name":"Slivertongue""#) && log[0].1.contains("securable"));
+        let now = std::time::Instant::now();
+        assert!(!d.next(now).is_zero() && d.next(now + std::time::Duration::from_millis(2600)).is_zero());
+    }
+
     /// Проверка кольца игроком: `on` — отметить строку свойства.
     fn check(on: bool, relaxed: u8, lots: usize, edit: impl Fn(&mut crate::eval::Plan, &mut crate::eval::Shop)) -> Option<Sight> {
         check_roll(75, on, relaxed, lots, edit)
@@ -1832,7 +1868,7 @@ mod tags {
     }
 
     fn reward(at: (usize, usize, usize, usize), prices: &[Option<(f32, f32)>]) -> Reward {
-        Reward { place: String::new(), at, guesses: prices.iter().map(|p| Guess { name: "x".into(), price: *p }).collect(), varied: false, draft: false, each: false, thin: false, days: 0 }
+        Reward { place: String::new(), at, guesses: prices.iter().map(|p| Guess { name: "x".into(), price: *p }).collect(), varied: false, draft: false, unsold: false, each: false, thin: false, days: 0 }
     }
 
     #[test]

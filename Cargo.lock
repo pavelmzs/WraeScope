@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "wraescope"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "embed-resource",
  "miniz_oxide",
