@@ -474,7 +474,8 @@ fn spark(es: u32, res: u32) -> String {
 }
 fn unique_plan(p: &Pack, t: &str) -> (Item, Plan) {
     let it = parse(p, t).unwrap();
-    let pl = plan(p, &it, 0.1, None);
+    let mut pl = plan(p, &it, 0.1, None);
+    pl.range(Preset::Quick);
     (it, pl)
 }
 fn picked(pl: &Plan) -> Vec<(f32, Option<f32>, Option<f32>)> {
@@ -1778,4 +1779,19 @@ fn price_follows_the_most_traded_pair() {
     let body = serde_json::json!({"markets": [pair(ex, 290000, div, 1000), pair(ex, 13000, chaos, 1000), pair(chaos, 78, omen, 409), pair(omen, 1154, ex, 778)]}).to_string();
     let m = Market::from_ggg(&Pack::load(), body.as_bytes(), "L", 1).unwrap();
     assert!((m.get("Omen of Gambling").unwrap() - 0.674).abs() < 0.01, "{:?}", m.get("Omen of Gambling"));
+}
+
+/// Решение игрока: уникальная вещь сначала ищется точно и сама не ослабляется, остальные — в «Быстрой цене».
+#[test]
+fn uniques_start_exact() {
+    let p = Pack::load();
+    let it = parse(&p, &astramentis(7, 86)).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    assert_eq!((pl.preset, pl.strict(), pl.levels()), (Preset::Exact, true, 1));
+    assert_eq!(picked(&pl), [(279.0, Some(279.0), None)]);
+    pl.similar = true; // «Показать похожие»
+    assert_eq!(pl.levels(), 3);
+    pl.range(Preset::Quick);
+    assert_eq!((pl.strict(), picked(&pl)), (false, vec![(279.0, Some(263.0), None)]));
+    assert_eq!(plan(&p, &parse(&p, SWORD).unwrap(), 0.1, None).preset, Preset::Quick);
 }

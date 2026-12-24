@@ -616,7 +616,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
     p.pick(it);
-    p.range(Preset::Quick);
+    // у уникальных пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
+    p.range(if unique { Preset::Exact } else { Preset::Quick });
     p
 }
 
