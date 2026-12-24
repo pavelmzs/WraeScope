@@ -945,6 +945,9 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
         } else if r.varied {
             notes.push("свойства случайные, наведи курсор и проверь".into());
         }
+        if r.each && known {
+            notes.push("цена за 1 шт.".into());
+        }
         if r.thin {
             notes.push("мало сделок".into());
         }

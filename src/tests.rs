@@ -1554,6 +1554,79 @@ mod ritual {
         }
     }
 
+    /// Настоящие снимки игроков: левые столбцы сетки, остальное дорисовано пустым.
+    #[test]
+    fn real_shots_are_read() {
+        let icons = Icons::load();
+        let check = |png: &[u8], h: usize, (left, top): (usize, usize), want: &[(&str, &str)]| {
+            let img = crate::png::decode(png).unwrap();
+            let (w, cell) = (h * 16 / 9, h as f32 * 0.048813);
+            let (x0, y0) = (left as f32, top as f32);
+            let shot = (h as f32 * 0.2468).round() as usize - 4; // с этой строки вырезан снимок
+            let mut px = vec![4u8; w * h * 4];
+            for r in 0..=ROWS {
+                (left..left + (COLS as f32 * cell) as usize).for_each(|x| px[((y0 + r as f32 * cell).round() as usize * w + x) * 4..][..3].fill(48));
+            }
+            for c in 0..=COLS {
+                (0..(ROWS as f32 * cell) as usize).for_each(|y| px[((y0 as usize + y) * w + (x0 + c as f32 * cell).round() as usize) * 4..][..3].fill(48));
+            }
+            for (i, p) in img.px.chunks(4).enumerate() {
+                let at = ((shot + i / img.w) * w + left - 4 + i % img.w) * 4;
+                px[at..at + 3].copy_from_slice(&[p[2], p[1], p[0]]);
+            }
+            let got = icons.read(&Frame { w, h, px: &px }).unwrap_or_else(|| panic!("сетка не найдена: {want:?}")).1;
+            let got: Vec<(String, String)> = got.into_iter().map(|s| (s.place(), s.names.join("|"))).collect();
+            assert_eq!(got.iter().map(|g| (g.0.as_str(), g.1.as_str())).collect::<Vec<_>>(), want);
+        };
+        check(include_bytes!("shots/grey_idol.png"), 1440, (203, 355), &[("A1", "Omen of Sinistral Crystallisation"), ("B1", "Omen of Bartering"), ("A2", "Idol of the Pharisee"), ("B2", "Omen of Gambling"), ("A3", "Omen of Catalysing Exaltation"), ("B3", "Omen of Greater Exaltation"), ("A4", "Dreadfist"), ("A6", "Widowhail"), ("A10", "Omen of Greater Exaltation"), ("B10", "Omen of Refreshment")]);
+        check(include_bytes!("shots/grey_ring.png"), 1440, (243, 355), &[("A1", "Hand of Weeping Black"), ("C1", "Coat of Red"), ("A4", "Threaded Light"), ("C4", "Luminous Pace"), ("A7", "Meginord's Girdle"), ("A8", "Beacon of Azis"), ("B8", "Coat of Red"), ("A9", "Omen of Resurgence")]);
+        check(include_bytes!("shots/plates.png"), 1440, (245, 353), &[("A1", "Corona of the Red Sun"), ("C1", "Amor Mandragora"), ("A3", "Alkem Eira"), ("C3", "Dunkelhalt"), ("C5", "Omen of Resurgence"), ("A6", "Lycosidae"), ("A10", "Ming's Heart"), ("B10", "Omen of Gambling")]);
+        check(include_bytes!("shots/full_hd.png"), 1080, (306, 267), &[("A1", "Radiant Grief"), ("C1", "Leer Cast"), ("A3", "Corona of the Red Sun"), ("C3", "Redbeak"), ("A5", "Crown of the Pale King"), ("A7", "Ligurium Talisman"), ("B7", "Omen of Gambling"), ("A8", "Siegebreaker"), ("A9", "Visage of Ayah")]);
+        // горящего щита в A8 в базе пока нет: он должен остаться одной незнакомой вещью
+        check(include_bytes!("shots/burning_shield.png"), 1080, (243, 267), &[("A1", "Heartbound Loop"), ("B1", "Omen of Bartering"), ("C1", "Slivertongue"), ("A2", "Sculpted Suffering"), ("A5", "Sculpted Suffering"), ("C5", "Redbeak"), ("A8", "")]);
+    }
+
+    /// Всё, что занимает одну клетку: доступное цветным и недоступное серым. Сетка вмещает по 30 штук за раз.
+    #[test]
+    fn every_small_icon_is_read() {
+        let icons = Icons::load();
+        let small: Vec<&str> = icons.sizes().filter(|s| (s.1, s.2) == (1, 1)).map(|s| s.0).collect();
+        assert!(small.len() > 500 && small.contains(&"Idol of the Pharisee") && small.contains(&"An Audience with the King"));
+        let mut lost = vec![];
+        for part in small.chunks(30) {
+            let things: Vec<_> = part.iter().enumerate().map(|(i, n)| (*n, i % 6 * 2, i / 6 * 2)).collect();
+            for grey in [true, false] {
+                let got = read(&icons, &screen(&icons, &things, grey, 0.0)).expect("сетка не найдена");
+                for (n, c, r) in &things {
+                    let place = format!("{}{}", (b'A' + *c as u8) as char, r + 1);
+                    let names = got.iter().find(|g| g.0 == place).map(|g| g.1.clone()).unwrap_or_default();
+                    if !names.contains(&n.to_string()) {
+                        lost.push((n.to_string(), grey, names));
+                    }
+                }
+            }
+        }
+        println!("{} из {}: {lost:?}", lost.len(), small.len() * 2);
+        // у сущностей отличается только знак посередине: часть остаётся без ответа, но уники и предзнаменования узнаются все
+        assert!(lost.iter().filter(|l| !l.2.is_empty()).count() <= 1, "приняты за другое");
+        assert!(lost.len() * 20 < small.len() * 2 && lost.iter().all(|l| icons.sizes().any(|s| s.0 == l.0 && s.3)));
+    }
+
+    /// Большая вещь, которой нет в базе, остаётся незнакомой, а не распадается на руны и валюту.
+    #[test]
+    fn unknown_big_thing_is_not_split_into_goods() {
+        let icons = Icons::load();
+        let big: Vec<&str> = icons.sizes().filter(|s| s.1 * s.2 >= 4).map(|s| s.0).step_by(6).collect();
+        let goods: std::collections::HashSet<&str> = icons.sizes().filter(|s| s.3).map(|s| s.0).collect();
+        let mut wrong = vec![];
+        for n in &big {
+            let got = read(&icons.without(n), &screen(&icons, &[(n, 2, 2)], false, 0.0)).expect("сетка не найдена");
+            wrong.extend(got.into_iter().filter(|g| g.1.iter().any(|x| goods.contains(x.as_str()))).map(|g| (n.to_string(), g)));
+        }
+        println!("{} из {}: {wrong:?}", wrong.len(), big.len());
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     #[test]
     fn grey_twins_are_not_guessed() {
         let icons = Icons::load();
@@ -1759,7 +1832,7 @@ mod tags {
     }
 
     fn reward(at: (usize, usize, usize, usize), prices: &[Option<(f32, f32)>]) -> Reward {
-        Reward { place: String::new(), at, guesses: prices.iter().map(|p| Guess { name: "x".into(), price: *p }).collect(), varied: false, draft: false, thin: false, days: 0 }
+        Reward { place: String::new(), at, guesses: prices.iter().map(|p| Guess { name: "x".into(), price: *p }).collect(), varied: false, draft: false, each: false, thin: false, days: 0 }
     }
 
     #[test]

@@ -7,6 +7,9 @@ pub struct Img {
     pub px: Vec<u8>,
 }
 
+/// Картинки вещей маленькие; снимки для проверок выше.
+const MAX: usize = if cfg!(test) { 1024 } else { 512 };
+
 pub fn decode(d: &[u8]) -> Option<Img> {
     let mut p = d.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
     let (mut head, mut plte, mut trns, mut z) = (None, &[][..], &[][..], vec![]);
@@ -33,7 +36,7 @@ pub fn decode(d: &[u8]) -> Option<Img> {
         6 => 4,
         _ => return None,
     };
-    if h[8] != 8 || h[12] != 0 || w == 0 || height == 0 || w > 512 || height > 512 {
+    if h[8] != 8 || h[12] != 0 || w == 0 || height == 0 || w > MAX || height > MAX {
         return None;
     }
     let row = w * bpp;
