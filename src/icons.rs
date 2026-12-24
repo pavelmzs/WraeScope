@@ -75,18 +75,19 @@ impl Seen {
 /// Суммы по прямоугольникам: среднее любой области за четыре обращения.
 struct Sums {
     w: usize,
-    v: Vec<f64>,
+    v: Vec<u32>,
 }
 
 impl Sums {
-    fn new(f: &Frame, value: impl Fn(&[u8]) -> f32) -> Sums {
+    fn new(f: &Frame) -> Sums {
         let w = f.w + 1;
-        let mut v = vec![0f64; w * (f.h + 1)];
+        let mut v = vec![0u32; w * (f.h + 1)];
         for y in 0..f.h {
-            let mut row = 0f64;
+            let mut row = 0u32;
             for x in 0..f.w {
-                row += value(&f.px[(y * f.w + x) * 4..][..4]) as f64;
-                v[(y + 1) * w + x + 1] = v[y * w + x + 1] + row;
+                row = row.wrapping_add(light(&f.px[(y * f.w + x) * 4..][..4]));
+                // на очень больших экранах сумма переполняется, но разности остаются верными
+                v[(y + 1) * w + x + 1] = v[y * w + x + 1].wrapping_add(row);
             }
         }
         Sums { w, v }
@@ -99,26 +100,33 @@ impl Sums {
         let (a, b) = (fit(x0, self.w - 2), fit(y0, h - 1));
         let (c, d) = (fit(x1, self.w - 1).max(a + 1), fit(y1, h).max(b + 1));
         let at = |x: usize, y: usize| self.v[y * self.w + x];
-        ((at(c, d) + at(a, b) - at(a, d) - at(c, b)) / ((c - a) * (d - b)) as f64) as f32
+        at(c, d).wrapping_add(at(a, b)).wrapping_sub(at(a, d)).wrapping_sub(at(c, b)) as f32 / ((c - a) * (d - b)) as f32
     }
 
     /// То же, но дробные края учитываются точно: для мелких значков пиксель уже много значит.
     fn exact(&self, x0: f32, y0: f32, side: f32) -> f32 {
         let h = self.v.len() / self.w - 1;
-        let at = |x: f32, y: f32| {
-            let (x, y) = (x.clamp(0.0, self.w as f32 - 1.001) as f64, y.clamp(0.0, h as f32 - 0.001) as f64);
-            let (i, j) = (x as usize, y as usize);
-            let (u, w) = (x - i as f64, y - j as f64);
-            let v = |i: usize, j: usize| self.v[j * self.w + i];
-            (v(i, j) * (1.0 - u) + v(i + 1, j) * u) * (1.0 - w) + (v(i, j + 1) * (1.0 - u) + v(i + 1, j + 1) * u) * w
+        let origin = ((x0.max(0.0) as usize).min(self.w - 1), (y0.max(0.0) as usize).min(h));
+        let at = |i: usize, j: usize| self.v[j * self.w + i];
+        // сумма от угла рядом с областью: числа небольшие, и точности f32 хватает
+        let near = |i: usize, j: usize| at(i, j).wrapping_add(at(origin.0, origin.1)).wrapping_sub(at(origin.0, j)).wrapping_sub(at(i, origin.1)) as f32;
+        let sum = |x: f32, y: f32| {
+            let (x, y) = (x.clamp(origin.0 as f32, self.w as f32 - 1.0), y.clamp(origin.1 as f32, h as f32));
+            let (i, j) = ((x as usize).min(self.w - 2), (y as usize).min(h - 1));
+            let (u, w) = (x - i as f32, y - j as f32);
+            // угол может оказаться на самом краю снимка, тогда области справа от него нет
+            if i < origin.0 || j < origin.1 {
+                return 0.0;
+            }
+            (near(i, j) * (1.0 - u) + near(i + 1, j) * u) * (1.0 - w) + (near(i, j + 1) * (1.0 - u) + near(i + 1, j + 1) * u) * w
         };
         let (x1, y1) = (x0 + side, y0 + side);
-        ((at(x1, y1) + at(x0, y0) - at(x0, y1) - at(x1, y0)) / (side * side) as f64) as f32
+        (sum(x1, y1) + sum(x0, y0) - sum(x0, y1) - sum(x1, y0)) / (side * side)
     }
 }
 
-fn light(p: &[u8]) -> f32 {
-    0.11 * p[0] as f32 + 0.59 * p[1] as f32 + 0.3 * p[2] as f32
+fn light(p: &[u8]) -> u32 {
+    (11 * p[0] as u32 + 59 * p[1] as u32 + 30 * p[2] as u32 + 50) / 100
 }
 
 /// Найти сетку даров. Высота окна задаёт размер клетки, а по ширине место зависит от открытых панелей,
@@ -247,9 +255,8 @@ impl Icons {
         if f.w < 200 || f.h < 200 || f.px.len() < f.w * f.h * 4 {
             return None;
         }
-        let lum = Sums::new(f, light);
+        let lum = Sums::new(f);
         let g = grid(f, &lum)?;
-        let rgb = [2, 1, 0].map(|c| Sums::new(f, |p| p[c] as f32));
         let mut free = [[false; ROWS]; COLS];
         for (c, col) in free.iter_mut().enumerate() {
             for (r, cell) in col.iter_mut().enumerate() {
@@ -275,7 +282,7 @@ impl Icons {
                 continue;
             }
             (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
-            let mut who = self.by_colour(&rgb, &g, c, r, who);
+            let mut who = self.by_colour(f, &g, c, r, who);
             if who.len() > MANY {
                 who.clear();
             }
@@ -323,14 +330,20 @@ impl Icons {
     }
 
     /// Одинаковые рисунки разного цвета: если значок не серый, выбрать по оттенку.
-    fn by_colour(&self, rgb: &[Sums; 3], g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
+    fn by_colour(&self, f: &Frame, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
         if who.len() < 2 {
             return who;
         }
         let i = &self.list[who[0]];
-        let parts: Vec<Vec<f32>> = rgb.iter().map(|s| patch(s, g, c, r, i.w, i.h, i.n, (0.0, 0.0))).collect();
-        let mean: Vec<f32> = parts.iter().map(|p| p.iter().zip(&i.mask).filter(|x| *x.1 > 0.9).map(|x| *x.0).sum()).collect();
-        let tint = tint([mean[0], mean[1], mean[2]]);
+        let mut sum = [0f32; 3];
+        for (k, _) in i.mask.iter().enumerate().filter(|m| *m.1 > 0.9) {
+            let at = |v: usize, from: f32, cell: usize| (from + (cell as f32 + (v as f32 + 0.5) / i.n as f32) * g.cell) as usize;
+            let (x, y) = (at(k % (i.w * i.n), g.x, c), at(k / (i.w * i.n), g.y, r));
+            if x < f.w && y < f.h {
+                (0..3).for_each(|n| sum[n] += f.px[(y * f.w + x) * 4 + 2 - n] as f32);
+            }
+        }
+        let tint = tint(sum);
         let size = |t: &[f32; 3]| t.iter().map(|v| v * v).sum::<f32>().sqrt();
         let far = |k: usize| size(&[0, 1, 2].map(|i| self.list[k].tint[i] - tint[i]));
         if size(&tint) < GREY {
