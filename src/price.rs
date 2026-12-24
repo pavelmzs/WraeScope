@@ -178,9 +178,8 @@ pub struct Listing {
     pub defence: f32,
     /// Номера статов вещи.
     pub stats: Vec<u32>,
-    /// База и свойства (тир, текст) — для просмотра лота.
-    pub name: String,
-    pub mods: Vec<(String, String)>,
+    /// Вся вещь — для просмотра лота.
+    pub item: crate::lot::Lot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

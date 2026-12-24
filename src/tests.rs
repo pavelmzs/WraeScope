@@ -1054,3 +1054,54 @@ mod updating {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+// ---------------------------------------------------------------- карточка лота
+use crate::lot::Lot;
+
+/// Щит с образца пользователя: броня, требования, руны, суммы и «Осквернено» видны, лишних запросов нет.
+const SHIELD: &str = r#"{"w":2,"h":4,"icon":"https://web.poecdn.com/gen/image/abc/shield.png","name":"Doom Ward","baseType":"Vaal Tower Shield","rarity":"Rare","ilvl":77,"identified":true,"corrupted":true,
+ "sockets":[{"group":0,"type":"rune"},{"group":1,"type":"rune"}],
+ "properties":[{"name":"[Shield|Tower Shield]","values":[],"displayMode":0},{"name":"[Quality]","values":[["+20%",1]],"displayMode":0},{"name":"[Block] chance","values":[["26%",0]],"displayMode":0},{"name":"[Armour]","values":[["1247",1]],"displayMode":0}],
+ "requirements":[{"name":"Level","values":[["65",0]],"displayMode":0},{"name":"[Strength|Str]","values":[["91",0]],"displayMode":1}],
+ "grantedSkills":[{"name":"Grants Skill","values":[["Raise Shield",25]],"displayMode":0}],
+ "runeMods":[{"description":"+15 to [Strength|Strength]"},{"description":"[ShamanOnlyMods|Bonded]: +40 to maximum Life"}],
+ "explicitMods":[{"description":"+276 to [Armour]","mods":[{"tier":"P1"}]},{"description":"117% increased [Armour]","mods":[{"tier":"P4"},{"tier":"P1"}]},
+  {"description":"+38% to [Resistances|Cold Resistance]","mods":[{"tier":"S2"}]},{"description":"+34% to [Resistances|Lightning Resistance]","mods":[{"tier":"S3"}]},{"description":"+32 to [Strength|Strength]","mods":[{"tier":"S1"}]}],
+ "extended":{"ar":1247}}"#;
+
+#[test]
+fn lot_card_has_everything() {
+    let p = Pack::load();
+    let l = Lot::read(&serde_json::from_str(SHIELD).unwrap());
+    assert_eq!(l.class(&p, true), "Ростовой щит");
+    assert_eq!((l.icon.as_str(), l.cells, l.sockets, l.ilvl), ("/gen/image/abc/shield.png", (2, 4), 2, 77));
+    assert_eq!(l.requires(true), "уровень 65, 91 силы");
+    let props: Vec<String> = l.props.iter().map(|x| format!("{}: {}", crate::lot::label(&x.name), x.value)).collect();
+    assert_eq!(props, ["Качество: +20%", "Шанс блока: 26%", "Броня: 1247"]);
+    assert_eq!(l.totals(true), ["Всего +72% сопротивления стихиям", "Всего +47 к характеристикам"]);
+    assert_eq!((l.marks(true), l.mods[3].tier.as_str()), (vec!["Осквернено"], "P4+P1"));
+    assert_eq!(Lot::skill(&p, &l.skills[0], true), "Поднять щит");
+    assert_eq!(Lot::skill(&p, "Level 18 Spark", true), "Искра 18 уровня");
+    assert!(l.power(true).is_none());
+    // картинку с чужого адреса не берём; пустой ответ ничего не роняет
+    assert_eq!(Lot::read(&serde_json::json!({"icon": "https://example.com/gen/image/x.png"})).icon, "");
+    assert!(Lot::read(&serde_json::Value::Null).mods.is_empty());
+}
+
+/// «Неизвестно» рукописным шрифтом в список не попадает, а настоящие строки без цены остаются.
+#[test]
+fn book_skips_undiscovered() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let one = |s: &str| {
+        let w = line(s, 0.0, 0.0);
+        let right = w.last().map_or(0.0, |w| w.x + w.w);
+        scan::items(&names, &[w], right - 1.0..right + 1.0).len()
+    };
+    for s in ["НечСесжно", "Неизвестно", "! Неизвестно", "Неиз вестно", "Нецзвесmно", "Unknown"] {
+        assert_eq!(one(s), 0, "{s}");
+    }
+    for s in ["Уникальный шлем", "Чужая неведомая награда", "Неведомое (1)", "Сфера хаоса (1)"] {
+        assert_eq!(one(s), 1, "{s}");
+    }
+}

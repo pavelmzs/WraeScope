@@ -332,11 +332,27 @@ pub fn items(names: &Names, lines: &[Vec<Word>], edge: std::ops::Range<f32>) -> 
         let from = p.iter().position(word).unwrap_or(0);
         let to = p.iter().rposition(word).map_or(p.len(), |i| i + 1);
         let text = p[from..to].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-        if !used[i] && edge.contains(&right) && text.chars().filter(|c| c.is_alphabetic()).count() >= 6 {
+        if !used[i] && edge.contains(&right) && text.chars().filter(|c| c.is_alphabetic()).count() >= 6 && !unknown(&p[from..to], &text) {
             add(Found { en: String::new(), name: text, count: 1, unsure: false, seen: 1 });
         }
     }
     out
+}
+
+/// Строка «Неизвестно»: награда ещё не открыта. Она написана рукописным шрифтом и читается с ошибками
+/// («НечСесжно»), поэтому узнаём её по виду: количества «(1)» нет, а слово одно или похоже на «Неизвестно».
+fn unknown(words: &[Word], text: &str) -> bool {
+    if words.iter().any(|w| count(&w.text).is_some()) || general(text) {
+        return false;
+    }
+    let key = skeleton(text);
+    words.len() == 1 || ["Неизвестно", "Unknown"].iter().map(|s| skeleton(s)).any(|s| distance(&key, &s, s.len() / 2) <= s.len() / 2)
+}
+
+/// Общая награда без имени: «Уникальный шлем».
+fn general(s: &str) -> bool {
+    let s = s.to_lowercase();
+    ["уникальн", "редк", "unique", "rare"].iter().any(|w| s.contains(w))
 }
 
 /// Книгу прокрутили и прочитали ещё раз: добавить новые строки к прежним.
@@ -354,8 +370,7 @@ pub fn merge(old: Vec<Found>, new: Vec<Found>) -> Vec<Found> {
 impl Found {
     /// Строка прочитана верно: предмет из базы или понятная общая награда. По этому выбирается язык.
     pub fn clear(&self) -> bool {
-        let s = self.name.to_lowercase();
-        !self.en.is_empty() || ["уникальн", "редк", "unique", "rare"].iter().any(|w| s.contains(w))
+        !self.en.is_empty() || general(&self.name)
     }
 
     fn same(&self, o: &Found) -> bool {

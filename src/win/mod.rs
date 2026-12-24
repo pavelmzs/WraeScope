@@ -1,5 +1,6 @@
 //! Окно, трей и вся связка: клавиша -> копирование -> разбор -> поиск -> панель.
 
+mod art;
 mod coin;
 mod config;
 #[cfg(feature = "demo")]
@@ -217,6 +218,7 @@ impl App {
         p.old = None;
         p.open = None;
         coin::retry();
+        art::retry();
         p.touched = false;
         p.note.clear();
         p.message = None;
@@ -279,6 +281,7 @@ impl App {
         p.message = None;
         p.state = State::Idle;
         coin::retry();
+        art::retry();
         let found = match r {
             Ok(f) if f.is_empty() && old.is_empty() => {
                 p.message = Some("Под курсором нет предмета, и наград в книге экспедиции не видно. Наведи курсор на вещь или открой книгу «Рунотворческие комбинации».".into());
@@ -532,6 +535,7 @@ impl App {
         self.canvas = Some(c);
         let target = self.hwnd.0 as isize;
         coin::load(move || net::post(target, Reply::Icons));
+        art::load(move || net::post(target, Reply::Icons));
     }
 
     fn act(&mut self, a: Act) {
@@ -807,7 +811,7 @@ impl App {
                 }
             }
             Reply::Scan(gen, r) => {
-                if gen == self.panel.gen && (!self.from_game || is_game(unsafe { GetForegroundWindow() }) || !self.cfg.only_in_game) {
+                if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
                     self.listed(r);
                 }
                 return;
@@ -871,7 +875,11 @@ impl App {
                 }
             }
         }
-        if !want && self.visible && self.from_game && !self.panel.pinned {
+        if is_game(f) {
+            self.from_game = true; // окно на экране вместе с игрой: дальше оно живёт только с ней
+        } else if !mine && self.visible && self.from_game && !self.panel.pinned {
+            // без булавки окно не переживает уход из игры, что бы ни стояло в only_in_game
+            log("игра не впереди: окно без булавки закрыто");
             self.hide();
         }
     }

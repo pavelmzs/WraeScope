@@ -237,7 +237,7 @@ fn is_caster(c: &str) -> bool {
 }
 
 /// Вклад в сумму сопротивлений стихиям: сколько стихий покрывает стат.
-fn ele_res(en: &str) -> f32 {
+pub fn ele_res(en: &str) -> f32 {
     match en {
         "#% to all Elemental Resistances" | "#% to All Resistances" => 3.0,
         "#% to Fire Resistance" | "#% to Cold Resistance" | "#% to Lightning Resistance" => 1.0,
