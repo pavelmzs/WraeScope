@@ -3,10 +3,17 @@
 //! Все цены берутся из готового файла сайта (`/api/uniques`), сама программа trade2 о них не спрашивает:
 //! поиски игрока остаются игроку, а список появляется сразу. Как считается цена, написано в unique_market.py
 //! сайта; формат файла общий, менять вместе.
+//!
+//! База пополняется и отсюда: когда игрок сам проверил уникальную вещь, найденная цена уходит на сайт.
+//! Уходят только лига, название и цена.
 
+use crate::eval::{Plan, Shop};
 use crate::icons::Seen;
 use crate::pack::{Ns, Pack};
-use crate::price::Market;
+use crate::parse::Item;
+use crate::price::{estimate, Market};
+use crate::trade::Found;
+use serde_json::json;
 
 const MAGIC: &str = "P2UNIQ1";
 /// Старше этого цена уже не годится.
@@ -63,7 +70,19 @@ impl Quotes {
         self.0.iter().find(|x| x.0 == league && x.1 == name).map(|x| &x.2).filter(|q| q.fresh(now))
     }
 
-    #[cfg(test)]
+    /// Запомнить у себя то, что игрок только что увидел; сайт поступает так же.
+    pub fn learn(&mut self, league: &str, s: &Sight, now: u64) {
+        let old = self.get(league, &s.name, now).filter(|q| q.low > 0.0).cloned();
+        let q = match old {
+            None if s.rolled => return,
+            None => Quote { low: s.price, high: s.price, varied: false, when: now, draft: true },
+            Some(q) if s.rolled && s.price <= q.high * SPREAD => return,
+            Some(q) if s.rolled => Quote { high: s.price, ..q },
+            Some(q) => Quote { low: s.price, high: if q.high <= q.low { s.price } else { q.high.max(s.price) }, when: now, ..q },
+        };
+        self.put(league, &s.name, q);
+    }
+
     pub fn put(&mut self, league: &str, name: &str, q: Quote) {
         self.0.retain(|x| x.0 != league || x.1 != name);
         self.0.push((league.into(), name.into(), q));
@@ -84,6 +103,50 @@ impl Quotes {
     pub fn len(&self) -> usize {
         self.0.len()
     }
+}
+
+/// Дороже обычного меньше чем на треть — это не разница из-за свойств.
+const SPREAD: f32 = 1.3;
+
+/// Цена, которую игрок увидел, проверив уникальную вещь.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sight {
+    pub name: String,
+    pub price: f32,
+    /// Искали по числам: это цена хорошего экземпляра, а не обычного.
+    pub rolled: bool,
+}
+
+/// Что рассказать сайту об этом поиске. None — цена ничего не говорит о вещи вообще: искали осквернённую,
+/// с гнёздами, за одну валюту или нашли только похожие.
+pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found) -> Option<Sight> {
+    let name = it.unique_en.clone()?;
+    let q = plan.query(it, shop, found.relaxed);
+    let plain_filters = q["query"]["filters"].as_object()?.iter().all(|(g, f)| {
+        f["filters"].as_object().is_some_and(|f| f.iter().all(|(k, v)| g == "misc_filters" && k == "corrupted" && v["option"] == "false"))
+    });
+    let rolled = q["query"]["stats"].as_array()?.iter().any(|g| g["filters"].as_array().is_some_and(|f| !f.is_empty()));
+    if !plain_filters || rolled && found.relaxed > 0 || found.list.len() < if rolled { 3 } else { 2 } {
+        return None;
+    }
+    // десять лотов, как на сайте: по двадцати та же вещь вышла бы дороже
+    let price = estimate(&found.list[..found.list.len().min(10)], found.total, 0)?.ex;
+    Some(Sight { name, price, rolled })
+}
+
+/// Письмо сайту: что игрок увидел и о чём сайт ещё не знает.
+pub fn letter(league: &str, seen: &[Sight], want: &[String]) -> String {
+    let seen: Vec<_> = seen.iter().map(|s| json!({"name": s.name, "price": s.price, "rolled": s.rolled})).collect();
+    json!({"league": league, "seen": seen, "want": want}).to_string()
+}
+
+/// Уникальные вещи на экране, о которых в базе нет ничего или нет цены удачных экземпляров.
+pub fn unknown(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u64) -> Vec<String> {
+    let mut out: Vec<String> = seen.iter().filter(|s| s.names.len() == 1).map(|s| s.names[0].clone()).collect();
+    out.retain(|n| pack.item(Ns::Unique, n).is_some() && quotes.get(league, n, now).is_none_or(|q| q.draft));
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Одна вещь, на которую похож значок.

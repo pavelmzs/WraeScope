@@ -27,6 +27,8 @@ pub enum PriceJob {
     Affixes { site: String },
     /// Цены уникальных вещей, собранные сайтом для всех.
     Uniques { site: String },
+    /// Рассказать сайту, что игрок увидел (uniq::letter).
+    Tell { site: String, letter: String },
 }
 
 pub enum TradeJob {
@@ -119,6 +121,12 @@ impl WinHttp {
         let rest = url.trim_start_matches("https://").trim_start_matches("http://");
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
         self.request("GET", host, &format!("/{path}"), None, !url.starts_with("http://"), Duration::from_secs(limit))
+    }
+
+    fn tell(&self, url: &str, body: &str) -> Result<Resp, String> {
+        let rest = url.trim_start_matches("https://").trim_start_matches("http://");
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        self.request("POST", host, &format!("/{path}"), Some(body), !url.starts_with("http://"), Duration::from_secs(20))
     }
 
     /// Иконка с сервера игры, путь вида /gen/image/…
@@ -288,6 +296,8 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                     let s = r.ok().filter(|r| r.status == 200).map(|r| Store::load(&String::from_utf8_lossy(&r.body)));
                     post(target, Reply::Affixes(s));
                 }
+                // не дошло — не беда: сайт узнает эту цену от другого игрока или сам
+                PriceJob::Tell { site, letter } => drop(http.tell(&format!("{}/api/uniques", site.trim_end_matches('/')), &letter)),
                 PriceJob::Uniques { site } => {
                     let r = http.get(&format!("{}/api/uniques", site.trim_end_matches('/')), 20);
                     post(target, Reply::Quotes(r.ok().filter(|r| r.status == 200).map(|r| crate::uniq::Quotes::load(&String::from_utf8_lossy(&r.body)))));

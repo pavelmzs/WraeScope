@@ -85,6 +85,8 @@ struct App {
     quotes: uniq::Quotes,
     asked_quotes: u64,
     quotes_due: bool,
+    /// Что уже рассказали сайту: второй раз то же самое не шлём.
+    told: std::collections::HashSet<String>,
     /// Награды ритуала на экране.
     seen_items: Vec<crate::icons::Seen>,
     picks: eval::Picks,
@@ -346,6 +348,11 @@ impl App {
         self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
         self.seen_items = seen;
         self.ask_quotes();
+        let league = self.league();
+        let want = uniq::unknown(self.pack, &self.quotes, &league, &self.seen_items, net::now());
+        if !want.is_empty() {
+            self.tell(uniq::letter(&league, &[], &want));
+        }
         self.panel.ritual = Some(self.rewards());
         if fresh {
             // справа от сетки, чтобы не закрыть награды
@@ -901,6 +908,28 @@ impl App {
             l.ex = self.market.to_ex(self.pack, l.amount, &l.currency);
         }
         self.panel.done(f);
+        self.share();
+    }
+
+    /// Проверили уникальную вещь — её цена пригодится всем в списке ритуала.
+    fn share(&mut self) {
+        let p = &self.panel;
+        // условия уже поменяли: цена на экране не от них
+        if p.dirty {
+            return;
+        }
+        let (Some(plan), Some(item), State::Done(f, _)) = (&p.plan, &p.item, &p.state) else { return };
+        let Some(s) = uniq::sight(plan, item, &p.shop, f) else { return };
+        let league = self.league();
+        self.quotes.learn(&league, &s, net::now());
+        self.save_quotes();
+        self.tell(uniq::letter(&league, &[s], &[]));
+    }
+
+    fn tell(&mut self, letter: String) {
+        if self.cfg.share && !self.cfg.site.is_empty() && self.told.insert(letter.clone()) {
+            let _ = self.net.price.send(PriceJob::Tell { site: self.cfg.site.clone(), letter });
+        }
     }
 
     /// Ещё один класс полного обхода закончен: изучен или пропущен.
@@ -1519,6 +1548,7 @@ pub fn run() {
             quotes: uniq::Quotes::load(&std::fs::read_to_string(config::dir().join("uniques.cache")).unwrap_or_default()),
             asked_quotes: 0,
             quotes_due: false,
+            told: Default::default(),
             seen_items: vec![],
             picks: eval::Picks::default(),
             sweep: 0,

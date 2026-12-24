@@ -1591,4 +1591,50 @@ mod ritual {
         assert_eq!((r[1].guesses[0].price, r[3].guesses[0].price), (Some((1.0, 1000.0)), None));
         assert_eq!((r[1].days, rewards(&pack, &market(), &q, "L", &things, 5 + 5 * 86400)[1].days), (0, 5));
     }
+
+    /// Проверка кольца игроком: `on` — отметить строку свойства.
+    fn check(on: bool, relaxed: u8, lots: usize, edit: impl Fn(&mut crate::eval::Plan, &mut crate::eval::Shop)) -> Option<Sight> {
+        let pack = Pack::load();
+        let e = pack.item(Ns::Unique, "Ventor's Gamble").unwrap();
+        let text = format!("Item Class: Rings\nRarity: Unique\n{}\nGold Ring\n--------\nItem Level: 80\n--------\n{{ Unique Modifier }}\n+22(0-80) to maximum Life\n", e.en);
+        let item = crate::parse::parse(&pack, &text).unwrap();
+        assert_eq!(item.unique_en.as_deref(), Some("Ventor's Gamble"));
+        let mut plan = crate::eval::plan(&pack, &item, 10.0, None);
+        let mut shop = crate::eval::Shop { status: "securable", ..Default::default() };
+        plan.rows.iter_mut().filter(|r| matches!(r.target, crate::eval::Target::Stat(_))).for_each(|r| r.on = on);
+        edit(&mut plan, &mut shop);
+        let list = (0..lots).map(|i| crate::price::Listing { ex: Some(30.0 + i as f32), seller: format!("s{i}"), ..Default::default() }).collect();
+        let mut found = crate::trade::Found::default();
+        (found.total, found.list, found.relaxed) = (lots as u64, list, relaxed);
+        sight(&plan, &item, &shop, &found)
+    }
+
+    #[test]
+    fn only_honest_prices_are_shared() {
+        let none = |_: &mut crate::eval::Plan, _: &mut crate::eval::Shop| {};
+        let s = check(false, 0, 20, none).unwrap();
+        assert_eq!((s.name.as_str(), s.price, s.rolled), ("Ventor's Gamble", 32.25, false));
+        assert!(check(true, 0, 20, none).unwrap().rolled);
+        assert!(!check(true, 2, 20, none).unwrap().rolled); // нашли только по имени
+        assert_eq!(check(true, 1, 20, none), None);
+        assert_eq!(check(false, 0, 1, none), None);
+        assert_eq!(check(false, 0, 20, |_, s| s.listed = "1week"), None);
+        assert_eq!(check(false, 0, 20, |_, s| s.currency = "divine"), None);
+        let v: serde_json::Value = serde_json::from_str(&letter("L", &[s], &["Redbeak".into()])).unwrap();
+        assert_eq!(v, json!({"league": "L", "seen": [{"name": "Ventor's Gamble", "price": 32.25, "rolled": false}], "want": ["Redbeak"]}));
+    }
+
+    #[test]
+    fn own_checks_fill_the_list() {
+        let mut q = Quotes::default();
+        let s = |price, rolled| Sight { name: "Redbeak".into(), price, rolled };
+        let mut see = |x| {
+            q.learn("L", &x, 5);
+            q.get("L", "Redbeak", 5).map(|q| (q.low, q.high, q.draft))
+        };
+        assert_eq!(see(s(900.0, true)), None);
+        assert_eq!(see(s(30.0, false)), Some((30.0, 30.0, true)));
+        assert_eq!(see(s(500.0, true)), Some((30.0, 500.0, true)));
+        assert_eq!(see(s(40.0, false)), Some((40.0, 500.0, true)));
+    }
 }
