@@ -481,13 +481,12 @@ fn picked(pl: &Plan) -> Vec<(f32, Option<f32>, Option<f32>)> {
     pl.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).map(|r| (r.value.unwrap_or(0.0), r.min, r.max)).collect()
 }
 
-/// Обычный экземпляр ищется по имени, удачный — ещё и по своим удачным числам.
+/// Уникальная вещь ищется по всем числам, у которых есть разброс, какими бы они ни выпали.
 #[test]
 fn unique_rolls_change_the_query() {
     let p = Pack::load();
-    let (it, pl) = unique_plan(&p, &spark(56, 26));
-    assert!(picked(&pl).is_empty());
-    assert_eq!(pl.query(&it, &Shop::default(), 0)["query"]["stats"][0]["filters"], serde_json::json!([]));
+    let (_, pl) = unique_plan(&p, &spark(56, 26));
+    assert_eq!(picked(&pl), [(56.0, Some(54.0), None), (26.0, Some(25.0), None)]);
 
     let (it, mut pl) = unique_plan(&p, &spark(69, 30));
     // запас — десятая часть разброса: 69 − 2 и 30 − 1
@@ -516,14 +515,15 @@ fn unique_bounds() {
     let ring = |l: &str| format!("Item Class: Rings\nRarity: Unique\nTest\nSapphire Ring\n--------\nItem Level: 80\n--------\n{{ Unique Modifier }}\n{l}\n");
     let one = |l: &str| picked(&unique_plan(&p, &ring(l)).1);
     assert_eq!(one("+3(1-3) to Level of all Attack Skills"), [(3.0, Some(3.0), None)]);
-    assert_eq!(one("+1(1-3) to Level of all Attack Skills"), []);
+    assert_eq!(one("+1(1-3) to Level of all Attack Skills"), [(1.0, Some(1.0), None)]);
     assert_eq!(one("+35(20-30)% to Lightning Resistance"), [(35.0, Some(34.0), None)]);
-    assert_eq!(one("+99(95-100) to maximum Life"), []); // разброс слишком мал
+    assert_eq!(one("+99(95-100) to maximum Life"), [(99.0, Some(99.0), None)]);
+    assert_eq!(one("+100 to maximum Life"), []); // число постоянное
     // меньше требований — лучше: на сайте это отрицательное число и граница «макс»
     assert_eq!(one("29(10-30)% reduced Attribute Requirements"), [(-29.0, None, Some(-27.0))]);
-    assert_eq!(one("11(10-30)% reduced Attribute Requirements"), []);
-    // два одинаковых свойства складываются вместе с разбросом: 28+22 из 40..60 — середина
-    assert_eq!(one("+28(20-30)% to Lightning Resistance\n{ Unique Modifier }\n+22(20-30)% to Lightning Resistance"), []);
+    assert_eq!(one("11(10-30)% reduced Attribute Requirements"), [(-11.0, None, Some(-10.0))]);
+    // два одинаковых свойства складываются вместе с разбросом: 28+22 из 40..60
+    assert_eq!(one("+28(20-30)% to Lightning Resistance\n{ Unique Modifier }\n+22(20-30)% to Lightning Resistance"), [(50.0, Some(48.0), None)]);
     assert_eq!(one("+29(20-30)% to Lightning Resistance\n{ Unique Modifier }\n+29(20-30)% to Lightning Resistance"), [(58.0, Some(56.0), None)]);
     // случайный суффикс: важно, что он вообще есть, даже со слабым числом
     let t = ring("+21(20-30)% to Lightning Resistance").replace("Unique Modifier", "Desecrated Suffix Modifier \"X\"");
@@ -569,13 +569,13 @@ fn appraise(lots: &[(f32, f32, f32)], es: u32, res: u32) -> (Estimate, u8, usize
 
 #[test]
 fn lucky_unique_costs_more() {
-    let mut lots: Vec<(f32, f32, f32)> = (0..12).map(|i| (50.0 + i as f32, 20.0 + (i % 6) as f32, 10.0 + i as f32 * 0.5)).collect();
+    let mut lots: Vec<(f32, f32, f32)> = (0..40).map(|i| (50.0 + (i % 10) as f32, 20.0 + (i % 7) as f32, 10.0 + i as f32 * 0.2)).collect();
     lots.extend((0..6).map(|i| (68.0, 30.0, 100.0 + i as f32 * 5.0)));
     let (plain, r0, n0) = appraise(&lots, 56, 26);
     let (lucky, r1, n1) = appraise(&lots, 69, 30);
     println!("обычный {plain:?}\nудачный {lucky:?}");
     assert_eq!((r0, n0, r1, n1), (0, 1, 0, 1));
-    assert!(plain.ex < 15.0 && lucky.ex > 100.0);
+    assert!(plain.ex < 20.0 && lucky.ex > 100.0);
 }
 
 #[test]
@@ -609,7 +609,8 @@ fn unique_implicit_and_variants() {
     assert_eq!(slots.target, Target::Stat(vec!["implicit.stat_1416292992".into()]));
     assert_eq!(slots.luck(), Some(1.0));
     let on: Vec<&Row> = pl.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).collect();
-    assert!(on.len() == 3 && on.iter().all(|r| r.random && r.text.contains("Legacy of")));
+    assert_eq!(on.iter().filter(|r| r.random && r.text.contains("Legacy of")).count(), 4);
+    assert_eq!(on.len(), 6); // ещё ячейки оберегов и усиление за дубликат
     println!("{}", pl.query(&it, &Shop::default(), 0));
 }
 
@@ -1631,9 +1632,12 @@ mod ritual {
 
     /// Проверка кольца игроком: `on` — отметить строку свойства.
     fn check(on: bool, relaxed: u8, lots: usize, edit: impl Fn(&mut crate::eval::Plan, &mut crate::eval::Shop)) -> Option<Sight> {
+        check_roll(75, on, relaxed, lots, edit)
+    }
+    fn check_roll(roll: u32, on: bool, relaxed: u8, lots: usize, edit: impl Fn(&mut crate::eval::Plan, &mut crate::eval::Shop)) -> Option<Sight> {
         let pack = Pack::load();
         let e = pack.item(Ns::Unique, "Ventor's Gamble").unwrap();
-        let text = format!("Item Class: Rings\nRarity: Unique\n{}\nGold Ring\n--------\nItem Level: 80\n--------\n{{ Unique Modifier }}\n+22(0-80) to maximum Life\n", e.en);
+        let text = format!("Item Class: Rings\nRarity: Unique\n{}\nGold Ring\n--------\nItem Level: 80\n--------\n{{ Unique Modifier }}\n+{roll}(0-80) to maximum Life\n", e.en);
         let item = crate::parse::parse(&pack, &text).unwrap();
         assert_eq!(item.unique_en.as_deref(), Some("Ventor's Gamble"));
         let mut plan = crate::eval::plan(&pack, &item, 10.0, None);
@@ -1653,6 +1657,8 @@ mod ritual {
         assert_eq!((s.name.as_str(), s.price, s.rolled), ("Ventor's Gamble", 32.25, false));
         assert!(check(true, 0, 20, none).unwrap().rolled);
         assert!(!check(true, 2, 20, none).unwrap().rolled); // нашли только по имени
+        assert_eq!(check_roll(45, true, 0, 20, none), None); // средняя вещь: её цена не обычная и не удачная
+        assert!(!check_roll(10, true, 0, 20, none).unwrap().rolled); // слабая: это и есть обычная цена
         assert_eq!(check(true, 1, 20, none), None);
         assert_eq!(check(false, 0, 1, none), None);
         assert_eq!(check(false, 0, 20, |_, s| s.listed = "1week"), None);
@@ -1674,4 +1680,42 @@ mod ritual {
         assert_eq!(see(s(500.0, true)), Some((30.0, 500.0, true)));
         assert_eq!(see(s(40.0, false)), Some((40.0, 500.0, true)));
     }
+}
+
+/// «Астраментис» из отзыва игрока: 0,72 разброса раньше считалось неудачным числом, и искали только по «+7» базы.
+fn astramentis(base: u32, all: u32) -> String {
+    format!("Item Class: Amulets\nRarity: Unique\nAstramentis\nStellar Amulet\n--------\nRequires: Level 24\n--------\nItem Level: 81\n--------\n{{ Implicit Modifier — Attribute }}\n+{base}(5-7) to all Attributes\n--------\n{{ Unique Modifier — Attribute }}\n+{all}(50-100) to all Attributes\n{{ Unique Modifier — Physical, Attack }}\n-4 Physical Damage taken from Attack Hits\n")
+}
+#[test]
+fn unique_attributes_are_one_sum() {
+    let p = Pack::load();
+    let (it, mut pl) = unique_plan(&p, &astramentis(7, 86));
+    draw(&pl);
+    // (7 + 86) × 3 = 279, разброс 165..321
+    assert_eq!(picked(&pl), [(279.0, Some(263.0), None)]);
+    let sum = pl.rows.iter().find(|r| r.is_sum()).unwrap();
+    assert_eq!(sum.roll, Some(Roll { lo: 165.0, hi: 321.0 }));
+    assert!(pl.rows.iter().filter(|r| r.text.contains("to all Attributes")).all(|r| r.merged && !r.on));
+    pl.range(Preset::Exact);
+    let f = |l| pl.query(&it, &Shop::default(), l)["query"]["stats"][0]["filters"].clone();
+    assert_eq!(f(0), serde_json::json!([{"id": "pseudo.pseudo_total_attributes", "value": {"min": 279}}]));
+    assert_eq!(f(1)[0]["value"]["min"], 240); // мягче: четверть разброса
+    assert_eq!(f(2), serde_json::json!([]));
+
+    // слабое число тоже отмечено, а сумма из одной строки не нужна
+    assert_eq!(picked(&unique_plan(&p, &astramentis(5, 52)).1), [(171.0, Some(165.0), None)]);
+    let (_, one) = unique_plan(&p, &spark(56, 26));
+    assert!(!one.rows.iter().any(|r| r.is_sum()));
+}
+
+/// Мягкий поиск: слабые числа не помогают набрать половину, иначе подошла бы любая вещь.
+#[test]
+fn unique_softer_search() {
+    let p = Pack::load();
+    let (it, pl) = unique_plan(&p, &spark(68, 21));
+    let q = pl.query(&it, &Shop::default(), 1);
+    let f = q["query"]["stats"][0]["filters"].as_array().unwrap();
+    assert_eq!((f.len(), f[0]["value"]["min"].as_i64()), (1, Some(61)));
+    let q = unique_plan(&p, &spark(68, 28)).1.query(&it, &Shop::default(), 1);
+    assert_eq!((q["query"]["stats"][0]["type"].as_str(), q["query"]["stats"][0]["value"]["min"].as_i64()), (Some("count"), Some(1)));
 }

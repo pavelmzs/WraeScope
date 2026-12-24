@@ -7,7 +7,7 @@
 //! База пополняется и отсюда: когда игрок сам проверил уникальную вещь, найденная цена уходит на сайт.
 //! Уходят только лига, название и цена.
 
-use crate::eval::{Plan, Shop};
+use crate::eval::{Plan, Shop, Target, LUCKY};
 use crate::icons::Seen;
 use crate::pack::{Ns, Pack};
 use crate::parse::Item;
@@ -125,7 +125,21 @@ pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found) -> Option<Sight
     let plain_filters = q["query"]["filters"].as_object()?.iter().all(|(g, f)| {
         f["filters"].as_object().is_some_and(|f| f.iter().all(|(k, v)| g == "misc_filters" && k == "corrupted" && v["option"] == "false"))
     });
-    let rolled = q["query"]["stats"].as_array()?.iter().any(|g| g["filters"].as_array().is_some_and(|f| !f.is_empty()));
+    let mut rolled = q["query"]["stats"].as_array()?.iter().any(|g| g["filters"].as_array().is_some_and(|f| !f.is_empty()));
+    if rolled {
+        // Верхняя цена в базе — у вещей, где почти все числа в верхней четверти. Слабая вещь почти ничего не отсекает,
+        // её цена обычная. Середина не говорит ни о той, ни о другой, а случайные свойства у каждой вещи свои.
+        let on: Vec<_> = plan.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).collect();
+        let luck: Vec<f32> = on.iter().filter_map(|r| r.luck()).collect();
+        let good = luck.iter().filter(|l| **l >= LUCKY).count();
+        if on.iter().any(|r| r.random) || luck.len() < on.len() {
+            return None;
+        } else if luck.iter().all(|l| *l <= 1.0 - LUCKY) && !plan.chosen {
+            rolled = false;
+        } else if good * 4 < luck.len() * 3 {
+            return None;
+        }
+    }
     if !plain_filters || rolled && found.relaxed > 0 || found.list.len() < if rolled { 3 } else { 2 } {
         return None;
     }
