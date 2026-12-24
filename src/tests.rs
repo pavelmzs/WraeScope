@@ -1478,7 +1478,7 @@ fn ritual_shot() {
         None => println!("окна даров нет"),
         Some((g, v)) => {
             println!("{g:?}");
-            v.iter().for_each(|s| println!("{} {:?}", s.place(), s.names));
+            v.iter().for_each(|s| println!("{} {}x{} {:?}", s.place(), s.w, s.h, s.names));
         }
     }
 }
@@ -1616,7 +1616,7 @@ mod ritual {
     #[test]
     fn list_puts_the_promising_first() {
         let pack = Pack::load();
-        let seen = |names: &[&str], col| crate::icons::Seen { col, row: 0, names: names.iter().map(|s| s.to_string()).collect() };
+        let seen = |names: &[&str], col| crate::icons::Seen { col, row: 0, w: 1, h: 1, names: names.iter().map(|s| s.to_string()).collect() };
         let things = [seen(&["Redbeak"], 0), seen(&["Ventor's Gamble"], 1), seen(&["Omen of Corruption", "Omen of Dextral Annulment"], 2), seen(&[], 3), seen(&["Leer Cast"], 4)];
         let mut q = Quotes::default();
         q.put("L", "Redbeak", Quote { low: 25.0, high: 25.0, when: 5, ..Default::default() });
@@ -1674,4 +1674,64 @@ mod ritual {
         assert_eq!(see(s(500.0, true)), Some((30.0, 500.0, true)));
         assert_eq!(see(s(40.0, false)), Some((40.0, 500.0, true)));
     }
+}
+
+mod tags {
+    use crate::price::Market;
+    use crate::scan::{best, price, Found};
+    use crate::tags::{book, ritual};
+    use crate::uniq::{Guess, Reward};
+
+    fn market() -> Market {
+        Market::from_site(br#"{"league":"L","latest_epoch":1,"items":[{"name":"Divine Orb","price_ex":300},{"name":"Vaal Orb","price_ex":4.07},{"name":"Artificer's Orb","price_ex":0.29}]}"#).unwrap()
+    }
+
+    fn reward(at: (usize, usize, usize, usize), prices: &[Option<(f32, f32)>]) -> Reward {
+        Reward { place: String::new(), at, guesses: prices.iter().map(|p| Guess { name: "x".into(), price: *p }).collect(), varied: false, draft: false, thin: false, days: 0 }
+    }
+
+    #[test]
+    fn plates_sit_on_their_items() {
+        let list = [
+            reward((0, 0, 2, 2), &[Some((40.0, 900.0))]),
+            reward((2, 0, 1, 1), &[Some((40.0, 250.0))]),
+            reward((3, 0, 1, 1), &[Some((0.674, 0.674))]),
+            reward((4, 0, 1, 1), &[Some((5.0, 5.0)), Some((90.0, 90.0))]),
+            reward((5, 0, 1, 1), &[None]),
+            reward((6, 1, 1, 1), &[Some((1.0, 250.0))]),
+        ];
+        let t = ritual(&list, &[(7, 9)], &market(), (100.0, 200.0, 70.0));
+        let text = |i: usize| t[i].lines.iter().map(|l| format!("{} {}", l.0, l.1)).collect::<Vec<_>>().join(" / ");
+        assert_eq!(text(0), "40 ex / –3 div");
+        assert_eq!(text(1), "40–250 ex");
+        assert_eq!(text(2), "0,67 ex");
+        assert_eq!((text(3), text(4), text(6)), ("? ".into(), "? ".into(), "? ".into()));
+        assert_eq!(text(5), "1–250 ex");
+        let short = |v: f32| ritual(&[reward((0, 0, 1, 1), &[Some((v, v))])], &[], &Market::default(), (0.0, 0.0, 70.0))[0].lines[0].0.clone();
+        assert_eq!([0.001, 0.0458, 0.5, 5.04, 9.97, 100.0, 1000.0, 2360.0, 20000.0].map(short), ["<0,01", "0,05", "0,5", "5", "10", "100", "1к", "2,4к", "20к"]);
+        assert_eq!((t[0].on, t[6].on), ((100.0, 200.0, 140.0, 140.0), (590.0, 830.0, 70.0, 70.0)));
+        assert_eq!(t.iter().map(|t| t.best).collect::<Vec<_>>(), [true, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn book_marks_the_best_row() {
+        let row = |en: &str, count, y, unsure| Found { en: en.into(), name: en.into(), count, unsure, counted: !unsure, x: 0.0, y, h: 20.0 };
+        let rows = [row("Artificer's Orb", 2, 100.0, false), row("Vaal Orb", 3, 150.0, false), row("", 1, 200.0, false), row("Vaal Orb", 1, 250.0, true)];
+        let list = price(&market(), &rows);
+        let t = book(&rows, &market(), best(&list).and_then(|i| list[i].total()), (65.0, 115.0, 650.0));
+        assert_eq!(t.iter().map(|t| (t.lines[0].0.as_str(), t.on.1, t.best)).collect::<Vec<_>>(), [("0,58", 215.0, false), ("12", 265.0, true), ("4,1+", 365.0, false)]);
+        // самая выгодная строка осталась выше, в прокрученной части: ложно никого не выделяем
+        assert!(book(&rows, &market(), Some(50.0), (0.0, 0.0, 1.0)).iter().all(|t| !t.best));
+    }
+}
+
+#[test]
+fn price_follows_the_most_traded_pair() {
+    // омен азарта: 409 штук за 78 хаоса и 1154 за 778 возвышения
+    let id = |s: &str| format!("Metadata/Items/Currency/{s}");
+    let pair = |a: &str, x: u32, b: &str, y: u32| serde_json::json!({"league": "L", "market_id": format!("{}|{}", id(a), id(b)), "market_pair": [id(a), id(b)], "volume_traded": {id(a): x, id(b): y}});
+    let (ex, div, chaos, omen) = ("CurrencyAddModToRare", "CurrencyModValues", "CurrencyRerollRare", "OmenGambleNoGoldCost");
+    let body = serde_json::json!({"markets": [pair(ex, 290000, div, 1000), pair(ex, 13000, chaos, 1000), pair(chaos, 78, omen, 409), pair(omen, 1154, ex, 778)]}).to_string();
+    let m = Market::from_ggg(&Pack::load(), body.as_bytes(), "L", 1).unwrap();
+    assert!((m.get("Omen of Gambling").unwrap() - 0.674).abs() < 0.01, "{:?}", m.get("Omen of Gambling"));
 }

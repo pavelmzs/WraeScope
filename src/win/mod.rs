@@ -6,6 +6,7 @@ mod config;
 #[cfg(feature = "demo")]
 mod demo;
 mod input;
+mod marks;
 mod net;
 mod ocr;
 mod paint;
@@ -18,7 +19,7 @@ use crate::pack::Pack;
 use crate::parse;
 use crate::price::Market;
 use crate::trade::{web_link, How, Trouble};
-use crate::uniq;
+use crate::{tags, uniq};
 use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
@@ -47,6 +48,8 @@ const EDIT_KEYS: [(u16, char); 27] = [
     (0x60, '0'), (0x61, '1'), (0x62, '2'), (0x63, '3'), (0x64, '4'), (0x65, '5'), (0x66, '6'), (0x67, '7'), (0x68, '8'), (0x69, '9'),
     (0xBE, '.'), (0xBC, '.'), (0x6E, '.'), (0xBD, '-'), (0x6D, '-'), (0x08, '\u{8}'), (0x0D, '\r'),
 ];
+/// Класс главного окна.
+const CLASS: PCWSTR = w!("WraeScopePanel");
 const T_WATCH: usize = 1;
 const T_FADE: usize = 2;
 const T_GAME: usize = 3;
@@ -120,10 +123,22 @@ struct App {
     warned: bool,
     /// Панель вызвана из игры: значит, вместе с игрой её и прятать.
     from_game: bool,
+    /// Цены прямо на наградах и то, по чему их пересчитать.
+    marks: marks::Marks,
+    spot: Spot,
     /// Найденная новая версия программы.
     release: Option<crate::update::Release>,
     /// Запущенная новая версия: ждёт, пока закроется эта.
     next: Option<crate::update::Started>,
+}
+
+/// К чему привязаны плашки с ценами, в пикселях экрана.
+enum Spot {
+    None,
+    /// Верхний левый угол сетки, сторона клетки и неузнанные клетки.
+    Ritual((f32, f32, f32), Vec<(usize, usize)>),
+    /// Место книги (x, y, ширина) и строки последнего снимка.
+    Book((f32, f32, f32), Vec<crate::scan::Found>),
 }
 
 /// Отдать Windows память, которая сейчас не нужна.
@@ -287,10 +302,55 @@ impl App {
         let a = self.area().0;
         let b = ocr::book(a);
         let b = book.then_some(RECT { left: b.left - a.left, top: b.top - a.top, right: b.right - a.left, bottom: b.bottom - a.top });
-        match ocr::capture(a) {
+        // свои окна не должны попасть на снимок и закрыть награды
+        let ours = self.visible || !self.marks.is_empty();
+        self.unmark();
+        if ours {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            marks::settle();
+        }
+        let shot = ocr::capture(a);
+        if self.visible {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        }
+        match shot {
             Some(s) => ocr::start(self.hwnd, self.panel.gen, s, b, nothing, self.pack, self.market.clone()),
             None => self.listed(Err("Не удалось сделать снимок экрана.".into())),
         }
+    }
+
+    /// Плашки по тому, что сейчас в списке.
+    fn tags(&self) -> Vec<tags::Tag> {
+        match &self.spot {
+            Spot::Ritual(at, strange) => tags::ritual(self.panel.ritual.as_deref().unwrap_or_default(), strange, &self.market, *at),
+            Spot::Book(at, rows) => {
+                let list = self.panel.scan.as_deref().unwrap_or_default();
+                tags::book(rows, &self.market, crate::scan::best(list).and_then(|i| list[i].total()), *at)
+            }
+            Spot::None => vec![],
+        }
+    }
+
+    fn mark(&mut self, spot: Spot) {
+        if !self.cfg.labels {
+            return;
+        }
+        let (side, font) = match &spot {
+            Spot::Ritual(at, _) => (marks::Side::Corner, at.2 * 0.2),
+            Spot::Book(at, _) => (marks::Side::Right, at.2 * 0.026),
+            Spot::None => return,
+        };
+        self.spot = spot;
+        let tags = self.tags();
+        log(&format!("плашек с ценой: {}", tags.len()));
+        self.marks.set(tags, side, font.round());
+        self.marks.appear(self.front || !self.from_game, self.hwnd);
+        self.redraw(); // значки валют могли понадобиться впервые
+    }
+
+    fn unmark(&mut self) {
+        self.spot = Spot::None;
+        self.marks.clear();
     }
 
     fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>) {
@@ -320,16 +380,19 @@ impl App {
                 vec![]
             }
         };
+        let rows = found.clone();
         p.scan = Some(crate::scan::price(&self.market, &crate::scan::merge(old, found)));
         self.panel.league = self.league();
         let fresh = !self.visible;
         self.show();
         if fresh {
-            // сразу справа от книги, чтобы не закрыть её строки
+            // справа от книги и от плашек с ценами её строк
             let a = self.area().0;
-            self.pos.0 = (ocr::book(a).right + (a.bottom - a.top) / 20).min(a.right - self.size.0).max(a.left);
+            self.pos.0 = (ocr::book(a).right + (a.bottom - a.top) / 13).min(a.right - self.size.0).max(a.left);
             self.redraw();
         }
+        let b = ocr::book(self.area().0);
+        self.mark(Spot::Book((b.left as f32, b.top as f32, (b.right - b.left) as f32), rows));
     }
 
     /// Нет ни предмета, ни списка: сказать об этом.
@@ -346,6 +409,7 @@ impl App {
         self.panel.message = seen.is_empty().then(|| "В окне «Дары» пусто.".into());
         self.panel.scan = None;
         self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
+        let strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| (s.col, s.row)).collect();
         self.seen_items = seen;
         self.ask_quotes();
         let league = self.league();
@@ -360,6 +424,9 @@ impl App {
             self.pos.0 = (a.left + at.right + (at.right - at.left) / 24).min(a.right - self.size.0).max(a.left);
         }
         self.redraw();
+        let a = self.area().0;
+        let cell = (at.right - at.left) as f32 / crate::icons::COLS as f32;
+        self.mark(Spot::Ritual(((a.left + at.left) as f32, (a.top + at.top) as f32, cell), strange));
     }
 
     /// Взять у сайта готовые цены уникальных вещей, не чаще раза в полчаса. Старые тем временем уже на экране.
@@ -376,6 +443,7 @@ impl App {
     }
 
     fn forget_ritual(&mut self) {
+        self.unmark();
         self.panel.ritual = None;
         self.seen_items.clear();
     }
@@ -393,6 +461,7 @@ impl App {
             let found: Vec<_> = s.iter().map(|x| x.found.clone()).collect();
             self.panel.scan = Some(crate::scan::price(&self.market, &found));
         }
+        self.marks.update(self.tags());
     }
 
     /// Окно игры, а если её нет, то монитор под курсором; второе — его масштаб.
@@ -613,6 +682,8 @@ impl App {
         if !self.visible {
             return;
         }
+        // плашки без игры под ними ничего не значат
+        self.marks.appear(self.front || !self.from_game, self.hwnd);
         if self.front || self.panel.pinned || !self.from_game {
             if self.behind {
                 self.raise();
@@ -648,6 +719,11 @@ impl App {
         }
     }
 
+    fn over_panel(&self, p: POINT) -> bool {
+        let (x, y) = (p.x - self.pos.0, p.y - self.pos.1);
+        x >= 0 && y >= 0 && x < self.size.0 && y < self.size.1
+    }
+
     /// Щелчок с прошлой проверки. Без булавки окно закрывает только щелчок по самой игре,
     /// и только если игрок уже был в ней: щелчок, которым в игру вернулись, не считается.
     fn watch(&mut self) {
@@ -659,17 +735,19 @@ impl App {
         let raw = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16;
         let fresh = raw & 0x8001 != 0 && !self.press;
         self.press = raw & 0x8000 != 0;
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        // клавиша или щелчок мимо панели: награду могли забрать, а окно закрыть
+        let past = !self.over_panel(p);
+        if self.marks.check(p) || fresh && past {
+            self.unmark();
+        }
+        self.marks.appear(self.front || !self.from_game, self.hwnd);
         if !fresh || self.panel.pinned {
             return;
         }
-        let mut p = POINT::default();
-        let under = unsafe {
-            let _ = GetCursorPos(&mut p);
-            GetAncestor(WindowFromPoint(p), GA_ROOT)
-        };
-        let (x, y) = (p.x - self.pos.0, p.y - self.pos.1);
-        let inside = x >= 0 && y >= 0 && x < self.size.0 && y < self.size.1;
-        if inside && (!self.behind || under == self.hwnd) {
+        let under = unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) };
+        if !past && (!self.behind || under == self.hwnd) {
             return;
         }
         // вызвано не из игры (предмет из буфера): жить не с кем, закрывает любой щелчок мимо
@@ -983,7 +1061,7 @@ impl App {
                     self.panel.state = State::Fail(format!("Не удалось загрузить цены биржи: {e}"));
                 }
             }
-            Reply::Icons => {}
+            Reply::Icons => self.marks.draw(),
             Reply::Update(n) => return self.news(n),
             Reply::Leagues(l) => {
                 if !l.is_empty() {
@@ -1355,7 +1433,7 @@ fn autostart(set: Option<bool>) -> bool {
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
-    if let Ok(h) = FindWindowW(w!("WraeScopePanel"), None) {
+    if let Ok(h) = FindWindowW(CLASS, None) {
         let _ = PostMessageW(Some(h), WM_FOREGROUND, WPARAM(0), LPARAM(0));
     }
 }
@@ -1385,6 +1463,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
         WM_FOREGROUND => app.foreground(),
+        // книгу прокрутили: строки уехали от своих плашек
+        WM_INPUT => {
+            if marks::wheel(lp) && app.over_book() {
+                app.unmark();
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
         // запасной способ заметить игру, если событие Windows потерялось
         WM_TIMER if wp.0 == T_GAME => app.foreground(),
         WM_TIMER if wp.0 == T_BUSY => app.tick(),
@@ -1522,7 +1607,7 @@ pub fn run() {
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("WraeScopePanel");
+        let class = CLASS;
         RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc), hInstance: inst.into(), hIcon: icon(), lpszClassName: class, ..Default::default() });
         let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("WraeScope"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst.into()), None) else {
             return;
@@ -1572,6 +1657,8 @@ pub fn run() {
             tracking: false,
             warned: false,
             from_game: false,
+            marks: marks::Marks::new(),
+            spot: Spot::None,
             release: None,
             next: None,
         }));

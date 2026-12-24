@@ -100,10 +100,12 @@ impl Market {
         for &(a, va, b, vb) in &pairs {
             for (what, n, by, paid) in [(a, va, b, vb), (b, vb, a, va)] {
                 if let (None, Some(w)) = (worth(what), worth(by)) {
-                    let vol = paid * w;
+                    // верим паре, где продано больше штук. По сумме выигрывала бы самая дорогая валюта,
+                    // а дешёвую вещь за целую сферу хаоса продают только с переплатой
+                    let each = paid * w / n;
                     let e = best.entry(what).or_insert((0.0, 0.0));
-                    if vol > e.0 {
-                        *e = (vol, if n < THIN_HOUR { -vol / n } else { vol / n });
+                    if n > e.0 {
+                        *e = (n, if n < THIN_HOUR { -each } else { each });
                     }
                 }
             }
