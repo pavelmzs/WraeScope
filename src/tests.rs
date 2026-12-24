@@ -1450,10 +1450,8 @@ mod ritual {
     use crate::icons::{Frame, Icons, COLS, ROWS};
     use crate::pack::{Ns, Pack};
     use crate::price::Market;
-    use crate::trade::{Client, Http, Resp};
     use crate::uniq::*;
-    use serde_json::{json, Value};
-    use std::cell::RefCell;
+    use serde_json::json;
 
     const W: usize = 1920;
     const H: usize = 1080;
@@ -1556,68 +1554,8 @@ mod ritual {
         assert!(lost.is_empty(), "{lost:?}");
     }
 
-    /// Лот с двумя свойствами; `mods` — номер, от, до.
-    fn lot(price: f32, seller: usize, mods: &[(&str, f32, f32)]) -> Value {
-        let m: Vec<Value> = mods.iter().map(|(id, lo, hi)| json!({"hash": format!("stat.explicit.stat_{id}"), "mods": [{"magnitudes": [{"min": lo.to_string(), "max": hi.to_string()}]}]})).collect();
-        json!({"listing": {"price": {"amount": price, "currency": "exalted"}, "account": {"name": format!("s{seller}")}, "indexed": ""}, "item": {"explicitMods": m}})
-    }
-
     fn market() -> Market {
         Market::from_site(br#"{"league":"L","latest_epoch":1,"items":[{"name":"Divine Orb","price_ex":300},{"name":"Omen of Corruption","price_ex":5},{"name":"Omen of Dextral Annulment","price_ex":90}]}"#).unwrap()
-    }
-
-    /// Обычные кольца по 31, удачные по 900, но такие только если просят не больше `most` удачных свойств.
-    struct Shop {
-        most: u64,
-        asked: RefCell<Vec<Value>>,
-    }
-    impl Http for Shop {
-        fn send(&self, method: &str, _: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
-            let v = if method == "POST" {
-                let q: Value = serde_json::from_str(body.unwrap()).unwrap();
-                let want = q["query"]["stats"][0]["value"]["min"].as_u64();
-                self.asked.borrow_mut().push(q);
-                let id = if want.is_some() { "good" } else { "plain" };
-                let ids: Vec<String> = if want.is_some_and(|w| w > self.most) { vec![] } else { (0..10).map(|i| format!("{id}{i}")).collect() };
-                json!({"id": id, "total": if ids.is_empty() { 0 } else { 9000 }, "result": ids})
-            } else {
-                let price = if path.contains("/good") { 900.0 } else { 31.0 };
-                let r: Vec<Value> = (0..10).map(|i| lot(price, i, &[("3917489142", -25.0, 25.0), ("3299347043", 0.0, 80.0), ("1", 5.0, 5.0)])).collect();
-                json!({"result": r})
-            };
-            Ok(Resp { status: 200, headers: vec![], body: v.to_string().into_bytes() })
-        }
-    }
-
-    #[test]
-    fn price_runs_from_plain_to_lucky() {
-        let pack = Pack::load();
-        for (most, searches) in [(9, 2), (1, 3)] {
-            let shop = Shop { most, asked: Default::default() };
-            let mut e = Errand::new("L".into(), vec!["Ventor's Gamble".into()], market());
-            let mut c = Client::default();
-            let first = e.step(&mut c, &shop, &pack, 7).unwrap().unwrap();
-            assert_eq!((first.1.low, first.1.high, first.1.draft, first.2), (31.0, 31.0, true, false));
-            let mut last = None;
-            while !e.done() {
-                last = e.step(&mut c, &shop, &pack, 7).unwrap().or(last);
-            }
-            let (_, q, done) = last.unwrap();
-            assert_eq!((q.low, q.high, q.draft, done), (31.0, 900.0, false, true));
-            let asked = shop.asked.borrow();
-            assert_eq!(asked.len(), searches);
-            // постоянное свойство в условия не попало, порог — три четверти разброса
-            let f = &asked[1]["query"]["stats"][0];
-            assert_eq!((f["filters"].as_array().unwrap().len(), f["filters"][0]["value"]["min"].as_f64()), (2, Some(12.5)));
-        }
-    }
-
-    #[test]
-    fn random_mods_have_no_upper_price() {
-        let ids: Vec<String> = (0..20).map(|i| i.to_string()).collect();
-        let lots: Vec<Value> = (0..10).map(|i| lot(1.0, i, &[(&ids[i], 1.0, 9.0), (&ids[i + 10], 1.0, 9.0)])).collect();
-        assert_eq!(rolls(&lots), (vec![], true));
-        assert_eq!((wanted(6, 10000), wanted(3, 10000), wanted(3, 10), wanted(1, 0)), (6, 3, 1, 1));
     }
 
     #[test]
@@ -1627,11 +1565,8 @@ mod ritual {
         a.put("L", "Redbeak", q(1.0, 1000, false));
         a.put("L", "Leer Cast", q(2.0, 1000, true));
         let mut b = Quotes::load(&a.save());
-        assert_eq!((b.len(), b.get("L", "Redbeak", 1000)), (1, Some(&q(1.0, 1000, false))));
-        assert!(b.get("M", "Redbeak", 1000).is_none() && b.get("L", "Redbeak", 1000 + FRESH).is_some() && b.get("L", "Redbeak", 1000 + 4 * 86400).is_none());
-        b.put("L", "Redbeak", q(50.0, 1000, false));
-        assert!(b.get("L", "Redbeak", 1000 + FRESH).is_none());
-        b.put("L", "Redbeak", q(1.0, 1000, false));
+        assert_eq!((b.get("L", "Redbeak", 1000), b.get("L", "Leer Cast", 1000)), (Some(&q(1.0, 1000, false)), Some(&q(2.0, 1000, true))));
+        assert!(b.get("M", "Redbeak", 1000).is_none() && b.get("L", "Redbeak", 999 + FRESH).is_some() && b.get("L", "Redbeak", 1000 + FRESH).is_none());
         let mut site = Quotes::default();
         site.put("L", "Redbeak", q(5.0, 900, false));
         site.put("L", "Leer Cast", q(7.0, 2000, false));
@@ -1649,11 +1584,11 @@ mod ritual {
         let mut q = Quotes::default();
         q.put("L", "Redbeak", Quote { low: 25.0, high: 25.0, when: 5, ..Default::default() });
         q.put("L", "Ventor's Gamble", Quote { low: 1.0, high: 1000.0, when: 5, ..Default::default() });
-        let busy = missing(&pack, &q, "L", &things, 5);
-        assert_eq!(busy, ["Leer Cast"]);
-        let r = rewards(&pack, &market(), &q, "L", &things, &busy, 5);
-        assert_eq!(r.iter().map(|r| (r.place.as_str(), r.price)).collect::<Vec<_>>(), [("B1", Some((1.0, 1000.0))), ("A1", Some((25.0, 25.0))), ("C1", Some((5.0, 90.0))), ("E1", None)]);
-        assert!(r[2].alike && r[3].waiting && !r[0].waiting);
-        assert_eq!(r[2].name.matches("Предзнаменование").count(), 1, "{}", r[2].name);
+        let r = rewards(&pack, &market(), &q, "L", &things, 5);
+        assert_eq!(r.iter().map(|r| r.place.as_str()).collect::<Vec<_>>(), ["C1", "B1", "A1", "E1"]);
+        // у неотличимых значков цены не смешиваются
+        assert_eq!(r[0].guesses.iter().map(|g| g.price).collect::<Vec<_>>(), [Some((5.0, 5.0)), Some((90.0, 90.0))]);
+        assert_eq!((r[1].guesses[0].price, r[3].guesses[0].price), (Some((1.0, 1000.0)), None));
+        assert_eq!((r[1].days, rewards(&pack, &market(), &q, "L", &things, 5 + 5 * 86400)[1].days), (0, 5));
     }
 }

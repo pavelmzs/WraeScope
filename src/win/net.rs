@@ -8,7 +8,6 @@ use crate::meta::{Class, Progress, Store, Study};
 use crate::pack::Pack;
 use crate::parse::Item;
 use crate::price::Market;
-use crate::uniq::Errand;
 use crate::trade::{encode, Desk, Found, How, Http, Resp, Trouble};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
@@ -38,8 +37,6 @@ pub enum TradeJob {
     Learn { league: String, class: String, game: u64, urgent: bool },
     /// Выбрана эта лига: остальные из очереди изучения убрать.
     Only(String),
-    /// Узнать цены этих уникальных вещей, пока открыт список наград. Пустой список — больше не нужно.
-    Uniques { league: String, names: Vec<String>, market: Market },
 }
 
 pub enum Reply {
@@ -66,10 +63,6 @@ pub enum Reply {
     Ritual(u32, Vec<crate::icons::Seen>, RECT),
     /// Цены уникальных вещей с сайта. None: сайт молчит или файла у него нет.
     Quotes(Option<crate::uniq::Quotes>),
-    /// Цена одной вещи: лига, название, цена, окончательная ли она.
-    Quote(String, String, crate::uniq::Quote, bool),
-    /// Цены уникальных вещей пока не узнать: лимит или сбой trade2.
-    NoQuotes(String),
     Update(super::upgrade::News),
 }
 
@@ -302,11 +295,11 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
             }
         }
     });
-    Net { price, trade: start_trade(hwnd, pack) }
+    Net { price, trade: start_trade(hwnd) }
 }
 
 /// Поток trade2. Поиск игрока всегда впереди, рынок изучается в промежутках и только при запасе лимита.
-pub fn start_trade(hwnd: HWND, pack: &'static Pack) -> mpsc::Sender<TradeJob> {
+pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
     let target = hwnd.0 as isize;
     let (tx, rx) = mpsc::channel::<TradeJob>();
     let _ = std::thread::Builder::new().name("trade2".into()).stack_size(1 << 20).spawn(move || {
@@ -316,9 +309,8 @@ pub fn start_trade(hwnd: HWND, pack: &'static Pack) -> mpsc::Sender<TradeJob> {
         let http = super::demo::Demo(WinHttp::new());
         let mut desk = Desk::default();
         let mut study = Study::default();
-        let mut errand: Option<Errand> = None;
         loop {
-            let first = if study.len() == 0 && errand.is_none() {
+            let first = if study.len() == 0 {
                 match rx.recv() {
                     Ok(j) => Some(j),
                     Err(_) => return,
@@ -336,11 +328,7 @@ pub fn start_trade(hwnd: HWND, pack: &'static Pack) -> mpsc::Sender<TradeJob> {
             for j in first.into_iter().chain(rx.try_iter()) {
                 match j {
                     TradeJob::Learn { league, class, game, urgent } => study.add(&league, &class, game, urgent),
-                    TradeJob::Only(league) => {
-                        study.only(&league);
-                        errand = errand.filter(|e| e.league == league);
-                    }
-                    TradeJob::Uniques { league, names, market } => errand = (!names.is_empty()).then(|| Errand::new(league, names, market)),
+                    TradeJob::Only(league) => study.only(&league),
                     j => work = Some(j),
                 }
             }
@@ -367,29 +355,6 @@ pub fn start_trade(hwnd: HWND, pack: &'static Pack) -> mpsc::Sender<TradeJob> {
                 Some(TradeJob::More { gen, found }) => {
                     let r = desk.more(&http, found);
                     post(target, Reply::Search(gen, r));
-                }
-                _ if errand.is_some() => {
-                    // список наград ждёт игрок, поэтому он важнее изучения рынка, но пятую часть лимита не трогает
-                    if desk.held() || !desk.client.room(Instant::now()) {
-                        continue;
-                    }
-                    let Some(e) = &mut errand else { continue };
-                    match e.step(&mut desk.client, &http, pack, now()) {
-                        Ok(Some((name, q, last))) => {
-                            log(&format!("уникальная вещь {name}: {} – {} ex{}", q.low, q.high, if last { "" } else { ", ищу удачные" }));
-                            post(target, Reply::Quote(e.league.clone(), name, q, last));
-                        }
-                        Ok(None) => {}
-                        Err(why) => {
-                            log(&format!("уникальные вещи: {why}"));
-                            post(target, Reply::NoQuotes(why));
-                            errand = None;
-                            continue;
-                        }
-                    }
-                    if e.done() {
-                        errand = None;
-                    }
                 }
                 _ => {
                     // сразу после новой задачи ждём: следом обычно приходит поиск игрока, он важнее

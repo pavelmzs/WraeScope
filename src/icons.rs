@@ -21,8 +21,12 @@ const SURE: f32 = 0.68;
 const NEAR: f32 = 0.07;
 /// Больше стольких одинаковых названий — это уже не ответ.
 const MANY: usize = 6;
-/// Серые предзнаменования почти на одно лицо: к лучшему добавляем те, что похожи на него сами по себе.
+/// Предзнаменования почти на одно лицо: к лучшему добавляем те, что похожи на него сами по себе.
 const TWIN: f32 = 0.84;
+/// Во сколько раз второй из таких близнецов должен расходиться со снимком сильнее первого.
+const CLEAR: f32 = 1.25;
+/// Гнездо для рун рисуется поверх вещи: радиус круга в клетках.
+const SOCKET: f32 = 0.42;
 /// Оттенок слабее этого — значок серый.
 const GREY: f32 = 0.2;
 
@@ -37,6 +41,9 @@ struct Icon {
     mask: Vec<f32>,
     /// Оттенок: насколько красный, зелёный и синий отличаются от яркости.
     tint: [f32; 3],
+    /// Цвет каждой точки (красный и синий минус яркость), только у вещей в одну клетку:
+    /// предзнаменования различаются искрами.
+    hue: Vec<[f32; 2]>,
 }
 
 pub struct Icons {
@@ -207,11 +214,31 @@ fn alike(a: &[f32], b: impl Fn(usize) -> f32, weight: impl Fn(usize) -> f32) -> 
 
 impl Icon {
     /// Половина оценки за рисунок внутри вещи, половина за её очертания.
-    fn score(&self, p: &[f32]) -> f32 {
-        let inside = alike(p, |i| self.lum[i], |i| self.mask[i]);
-        let whole = alike(p, |i| self.lum[i] * self.mask[i], |_| 1.0);
+    fn score(&self, p: &[f32], seen: &[f32]) -> f32 {
+        let inside = alike(p, |i| self.lum[i], |i| self.mask[i] * seen[i]);
+        let whole = alike(p, |i| self.lum[i] * self.mask[i], |i| seen[i]);
         (inside + whole) / 2.0
     }
+
+    /// Цвет точки: красный, зелёный, синий.
+    fn rgb(&self, i: usize) -> [f32; 3] {
+        let (l, [r, b]) = (self.lum[i], self.hue[i]);
+        [l + r, l - (0.3 * r + 0.11 * b) / 0.59, l + b]
+    }
+}
+
+/// Какие точки вещи не закрыты гнёздами: без гнёзд, с одним посередине, с двумя друг под другом.
+fn covers(w: usize, h: usize, n: usize) -> Vec<Vec<f32>> {
+    let kinds: &[&[f32]] = match h {
+        1 => &[&[]],
+        2 => &[&[], &[0.0]],
+        _ => &[&[], &[0.0], &[-0.5, 0.5]],
+    };
+    let open = |i: usize, at: &[f32]| {
+        let (x, y) = (((i % (w * n)) as f32 + 0.5) / n as f32 - w as f32 / 2.0, ((i / (w * n)) as f32 + 0.5) / n as f32 - h as f32 / 2.0);
+        at.iter().all(|c| x * x + (y - c) * (y - c) > SOCKET * SOCKET)
+    };
+    kinds.iter().map(|at| (0..w * n * h * n).map(|i| open(i, at) as u8 as f32).collect()).collect()
 }
 
 impl Icons {
@@ -226,8 +253,13 @@ impl Icons {
             let en = String::from_utf8_lossy(&p[7..7 + len]).into_owned();
             let size = w * h * n * n;
             let body = &p[7 + len..][..size];
-            list.push(Icon { en, w, h, n, lum: body.iter().map(|b| (b >> 3) as f32 / 31.0).collect(), mask: body.iter().map(|b| (b & 7) as f32 / 7.0).collect(), tint });
             p = &p[7 + len + size..];
+            let mut hue = vec![];
+            if w * h == 1 {
+                hue = p[..size].iter().map(|b| [(b >> 4) as f32, (b & 15) as f32].map(|v| (v - 8.0) / 10.0)).collect();
+                p = &p[size..];
+            }
+            list.push(Icon { en, w, h, n, hue, lum: body.iter().map(|b| (b >> 3) as f32 / 31.0).collect(), mask: body.iter().map(|b| (b & 7) as f32 / 7.0).collect(), tint });
         }
         Icons { list }
     }
@@ -282,7 +314,7 @@ impl Icons {
                 continue;
             }
             (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
-            let mut who = self.by_colour(f, &g, c, r, who);
+            let mut who = if w * h == 1 { self.by_sparks(f, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
             if who.len() > MANY {
                 who.clear();
             }
@@ -309,24 +341,75 @@ impl Icons {
     /// Самый похожий значок такого размера и все, кто от него почти не отличается.
     fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize) -> Option<(f32, Vec<usize>)> {
         let n = self.list.iter().find(|i| (i.w, i.h) == (w, h))?.n;
+        let covers = covers(w, h, n);
+        let score = |i: &Icon, p: &[f32]| covers.iter().map(|seen| i.score(p, seen)).fold(-1.0, f32::max);
         let p = patch(lum, g, c, r, w, h, n, (0.0, 0.0));
-        let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (i.score(&p), k)).collect();
+        let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (score(i, &p), k)).collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         v.truncate(12);
         if v.first().is_none_or(|x| x.0 < SURE - 0.3) {
             return None;
         }
         // место в клетке бывает сдвинуто на пиксель-другой
-        for (dx, dy) in (0..25).map(|i| ((i % 5) as f32 - 2.0, (i / 5) as f32 - 2.0)) {
-            let p = patch(lum, g, c, r, w, h, n, (dx * 0.02, dy * 0.02));
-            v.iter_mut().for_each(|x| x.0 = x.0.max(self.list[x.1].score(&p)));
+        for (dx, dy) in shifts() {
+            let p = patch(lum, g, c, r, w, h, n, (dx, dy));
+            v.iter_mut().for_each(|x| x.0 = x.0.max(score(&self.list[x.1], &p)));
         }
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         let top = v[0].0;
         let first = &self.list[v[0].1];
-        let twin = |i: &Icon| w * h == 1 && i.score(&first.lum.iter().zip(&first.mask).map(|(l, m)| l * m).collect::<Vec<_>>()) > TWIN;
+        let drawn: Vec<f32> = first.lum.iter().zip(&first.mask).map(|(l, m)| l * m).collect();
+        let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &covers[0]) > TWIN;
         let who: Vec<usize> = v.iter().filter(|x| x.0 > top - NEAR || x.0 > top - 0.2 && twin(&self.list[x.1])).map(|x| x.1).collect();
         (top >= SURE).then_some((top, who))
+    }
+
+    /// Близнецы в одну клетку отличаются только искрами. Рисуем каждый так, как его нарисовала бы игра, цветным и серым,
+    /// и сравниваем со снимком там, где близнецы расходятся.
+    fn by_sparks(&self, f: &Frame, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
+        if who.len() < 2 {
+            return who;
+        }
+        let n = self.list[who[0]].n;
+        let [b, gr, re] = backdrop(f, g, c, r).map(|v| v as f32 / 255.0);
+        let draw = |k: usize, grey: bool| -> Vec<[f32; 3]> {
+            let i = &self.list[k];
+            (0..n * n).map(|p| {
+                let (c, m) = (if grey { [i.lum[p]; 3] } else { i.rgb(p) }, i.mask[p]);
+                [c[0] * m + re * (1.0 - m), c[1] * m + gr * (1.0 - m), c[2] * m + b * (1.0 - m)]
+            }).collect()
+        };
+        let shots: Vec<Vec<[f32; 3]>> = shifts().map(|s| colours(f, g, c, r, n, s)).collect();
+        let mut miss = vec![f32::MAX; who.len()];
+        for grey in [false, true] {
+            let looks: Vec<_> = who.iter().map(|&k| draw(k, grey)).collect();
+            let weight: Vec<f32> = (0..n * n)
+                .map(|p| {
+                    // в левом верхнем углу игра пишет количество
+                    if p % n * 10 < n * 3 && p / n * 10 < n * 4 {
+                        return 0.0;
+                    }
+                    (0..3).map(|ch| looks.iter().map(|l| l[p][ch]).fold(0.0, f32::max) - looks.iter().map(|l| l[p][ch]).fold(1.0, f32::min)).sum()
+                })
+                .collect();
+            for (look, miss) in looks.iter().zip(&mut miss) {
+                for shot in &shots {
+                    let (mut ab, mut aa, mut bb) = (0.0, 1e-6, 1e-6);
+                    for ((l, s), w) in look.iter().zip(shot).zip(&weight) {
+                        for ch in 0..3 {
+                            ab += w * l[ch] * s[ch];
+                            aa += w * l[ch] * l[ch];
+                            bb += w * s[ch] * s[ch];
+                        }
+                    }
+                    *miss = miss.min(1.0 - ab * ab / (aa * bb)); // общая яркость значения не имеет
+                }
+            }
+        }
+        let best = miss.iter().copied().fold(f32::MAX, f32::min);
+        let mut out: Vec<(f32, usize)> = miss.into_iter().zip(who).filter(|x| x.0 <= best * CLEAR).collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.into_iter().map(|x| x.1).collect()
     }
 
     /// Одинаковые рисунки разного цвета: если значок не серый, выбрать по оттенку.
@@ -352,6 +435,38 @@ impl Icons {
         let close = who.iter().map(|&k| far(k)).fold(f32::MAX, f32::min);
         who.into_iter().filter(|&k| far(k) <= close * 1.4 + 0.04).collect()
     }
+}
+
+/// Сдвиги рисунка внутри клетки, в долях клетки.
+fn shifts() -> impl Iterator<Item = (f32, f32)> {
+    (0..25).map(|i| (((i % 5) as f32 - 2.0) * 0.02, ((i / 5) as f32 - 2.0) * 0.02))
+}
+
+/// Цветной кусок снимка в одну клетку, приведённый к размеру образца: красный, зелёный, синий, 0..1.
+fn colours(f: &Frame, g: &Grid, col: usize, row: usize, n: usize, shift: (f32, f32)) -> Vec<[f32; 3]> {
+    let step = g.cell / n as f32;
+    let (x0, y0) = (g.x + (col as f32 + shift.0) * g.cell, g.y + (row as f32 + shift.1) * g.cell);
+    // доли пикселей, попавшие в точку образца
+    let parts = |from: f32, max: usize| -> Vec<(usize, f32)> {
+        let to = from + step;
+        (from.max(0.0) as usize..=to.max(0.0) as usize).map(|p| (p.min(max - 1), (to.min(p as f32 + 1.0) - from.max(p as f32)).max(0.0))).collect()
+    };
+    let across: Vec<_> = (0..n).map(|i| parts(x0 + i as f32 * step, f.w)).collect();
+    let down: Vec<_> = (0..n).map(|i| parts(y0 + i as f32 * step, f.h)).collect();
+    let mut out = Vec::with_capacity(n * n);
+    for ys in &down {
+        for xs in &across {
+            let mut sum = [0f32; 3];
+            for (y, h) in ys {
+                for (x, w) in xs {
+                    let p = &f.px[(y * f.w + x) * 4..][..3];
+                    (0..3).for_each(|ch| sum[ch] += p[2 - ch] as f32 * w * h);
+                }
+            }
+            out.push(sum.map(|v| v / (step * step * 255.0)));
+        }
+    }
+    out
 }
 
 fn tint(c: [f32; 3]) -> [f32; 3] {

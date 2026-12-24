@@ -85,11 +85,8 @@ struct App {
     quotes: uniq::Quotes,
     asked_quotes: u64,
     quotes_due: bool,
-    /// Награды ритуала на экране и те из них, чью цену ещё ищем.
+    /// Награды ритуала на экране.
     seen_items: Vec<crate::icons::Seen>,
-    wanted: Vec<String>,
-    /// О чём уже спросили trade2: лига и названия.
-    errand: (String, Vec<String>),
     picks: eval::Picks,
     game: HWND,
     /// Время файла игры: сменилось — вышел патч, данные рынка устарели.
@@ -348,7 +345,7 @@ impl App {
         self.panel.scan = None;
         self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
         self.seen_items = seen;
-        self.price_ritual();
+        self.ask_quotes();
         self.panel.ritual = Some(self.rewards());
         if fresh {
             // справа от сетки, чтобы не закрыть награды
@@ -358,43 +355,22 @@ impl App {
         self.redraw();
     }
 
-    /// Спросить цены, которых не хватает: сначала готовый файл сайта, потом trade2.
-    fn price_ritual(&mut self) {
-        let (league, now) = (self.league(), net::now());
-        self.wanted = uniq::missing(self.pack, &self.quotes, &league, &self.seen_items, now);
-        // после отказа trade2 сами не повторяем, ждём нового нажатия
-        if self.wanted.is_empty() || !self.panel.ritual_note.is_empty() {
-            return;
-        }
+    /// Взять у сайта готовые цены уникальных вещей, не чаще раза в полчаса. Старые тем временем уже на экране.
+    fn ask_quotes(&mut self) {
+        let now = net::now();
         if !self.quotes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_quotes) > 1800 {
             self.asked_quotes = now;
             self.quotes_due = self.net.price.send(PriceJob::Uniques { site: self.cfg.site.clone() }).is_ok();
         }
-        // без курсов цены в разных валютах не сравнить: придут курсы, тогда и спросим
-        if self.quotes_due || self.market.len() == 0 {
-            return;
-        }
-        // эти же вещи уже в работе
-        if self.errand.0 == league && self.wanted.iter().all(|n| self.errand.1.contains(n)) {
-            return;
-        }
-        self.errand = (league.clone(), self.wanted.clone());
-        let _ = self.net.trade.send(TradeJob::Uniques { league, names: self.wanted.clone(), market: self.market.clone() });
     }
 
     fn rewards(&self) -> Vec<uniq::Reward> {
-        uniq::rewards(self.pack, &self.market, &self.quotes, &self.league(), &self.seen_items, &self.wanted, net::now())
+        uniq::rewards(self.pack, &self.market, &self.quotes, &self.league(), &self.seen_items, net::now())
     }
 
-    /// Список наград закрыт: trade2 о них больше не спрашиваем.
     fn forget_ritual(&mut self) {
         self.panel.ritual = None;
         self.seen_items.clear();
-        self.panel.ritual_note.clear();
-        self.wanted.clear();
-        if !std::mem::take(&mut self.errand).1.is_empty() {
-            let _ = self.net.trade.send(TradeJob::Uniques { league: String::new(), names: vec![], market: Market::default() });
-        }
     }
 
     fn save_quotes(&self) {
@@ -404,7 +380,6 @@ impl App {
     /// Пересчитать список с экрана по свежим курсам.
     fn reprice_list(&mut self) {
         if self.panel.ritual.is_some() {
-            self.price_ritual();
             self.panel.ritual = Some(self.rewards());
         }
         if let Some(s) = &self.panel.scan {
@@ -529,7 +504,7 @@ impl App {
         log(&format!("поиск {}: отправлен", self.panel.gen));
         if let Err(e) = self.net.trade.send(job) {
             log("поток trade2 не отвечает, запускаю новый");
-            self.net.trade = net::start_trade(self.hwnd, self.pack);
+            self.net.trade = net::start_trade(self.hwnd);
             let _ = self.net.trade.send(e.0);
         }
     }
@@ -1061,27 +1036,9 @@ impl App {
                         self.quotes.merge(q, net::now());
                         self.save_quotes();
                     }
-                    None => log("цены уникальных вещей: на сайте файла нет, спрашиваю trade2"),
+                    None => log("цены уникальных вещей: сайт молчит, остаются прежние"),
                 }
                 self.reprice_list();
-            }
-            Reply::Quote(league, name, q, last) => {
-                self.quotes.put(&league, &name, q);
-                if last {
-                    self.wanted.retain(|n| *n != name);
-                    self.save_quotes();
-                }
-                if self.panel.ritual.is_some() {
-                    self.panel.ritual = Some(self.rewards());
-                }
-            }
-            Reply::NoQuotes(why) => {
-                self.wanted.clear();
-                self.errand = Default::default();
-                if self.panel.ritual.is_some() {
-                    self.panel.ritual_note = format!("{why} Нажми клавишу ещё раз позже.");
-                    self.panel.ritual = Some(self.rewards());
-                }
             }
             Reply::Search(gen, Err(Trouble::Limit(t))) => {
                 self.panel.limit = Some(t);
@@ -1563,8 +1520,6 @@ pub fn run() {
             asked_quotes: 0,
             quotes_due: false,
             seen_items: vec![],
-            wanted: vec![],
-            errand: Default::default(),
             picks: eval::Picks::default(),
             sweep: 0,
             sweep_missed: false,
@@ -1598,6 +1553,7 @@ pub fn run() {
         if !site.is_empty() {
             let _ = a.net.price.send(PriceJob::Leagues { site });
             a.ask_affixes();
+            a.ask_quotes();
         }
         a.balloon(if updated { concat!("WraeScope обновлён до ", env!("CARGO_PKG_VERSION")) } else { "WraeScope запущен" }, &format!("Наведи курсор на предмет, книгу экспедиции или пустую клетку ритуала и нажми {}.", a.cfg.hotkey));
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);

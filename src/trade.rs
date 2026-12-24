@@ -57,10 +57,6 @@ impl Limiter {
         self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 2 < max)
     }
 
-    fn room(&self, now: Instant) -> bool {
-        self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 5 < max * 4)
-    }
-
     /// Занято две трети правила на минуту или на 5 минут: запас пора беречь.
     pub fn tight(&self, now: Instant) -> bool {
         self.rules.iter().filter(|r| (60..=600).contains(&r.1)).any(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 3 >= max * 2)
@@ -410,11 +406,6 @@ impl Client {
     /// Есть ли запас для фоновых запросов: занято меньше половины каждого лимита.
     pub fn spare(&self) -> bool {
         self.search.spare(Instant::now()) && self.fetch.spare(Instant::now())
-    }
-
-    /// Можно ли узнать ещё одну цену для списка наград: пятая часть каждого лимита остаётся игроку.
-    pub fn room(&self, now: Instant) -> bool {
-        self.search.room(now) && self.fetch.room(now)
     }
 
     /// Фоновые поиски идут не чаще одного за 8 с: иначе изучение рынка съедает минутный лимит пачкой.

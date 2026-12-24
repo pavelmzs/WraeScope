@@ -136,11 +136,6 @@ impl Pack {
         Stat { better: n().parse().unwrap_or(1), en: n(), ru: n(), ids: n() }
     }
 
-    /// Лучше ли большее значение стата с таким ID. Перебор всей базы, поэтому не для частых вызовов.
-    pub fn better(&self, id: &str) -> Option<i8> {
-        (0..self.m.1).map(|i| self.stat_at(self.u32(self.m.0 + i * 20 + 8))).find(|s| s.ids.split(' ').any(|x| x == id)).map(|s| s.better)
-    }
-
     /// `text` уже должен пройти через norm().
     pub fn stats(&self, text: &str) -> impl Iterator<Item = StatMatch<'_>> + '_ {
         self.find(self.m, 20, fnv(text)).map(move |p| {
