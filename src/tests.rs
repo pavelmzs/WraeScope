@@ -1838,7 +1838,7 @@ fn every_exchange_item_is_recognised() {
             continue;
         };
         for name in [e.ru, e.en] {
-            let gem = cat == "lineagesupportgems";
+            let gem = e.ns == Ns::Gem;
             let text = if gem { format!("Класс предмета: Камни поддержки\nРедкость: Камень\n{name}\n--------\nПоддержка\n") } else { format!("Класс предмета: Валюта\nРедкость: Валюта\n{name}\n--------\nРазмер стопки: 1\u{a0}210/5000\n--------\nОписание\n") };
             match parse(&p, &text) {
                 Ok(it) if it.base_en != en => bad.push(format!("{cat} {en}: {name} -> {}", it.base_en)),
@@ -1850,7 +1850,7 @@ fn every_exchange_item_is_recognised() {
         }
     }
     assert!(bad.is_empty(), "{} {bad:#?}", bad.len());
-    assert!(unknown <= 68, "{unknown}");
+    assert!(unknown <= 3, "{unknown}");
     // так игра отдаёт осколок по простому Ctrl+C
     let it = parse(&p, "Класс предмета: Валюта\r\nРедкость: Валюта\r\nОсколок Разлома\r\n--------\r\nРазмер стопки: 10/300\r\n--------\r\nОбъедините 300 осколков, чтобы создать откровенный дар утробы.\r\n").unwrap();
     assert_eq!((it.base_en.as_str(), it.stack), ("Breach Splinter", 10));
