@@ -17,9 +17,9 @@ impl Http for Demo {
     }
 }
 
-/// Строки книги экспедиции, как будто их прочитали с экрана.
+/// Строки книги экспедиции, как будто их прочитали с экрана 2560x1440.
 pub fn rewards(pack: &crate::pack::Pack, m: &Market, list: &str) -> Vec<crate::scan::Found> {
     use crate::scan::*;
-    let lines: Vec<Vec<Word>> = list.split(';').enumerate().map(|(i, s)| vec![Word { text: s.into(), x: 0.0, y: i as f32 * 100.0, w: 100.0, h: 20.0 }]).collect();
+    let lines: Vec<Vec<Word>> = list.split(';').enumerate().map(|(i, s)| vec![Word { text: s.into(), x: 0.0, y: 104.0 + i as f32 * 63.0, w: 100.0, h: 20.0 }]).collect();
     items(&Names::new(pack, m), &lines, 90.0..110.0)
 }

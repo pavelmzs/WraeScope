@@ -35,8 +35,12 @@ pub struct Found {
     pub count: u32,
     /// Рядом с названием было число без «x» и скобок: возможно, это количество.
     pub unsure: bool,
-    /// Сколько раз такая строка встретилась на экране.
-    pub seen: u32,
+    /// Количество прочитано, а не принято за единицу.
+    pub counted: bool,
+    /// Место названия на снимке: по нему строки идут в том же порядке, что в книге.
+    pub x: f32,
+    pub y: f32,
+    pub h: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +214,7 @@ fn number(s: &str) -> Option<u32> {
         out.push(match c {
             '0'..='9' => c,
             'з' | 'З' => '3',
+            'э' | 'Э' => '3',
             'о' | 'О' | 'o' | 'O' => '0',
             'l' | 'i' | 'I' | '|' => '1',
             ',' | '.' | ' ' => continue,
@@ -261,6 +266,12 @@ fn glue(line: &[Word]) -> Vec<Word> {
 fn read(names: &Names, words: &[&Word]) -> Option<Found> {
     // остатки значков рядом с названием распознаются как одна-две буквы, их можно отбросить
     let junk = |w: &Word| w.text.chars().filter(|c| c.is_alphanumeric()).count() <= 2;
+    // «(З)» с буквой вместо цифры — всё ещё количество. Внутри названия оно сошло бы за опечатку и пропало;
+    // а «20)» из «(Level 20)» — часть названия
+    let amount = |w: &Word| {
+        let (open, close) = (w.text.starts_with('('), w.text.ends_with(')'));
+        junk(w) && (open && close || (open || close) && !w.text.chars().any(|c| c.is_ascii_digit()))
+    };
     for drop in 0..=4usize {
         for head in 0..=drop {
             let tail = drop - head;
@@ -269,6 +280,9 @@ fn read(names: &Names, words: &[&Word]) -> Option<Found> {
             }
             let (a, rest) = words.split_at(head);
             let (mid, b) = rest.split_at(rest.len() - tail);
+            if mid.last().is_some_and(|w| amount(w)) {
+                continue;
+            }
             let side: Vec<&&Word> = a.iter().chain(b).collect();
             let n = side.iter().find_map(|w| count(&w.text));
             if !side.iter().all(|w| junk(w) || count(&w.text).is_some() || number(&w.text).is_some()) {
@@ -277,7 +291,7 @@ fn read(names: &Names, words: &[&Word]) -> Option<Found> {
             let text = mid.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
             if let Some(f) = names.find(&text) {
                 let bare = side.iter().any(|w| w.text.chars().any(|c| c.is_ascii_digit()) && number(&w.text).is_some_and(|n| n > 1));
-                return Some(Found { en: f.en.clone(), name: f.show.clone(), count: n.unwrap_or(1), unsure: n.is_none() && bare, seen: 1 });
+                return Some(Found { en: f.en.clone(), name: f.show.clone(), count: n.unwrap_or(1), unsure: n.is_none() && bare, counted: n.is_some(), x: words[head].x, y: words[head].y, h: words[head].h });
             }
         }
     }
@@ -292,14 +306,19 @@ pub fn items(names: &Names, lines: &[Vec<Word>], edge: std::ops::Range<f32>) -> 
     let refs = |p: &[&'_ [Word]]| -> Vec<Word> { p.iter().flat_map(|x| x.iter().cloned()).collect() };
     let mut used = vec![false; parts.len()];
     let mut out: Vec<Found> = vec![];
-    let mut add = |f: Found| match out.iter_mut().find(|o| o.same(&f)) {
-        Some(o) => o.seen += 1,
-        None => out.push(f),
+    // «(3)» могло попасть в отдельную строку или показаться слишком далёким от названия
+    let beside = |p: &[Word]| {
+        let (a, b) = (&p[0], &p[p.len() - 1]);
+        let near = |w: &Word| (w.y + w.h / 2.0 - a.y - a.h / 2.0).abs() < a.h * 0.5 && (0.0..a.h * 5.0).contains(&(w.x - b.x - b.w));
+        lines.iter().flatten().filter(|w| w.text.contains(['(', ')']) && near(w)).find_map(|w| count(&w.text))
     };
     for (i, p) in parts.iter().enumerate() {
-        if let Some(f) = read(names, &p.iter().collect::<Vec<_>>()) {
+        if let Some(mut f) = read(names, &p.iter().collect::<Vec<_>>()) {
             used[i] = true;
-            add(f);
+            if let (false, Some(n)) = (f.counted, beside(p)) {
+                (f.count, f.counted, f.unsure) = (n, true, false);
+            }
+            out.push(f);
         }
     }
     // длинное название могло перенестись на вторую строку
@@ -320,7 +339,7 @@ pub fn items(names: &Names, lines: &[Vec<Word>], edge: std::ops::Range<f32>) -> 
             if let Some(f) = read(names, &both.iter().collect::<Vec<_>>()) {
                 used[i] = true;
                 used[j] = true;
-                add(f);
+                out.push(f);
             }
         }
     }
@@ -333,9 +352,10 @@ pub fn items(names: &Names, lines: &[Vec<Word>], edge: std::ops::Range<f32>) -> 
         let to = p.iter().rposition(word).map_or(p.len(), |i| i + 1);
         let text = p[from..to].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         if !used[i] && edge.contains(&right) && text.chars().filter(|c| c.is_alphabetic()).count() >= 6 && !unknown(&p[from..to], &text) {
-            add(Found { en: String::new(), name: text, count: 1, unsure: false, seen: 1 });
+            out.push(Found { en: String::new(), name: text, count: 1, unsure: false, counted: false, x: p[from].x, y: p[from].y, h: p[from].h });
         }
     }
+    out.sort_by(|a, b| (a.y + a.h / 2.0).total_cmp(&(b.y + b.h / 2.0)).then(a.x.total_cmp(&b.x)));
     out
 }
 
@@ -355,32 +375,84 @@ fn general(s: &str) -> bool {
     ["уникальн", "редк", "unique", "rare"].iter().any(|w| s.contains(w))
 }
 
-/// Книгу прокрутили и прочитали ещё раз: добавить новые строки к прежним.
+/// Книгу прокрутили и прочитали ещё раз: общие строки остаются на месте, новые встают до или после них, как в книге.
 pub fn merge(old: Vec<Found>, new: Vec<Found>) -> Vec<Found> {
-    let mut out = old;
-    for f in new {
-        match out.iter_mut().find(|o| o.same(&f)) {
-            Some(o) => o.seen = o.seen.max(f.seen),
-            None => out.push(f),
+    // длина самой длинной общей последовательности для хвостов обоих списков
+    let mut len = vec![vec![0usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            len[i][j] = if old[i].same(&new[j]) { len[i + 1][j + 1] + 1 } else { len[i + 1][j].max(len[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, vec![]);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i].same(&new[j]) {
+            out.push(if old[i].unsure { new[j].clone() } else { old[i].clone() });
+            (i, j) = (i + 1, j + 1);
+        } else if i < old.len() && (j == new.len() || len[i + 1][j] >= len[i][j + 1]) {
+            out.push(old[i].clone());
+            i += 1;
+        } else {
+            out.push(new[j].clone());
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Книга пишет количество у каждого товара, даже «(1)». Если у остальных строк оно есть, а тут пропало,
+/// значит его не разобрали: цену за одну штуку нельзя выдавать за цену строки.
+pub fn doubt(found: &mut [Found], market: &Market) {
+    if found.iter().any(|f| f.counted) {
+        found.iter_mut().filter(|f| f.lost(market)).for_each(|f| f.unsure = true);
+    }
+}
+
+/// Строка книги крупнее и с белыми полями: короткое «(3)» с первого раза читается не всегда.
+pub fn zoom(g: &Gray, f: &Found, right: f32) -> Gray {
+    let pad = (f.h * 0.35) as usize;
+    let (x0, y0) = ((f.x as usize).saturating_sub(pad), (f.y as usize).saturating_sub(pad));
+    let (x1, y1) = ((right as usize).min(g.w).max(x0 + 1), ((f.y + f.h) as usize + pad).min(g.h).max(y0 + 1));
+    let (w, h, edge) = ((x1 - x0) * 2, (y1 - y0) * 2, 40);
+    let mut out = Gray { w: w + edge * 2, h: h + edge * 2, px: vec![255; (w + edge * 2) * (h + edge * 2)] };
+    let at = |x: usize, y: usize| g.px[(y0 + y).min(y1 - 1).min(g.h - 1) * g.w + (x0 + x).min(x1 - 1).min(g.w - 1)] as u32;
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = (x / 2, y / 2);
+            let sum = at(u, v) + at(u + x % 2, v) + at(u, v + y % 2) + at(u + x % 2, v + y % 2);
+            out.px[(y + edge) * out.w + x + edge] = (sum / 4) as u8;
         }
     }
     out
 }
 
 impl Found {
+    /// Место на распознанной картинке перевести в пиксели экрана.
+    pub fn stretch(&mut self, k: f32) {
+        (self.x, self.y, self.h) = (self.x * k, self.y * k, self.h * k);
+    }
+
     /// Строка прочитана верно: предмет из базы или понятная общая награда. По этому выбирается язык.
     pub fn clear(&self) -> bool {
         !self.en.is_empty() || general(&self.name)
     }
 
+    /// У товара с биржи не нашлось количества.
+    pub fn lost(&self, market: &Market) -> bool {
+        !self.counted && market.get(&self.en).is_some()
+    }
+
     fn same(&self, o: &Found) -> bool {
-        self.en == o.en && self.count == o.count && self.unsure == o.unsure && (!self.en.is_empty() || skeleton(&self.name) == skeleton(&o.name))
+        self.en == o.en && (self.count == o.count || self.unsure || o.unsure) && (!self.en.is_empty() || skeleton(&self.name) == skeleton(&o.name))
     }
 }
 
-/// От самой дорогой строки к самой дешёвой; без цены — в конце.
+/// Цены строк в том же порядке, что в книге.
 pub fn price(market: &Market, found: &[Found]) -> Vec<Priced> {
-    let mut v: Vec<Priced> = found.iter().map(|f| Priced { each: market.get(&f.en), thin: market.thin(&f.en), found: f.clone() }).collect();
-    v.sort_by(|a, b| b.total().unwrap_or(-1.0).total_cmp(&a.total().unwrap_or(-1.0)));
-    v
+    found.iter().map(|f| Priced { each: market.get(&f.en), thin: market.thin(&f.en), found: f.clone() }).collect()
+}
+
+/// Самая выгодная строка.
+pub fn best(list: &[Priced]) -> Option<usize> {
+    (0..list.len()).filter(|&i| list[i].each.is_some()).max_by(|&a, &b| list[a].total().unwrap_or(0.0).total_cmp(&list[b].total().unwrap_or(0.0)).then(b.cmp(&a)))
 }

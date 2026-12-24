@@ -1,9 +1,11 @@
 //! Важность аффиксов по рынку.
 //!
 //! Для класса предметов берём с trade2 две выборки редких вещей: дорогие и дешёвые, и считаем,
-//! во сколько раз чаще стат встречается у дорогих. Списка «хороших» статов в программе нет.
+//! во сколько раз чаще стат встречается у дорогих. Начальная важность записана в data/affixes.txt, рынок её двигает:
+//! сама частота видит не всё, например не отличает сильный тир от слабого.
 //! Данные хранятся в market.cache отдельно для каждой лиги и пересобираются, когда вышла новая
-//! лига, обновилась игра или прошло несколько дней.
+//! лига, обновилась игра или прошло несколько дней. Сначала берём готовый файл сайта, он собирает то же самое
+//! для всех сразу; сами изучаем только то, чего в нём нет.
 
 use crate::trade::{Client, Http};
 use crate::price::Listing;
@@ -81,26 +83,62 @@ impl Class {
     }
 }
 
-/// Важность 0..1 и пояснение «во сколько раз чаще у дорогих».
-pub fn importance(class: Option<&Class>, id: &str, en: &str) -> (f32, Option<f32>) {
-    let sh = shape(en);
-    // Без данных рынка: уровни и особые эффекты выше любых чисел, все числа равны.
-    let prior = match sh {
-        Shape::Level => 0.86,
-        Shape::Effect => 0.8,
-        Shape::Number => 0.5,
+/// Встроенный список важности data/affixes.txt: (к каким классам, текст стата, важность 0..1).
+pub fn book() -> &'static [(&'static str, &'static str, f32)] {
+    static BOOK: std::sync::OnceLock<Vec<(&str, &str, f32)>> = std::sync::OnceLock::new();
+    BOOK.get_or_init(|| {
+        let (mut out, mut classes) = (vec![], "*");
+        for l in include_str!("../data/affixes.txt").lines().map(str::trim) {
+            if let Some(c) = l.strip_prefix('[') {
+                classes = c.trim_end_matches(']');
+            } else if let Some((n, text)) = l.split_once(' ') {
+                if let Ok(n) = n.parse::<f32>() {
+                    out.push((classes, text, n / 100.0));
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Насколько строка списка подходит классу: 3 — названа сама вещь, 2 — её группа, 1 — любые вещи.
+fn fits(classes: &str, name: &str) -> u8 {
+    let one = |c: &str| match c.strip_suffix('*') {
+        Some("") => 1,
+        Some(group) if name.starts_with(group) => 2,
+        None if c == name => 3,
+        _ => 0,
     };
+    classes.split(' ').map(one).max().unwrap_or(0)
+}
+
+/// Важность без данных рынка. Уровни и особые эффекты выше чисел, остальное по списку.
+fn prior(name: Option<&str>, en: &str) -> f32 {
+    let name = name.unwrap_or("");
+    let listed = book().iter().filter(|b| b.1 == en).map(|b| (fits(b.0, name), b.2)).filter(|b| b.0 > 0).max_by_key(|b| b.0);
+    match (listed, shape(en)) {
+        (Some((_, w)), _) => w,
+        (_, Shape::Level) => 0.86,
+        (_, Shape::Effect) => 0.8,
+        // свойства карт и прочего в списке не описаны: там все числа равны
+        _ if !ALL.contains(&name) => 0.5,
+        _ => 0.45,
+    }
+}
+
+/// Важность 0..1 и пояснение «во сколько раз чаще у дорогих». `name` — класс вещи, как на trade2.
+pub fn importance(class: Option<&Class>, name: Option<&str>, id: &str, en: &str) -> (f32, Option<f32>) {
+    let prior = prior(name, en);
     let (Some(c), Some(no)) = (class, stat_no(id)) else { return (prior, None) };
     let (lift, seen) = c.lift(no);
-    // Мало наблюдений — мало доверия: сдвигаем важность пропорционально.
-    let k = seen / (seen + 5.0);
+    let (h, l) = c.count(no);
+    // Насколько случайным может быть такое отношение. При 5 вещах против 7 оно почти ничего не значит.
+    let spread = 1.0 / (h + 0.5) + 1.0 / (l + 0.5);
+    let k = 0.35 / (0.35 + spread);
     let mut v = prior + 0.3 * lift.ln().clamp(-2.0, 2.0) * k;
-    if sh != Shape::Number {
-        // Редкий эффект может вообще не попасть в выборку. Опускаем его, только если рынок явно против.
-        let against = seen >= 12.0 && lift < 0.6;
-        v = v.max(if against { 0.45 } else { 0.72 });
-    } else if seen == 0.0 {
-        v -= 0.06;
+    // Заведомо важное рынок опускает, только если он явно против, а не из-за случайности или редкости в выборке.
+    if prior >= 0.6 && !(seen >= 12.0 && lift < 0.6 && lift.ln() + 1.5 * spread.sqrt() < 0.0) {
+        v = v.max(prior - 0.06);
     }
     (v.clamp(0.05, 1.0), (seen >= 3.0).then_some(lift))
 }
@@ -118,6 +156,21 @@ impl Store {
     pub fn put(&mut self, c: Class) {
         self.list.retain(|x| !(x.league == c.league && x.name == c.name));
         self.list.push(c);
+    }
+
+    /// Готовый файл сайта: берём классы, которых у нас нет или которые там новее. Сколько взято.
+    /// Свой более свежий класс остаётся: игрок изучил его сам.
+    pub fn merge(&mut self, site: Store, now: u64) -> usize {
+        let mut taken = 0;
+        for c in site.list {
+            // время из будущего держало бы запись свежей вечно
+            let usable = c.hi > 0 && c.lo > 0 && !c.stats.is_empty() && c.when <= now + 3600;
+            if usable && self.get(&c.league, &c.name).map_or(true, |mine| mine.when < c.when) {
+                self.put(c);
+                taken += 1;
+            }
+        }
+        taken
     }
 
     pub fn save(&self) -> String {

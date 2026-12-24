@@ -133,6 +133,10 @@ pub struct Panel {
     pub message: Option<String>,
     /// Список предметов с экрана вместо одного предмета.
     pub scan: Option<Vec<crate::scan::Priced>>,
+    /// Награды ритуала и пояснение, если цены не узнать.
+    pub ritual: Option<Vec<crate::uniq::Reward>>,
+    /// Места вещей, которых нет в базе значков.
+    pub strange: Vec<String>,
     pub now: u64,
 }
 
@@ -164,6 +168,8 @@ impl Panel {
             height: 200.0,
             message: None,
             scan: None,
+            ritual: None,
+            strange: vec![],
             now: 0,
         }
     }
@@ -287,6 +293,7 @@ impl Panel {
         let (name, tint) = match &self.item {
             Some(i) if i.rarity == Rarity::Unique && i.name != i.base => (format!("{}  ·  {}", i.name, i.base), rarity_color(i)),
             Some(i) => (i.base.clone(), rarity_color(i)),
+            None if self.ritual.is_some() => (t("Награды ритуала", "Ritual rewards").to_string(), TEXT),
             None if self.scan.is_some() => (t("Награды экспедиции", "Expedition rewards").to_string(), TEXT),
             None => (t("Предмет не прочитан", "Item not read").to_string(), TEXT),
         };
@@ -318,6 +325,10 @@ impl Panel {
         }
         if let Some(list) = self.scan.clone().filter(|l| !l.is_empty()) {
             y = scan_rows(c, &list, market, x0, y, width);
+        }
+        if let Some(list) = self.ritual.take() {
+            y = ritual_rows(c, &list, &self.strange, market, x0, y, width);
+            self.ritual = Some(list);
         }
         if let Some(plan) = self.plan.clone() {
             y = self.item_rows(c, &plan, x0, y, ru);
@@ -860,23 +871,15 @@ impl Panel {
 /// Список с экрана: сколько, что, цена всей строки. Самое дорогое сверху и выделено.
 fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, mut y: f32, width: f32) -> f32 {
     let (left, right) = (x0 + 14.0, x0 + width - 14.0);
-    let mut lonely = false;
+    let best = crate::scan::best(list);
     for (i, p) in list.iter().enumerate() {
-        if p.each.is_none() && !lonely {
-            lonely = true;
-            c.text(if m.len() == 0 { "Жду цены биржи" } else { "Без цены: на бирже не нашёл" }, F_SMALL, Rect::new(left, y + 2.0, right - left, 18.0), Align::Left, false, FAINT);
-            y += 22.0;
-        }
-        let top = i == 0 && p.each.is_some();
+        let top = best == Some(i);
         let f = &p.found;
         // под названием — только то, что меняет доверие к цене
         let mut notes: Vec<String> = vec![];
         if let (Some(e), true) = (p.each, f.count > 1) {
             let (v, u) = pretty(e, m.divine);
             notes.push(format!("{v} {u} за штуку"));
-        }
-        if f.seen > 1 {
-            notes.push(format!("таких строк: {}", f.seen));
         }
         if p.thin {
             notes.push("мало сделок, цена ненадёжна".into());
@@ -901,12 +904,112 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
             } else {
                 c.text(coin::short(u), F_SMALL, Rect::new(right - 30.0, y, 28.0, 26.0), Align::Left, false, GOLD);
             }
+        } else {
+            c.text(if m.len() == 0 { "жду цены" } else { "нет цены" }, F_SMALL, Rect::new(right - 84.0, y, 80.0, 26.0), Align::Right, false, FAINT);
         }
         y += h + 4.0;
     }
     let when = if m.len() == 0 { "Цены биржи ещё не загружены".to_string() } else { format!("Цены биржи за {}. Прокрутил книгу — нажми клавишу ещё раз", clock(m.epoch)) };
     c.text(&when, F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, FAINT);
     y + 22.0
+}
+
+/// Цена от правого края влево: сумма и значок валюты. Возвращает левый край.
+fn coins(c: &mut Canvas, ex: f32, divine: f32, right: f32, y: f32, tint: Color) -> f32 {
+    let (v, u) = pretty(ex, divine);
+    if coin::ready(u) {
+        coin::draw(c, u, right - 10.0, y + 13.0, 20.0, 1.0);
+    } else {
+        c.text(coin::short(u), F_SMALL, Rect::new(right - 28.0, y, 28.0, 26.0), Align::Right, false, GOLD);
+    }
+    let w = c.measure(&v, F_BOLD, 90.0, false).0.ceil();
+    let gap = if coin::ready(u) { 23.0 } else { 31.0 };
+    c.text(&v, F_BOLD, Rect::new(right - gap - w - 2.0, y, w + 2.0, 26.0), Align::Right, false, tint);
+    right - gap - w - 2.0
+}
+
+/// Награды ритуала: место в сетке, название и цена от обычного экземпляра до удачного.
+fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String], m: &Market, x0: f32, mut y: f32, width: f32) -> f32 {
+    let (left, right) = (x0 + 14.0, x0 + width - 18.0);
+    let left_in = left + 34.0;
+    for (i, r) in list.iter().enumerate() {
+        let known = r.guesses.iter().any(|g| g.price.is_some());
+        let wide = |p: (f32, f32)| p.1 > p.0 * 1.05;
+        let mut notes: Vec<String> = vec![];
+        if r.guesses.len() > 1 {
+            notes.push("одно из этих: наведи курсор и посмотри".into());
+        } else if r.guesses[0].price.is_some_and(|p| p.1 >= p.0 * 5.0 && p.1 >= 10.0) {
+            notes.push("цена зависит от чисел, наведи курсор и проверь".into());
+        } else if r.varied {
+            notes.push("свойства случайные, наведи курсор и проверь".into());
+        }
+        if r.thin {
+            notes.push("мало сделок".into());
+        }
+        if r.days > 0 {
+            notes.push(format!("цене {} дн.", r.days));
+        }
+        let top = i == 0 && known;
+        let (font, tint) = if top { (F_BOLD, GOLD) } else { (F_ROW, TEXT) };
+        // у каждой вещи своя строка и своя цена, длинное название переносится
+        let lines: Vec<(f32, f32)> = r
+            .guesses
+            .iter()
+            .map(|g| {
+                let room = right - left_in - if g.price.is_some_and(wide) { 150.0 } else { 84.0 };
+                (room, c.measure(&g.name, font, room, true).1.max(18.0) + 8.0)
+            })
+            .collect();
+        let h = lines.iter().map(|l| l.1).sum::<f32>() + if notes.is_empty() { 0.0 } else { 15.0 };
+        c.fill(Rect::new(x0 + 10.0, y, width - 20.0, h), 6.0, if top { Color(0xE0AE4F, 0.2) } else { CARD });
+        c.text(&r.place, F_SMALL, Rect::new(left + 4.0, y, 28.0, 26.0), Align::Left, false, FAINT);
+        let mut line = y;
+        for (g, (room, nh)) in r.guesses.iter().zip(lines) {
+            c.text(&g.name, font, Rect::new(left_in, line + 4.0, room, nh - 8.0), Align::Left, true, if g.price.is_some() { TEXT } else { DIM });
+            match g.price {
+                Some((low, high)) if wide((low, high)) => {
+                    let x = coins(c, high, m.divine, right, line, tint);
+                    c.text("–", F_ROW, Rect::new(x - 14.0, line, 12.0, 26.0), Align::Center, false, DIM);
+                    // одинаковую валюту второй раз не рисуем: «31 – 900»
+                    let ((v, a), b) = (pretty(low, m.divine), pretty(high, m.divine).1);
+                    if a == b {
+                        c.text(&v, F_BOLD, Rect::new(x - 84.0, line, 68.0, 26.0), Align::Right, false, tint);
+                    } else {
+                        coins(c, low, m.divine, x - 16.0, line, tint);
+                    }
+                }
+                Some((p, _)) => {
+                    let x = coins(c, p, m.divine, right, line, tint);
+                    if r.draft {
+                        c.text("от", F_SMALL, Rect::new(x - 24.0, line, 20.0, 26.0), Align::Right, false, DIM);
+                    }
+                }
+                None => c.text("нет цены", F_SMALL, Rect::new(right - 80.0, line, 80.0, 26.0), Align::Right, false, FAINT),
+            }
+            line += nh;
+        }
+        if !notes.is_empty() {
+            c.text(&notes.join("  ·  "), F_SMALL, Rect::new(left_in, line - 4.0, right - left_in, 16.0), Align::Left, false, DIM);
+        }
+        y += h + 4.0;
+    }
+    let mut foot = vec![];
+    if !strange.is_empty() {
+        foot.push(format!("Не узнал: {}. Наведи курсор на вещь и нажми клавишу", strange.join(", ")));
+    }
+    if list.iter().any(|r| r.guesses.iter().all(|g| g.price.is_none())) {
+        foot.push("Где нет цены, наведи курсор на вещь и нажми клавишу".into());
+    }
+    foot.push("Цена от обычного экземпляра до удачного".into());
+    if list.iter().any(|r| r.draft) {
+        foot.push("«От»: цены удачных экземпляров ещё собираются".into());
+    }
+    for s in foot {
+        let h = c.measure(&s, F_SMALL, right - left, true).1;
+        c.text(&s, F_SMALL, Rect::new(left, y, right - left, h), Align::Center, true, FAINT);
+        y += h + 4.0;
+    }
+    y + 4.0
 }
 
 /// Кусок строки: текст или значок валюты.

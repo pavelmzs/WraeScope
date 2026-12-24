@@ -6,6 +6,7 @@ mod config;
 #[cfg(feature = "demo")]
 mod demo;
 mod input;
+mod marks;
 mod net;
 mod ocr;
 mod paint;
@@ -18,6 +19,7 @@ use crate::pack::Pack;
 use crate::parse;
 use crate::price::Market;
 use crate::trade::{web_link, How, Trouble};
+use crate::{tags, uniq};
 use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
@@ -46,12 +48,12 @@ const EDIT_KEYS: [(u16, char); 27] = [
     (0x60, '0'), (0x61, '1'), (0x62, '2'), (0x63, '3'), (0x64, '4'), (0x65, '5'), (0x66, '6'), (0x67, '7'), (0x68, '8'), (0x69, '9'),
     (0xBE, '.'), (0xBC, '.'), (0x6E, '.'), (0xBD, '-'), (0x6D, '-'), (0x08, '\u{8}'), (0x0D, '\r'),
 ];
+/// Класс главного окна.
+const CLASS: PCWSTR = w!("WraeScopePanel");
 const T_WATCH: usize = 1;
 const T_FADE: usize = 2;
 const T_GAME: usize = 3;
 const T_BUSY: usize = 4;
-/// Впереди не игра: проверить ещё раз и закрыть окно без булавки.
-const T_AWAY: usize = 5;
 /// Панель давно закрыта: пора отдать память.
 const T_REST: usize = 6;
 /// Отсчёт лимита на кнопке поиска.
@@ -79,6 +81,17 @@ struct App {
     store: Store,
     /// Когда просили изучить класс: чтобы не повторять подряд.
     learning: HashMap<String, u64>,
+    /// Когда просили у сайта файл важности и ждём ли его сейчас.
+    asked_affixes: u64,
+    affixes_due: bool,
+    /// Цены уникальных вещей, то же про их файл на сайте.
+    quotes: uniq::Quotes,
+    asked_quotes: u64,
+    quotes_due: bool,
+    /// Что уже рассказали сайту: второй раз то же самое не шлём.
+    told: std::collections::HashSet<String>,
+    /// Награды ритуала на экране.
+    seen_items: Vec<crate::icons::Seen>,
     picks: eval::Picks,
     game: HWND,
     /// Время файла игры: сменилось — вышел патч, данные рынка устарели.
@@ -88,8 +101,12 @@ struct App {
     sweep_missed: bool,
     /// Следующий поиск — по кнопке «Обновить», недавний ответ не подходит.
     how: How,
-    /// С какого момента впереди не игра.
-    away: Option<std::time::Instant>,
+    /// Впереди игра (или окно самой программы, открытое поверх неё).
+    front: bool,
+    /// Какое окно было впереди при последней проверке.
+    seen: HWND,
+    /// Игрок ушёл из игры, и окно без булавки стоит сразу над игрой, а не поверх всех окон.
+    behind: bool,
     busy: u64,
     pos: (i32, i32),
     size: (i32, i32),
@@ -106,10 +123,22 @@ struct App {
     warned: bool,
     /// Панель вызвана из игры: значит, вместе с игрой её и прятать.
     from_game: bool,
+    /// Цены прямо на наградах и то, по чему их пересчитать.
+    marks: marks::Marks,
+    spot: Spot,
     /// Найденная новая версия программы.
     release: Option<crate::update::Release>,
     /// Запущенная новая версия: ждёт, пока закроется эта.
     next: Option<crate::update::Started>,
+}
+
+/// К чему привязаны плашки с ценами, в пикселях экрана.
+enum Spot {
+    None,
+    /// Верхний левый угол сетки, сторона клетки и неузнанные клетки.
+    Ritual((f32, f32, f32), Vec<(usize, usize)>),
+    /// Место книги (x, y, ширина) и строки последнего снимка.
+    Book((f32, f32, f32), Vec<crate::scan::Found>),
 }
 
 /// Отдать Windows память, которая сейчас не нужна.
@@ -200,17 +229,20 @@ impl App {
         let text = if from_clipboard {
             input::clipboard(self.hwnd).ok_or_else(|| "Буфер обмена пуст".to_string())
         } else {
+            let mut at = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut at) };
             let book = self.over_book();
-            let t = input::copy_item(self.hwnd, if book { 250 } else { 450 });
-            if t.is_err() && book {
-                return self.list();
+            let t = input::copy_item(self.hwnd, if book { 250 } else { 600 });
+            match t {
+                Err(why) => return self.list(book, at, why),
+                t => t,
             }
-            t
         };
         #[cfg(feature = "demo")]
         let text = std::env::var("DEMO_ITEM").ok().and_then(|f| std::fs::read_to_string(f).ok()).ok_or(String::from("нет файла")).or(text);
         self.commit(false);
-        self.from_game = !from_clipboard;
+        self.from_game = !from_clipboard && is_game(unsafe { GetForegroundWindow() });
+        self.front |= self.from_game;
         let item = text.and_then(|t| parse::parse(self.pack, &t));
         let p = &mut self.panel;
         p.gen += 1;
@@ -227,6 +259,8 @@ impl App {
         p.note.clear();
         p.message = None;
         p.scan = None;
+        self.forget_ritual();
+        let p = &mut self.panel;
         p.state = State::Idle;
         match item {
             Err(e) => {
@@ -256,8 +290,8 @@ impl App {
         unsafe { GetCursorPos(&mut p) }.is_ok() && p.x >= b.left && p.x < b.right && p.y >= b.top && p.y < b.bottom
     }
 
-    /// Прочитать книгу. Одно нажатие — один снимок.
-    fn list(&mut self) {
+    /// Под курсором нет предмета: посмотреть, не открыт ли ритуал или книга. Одно нажатие — один снимок.
+    fn list(&mut self, book: bool, at: POINT, nothing: String) {
         self.commit(false);
         self.refresh_prices(false);
         // панель уже показывает книгу: её прокрутили, новые строки добавятся к старым
@@ -265,14 +299,64 @@ impl App {
             self.panel.scan = None;
         }
         self.panel.gen += 1;
-        self.from_game = true;
-        match ocr::capture(ocr::book(self.area().0)) {
-            Some(s) => ocr::start(self.hwnd, self.panel.gen, s, self.pack, self.market.clone()),
+        self.from_game = !self.game.is_invalid() && is_game(unsafe { GetForegroundWindow() });
+        self.front |= self.from_game;
+        let a = self.area().0;
+        let b = ocr::book(a);
+        let b = book.then_some(RECT { left: b.left - a.left, top: b.top - a.top, right: b.right - a.left, bottom: b.bottom - a.top });
+        // свои окна не должны попасть на снимок и закрыть награды
+        let ours = self.visible || !self.marks.is_empty();
+        self.unmark();
+        if ours {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            marks::settle();
+        }
+        let shot = ocr::capture(a);
+        if self.visible {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        }
+        match shot {
+            Some(s) => ocr::start(self.hwnd, self.panel.gen, s, ((at.x - a.left) as f32, (at.y - a.top) as f32), b, nothing, self.pack, self.market.clone()),
             None => self.listed(Err("Не удалось сделать снимок экрана.".into())),
         }
     }
 
+    /// Плашки по тому, что сейчас в списке.
+    fn tags(&self) -> Vec<tags::Tag> {
+        match &self.spot {
+            Spot::Ritual(at, strange) => tags::ritual(self.panel.ritual.as_deref().unwrap_or_default(), strange, &self.market, *at),
+            Spot::Book(at, rows) => {
+                let list = self.panel.scan.as_deref().unwrap_or_default();
+                tags::book(rows, &self.market, crate::scan::best(list).and_then(|i| list[i].total()), *at)
+            }
+            Spot::None => vec![],
+        }
+    }
+
+    fn mark(&mut self, spot: Spot) {
+        if !self.cfg.labels {
+            return;
+        }
+        let (side, font) = match &spot {
+            Spot::Ritual(at, _) => (marks::Side::Corner, at.2 * 0.2),
+            Spot::Book(at, _) => (marks::Side::Right, at.2 * 0.026),
+            Spot::None => return,
+        };
+        self.spot = spot;
+        let tags = self.tags();
+        log(&format!("плашек с ценой: {}", tags.len()));
+        self.marks.set(tags, side, font.round());
+        self.marks.appear(self.front || !self.from_game, self.hwnd);
+        self.redraw(); // значки валют могли понадобиться впервые
+    }
+
+    fn unmark(&mut self) {
+        self.spot = Spot::None;
+        self.marks.clear();
+    }
+
     fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>) {
+        self.forget_ritual();
         let old: Vec<_> = self.panel.scan.take().unwrap_or_default().into_iter().map(|x| x.found).collect();
         let p = &mut self.panel;
         p.item = None;
@@ -298,24 +382,88 @@ impl App {
                 vec![]
             }
         };
+        let rows = found.clone();
         p.scan = Some(crate::scan::price(&self.market, &crate::scan::merge(old, found)));
         self.panel.league = self.league();
         let fresh = !self.visible;
         self.show();
         if fresh {
-            // сразу справа от книги, чтобы не закрыть её строки
+            // справа от книги и от плашек с ценами её строк
             let a = self.area().0;
-            self.pos.0 = (ocr::book(a).right + (a.bottom - a.top) / 20).min(a.right - self.size.0).max(a.left);
+            self.pos.0 = (ocr::book(a).right + (a.bottom - a.top) / 13).min(a.right - self.size.0).max(a.left);
             self.redraw();
         }
+        let b = ocr::book(self.area().0);
+        self.mark(Spot::Book((b.left as f32, b.top as f32, (b.right - b.left) as f32), rows));
+    }
+
+    /// Нет ни предмета, ни списка: сказать об этом.
+    fn nothing(&mut self, why: String) {
+        let _ = self.listed(Err(why));
+        self.panel.scan = None;
+        self.redraw();
+    }
+
+    /// Награды ритуала узнаны по значкам. `at` — место сетки на снимке игры.
+    fn ritual(&mut self, seen: Vec<crate::icons::Seen>, at: RECT) {
+        let fresh = !self.visible;
+        let _ = self.listed(Ok(vec![]));
+        self.panel.message = seen.is_empty().then(|| "В окне «Дары» пусто.".into());
+        self.panel.scan = None;
+        self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
+        let strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| (s.col, s.row)).collect();
+        self.seen_items = seen;
+        self.ask_quotes();
+        let league = self.league();
+        let want = uniq::unknown(self.pack, &self.quotes, &league, &self.seen_items, net::now());
+        if !want.is_empty() {
+            self.tell(uniq::letter(&league, &[], &want));
+        }
+        self.panel.ritual = Some(self.rewards());
+        if fresh {
+            // справа от сетки, чтобы не закрыть награды
+            let a = self.area().0;
+            self.pos.0 = (a.left + at.right + (at.right - at.left) / 24).min(a.right - self.size.0).max(a.left);
+        }
+        self.redraw();
+        let a = self.area().0;
+        let cell = (at.right - at.left) as f32 / crate::icons::COLS as f32;
+        self.mark(Spot::Ritual(((a.left + at.left) as f32, (a.top + at.top) as f32, cell), strange));
+    }
+
+    /// Взять у сайта готовые цены уникальных вещей, не чаще раза в полчаса. Старые тем временем уже на экране.
+    fn ask_quotes(&mut self) {
+        let now = net::now();
+        if !self.quotes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_quotes) > 1800 {
+            self.asked_quotes = now;
+            self.quotes_due = self.net.price.send(PriceJob::Uniques { site: self.cfg.site.clone() }).is_ok();
+        }
+    }
+
+    fn rewards(&self) -> Vec<uniq::Reward> {
+        uniq::rewards(self.pack, &self.market, &self.quotes, &self.league(), &self.seen_items, net::now())
+    }
+
+    fn forget_ritual(&mut self) {
+        self.unmark();
+        self.panel.ritual = None;
+        self.seen_items.clear();
+    }
+
+    fn save_quotes(&self) {
+        let _ = std::fs::write(config::dir().join("uniques.cache"), self.quotes.save());
     }
 
     /// Пересчитать список с экрана по свежим курсам.
     fn reprice_list(&mut self) {
+        if self.panel.ritual.is_some() {
+            self.panel.ritual = Some(self.rewards());
+        }
         if let Some(s) = &self.panel.scan {
             let found: Vec<_> = s.iter().map(|x| x.found.clone()).collect();
             self.panel.scan = Some(crate::scan::price(&self.market, &found));
         }
+        self.marks.update(self.tags());
     }
 
     /// Окно игры, а если её нет, то монитор под курсором; второе — его масштаб.
@@ -360,10 +508,34 @@ impl App {
         if known.is_none() {
             self.panel.note = "изучаю рынок таких вещей…".into();
         }
+        // сначала готовый файл сайта, и только чего в нём нет, изучаем сами
+        if self.ask_affixes() {
+            return;
+        }
         let asked = self.learning.entry(class.into()).or_insert(0);
         if now.saturating_sub(*asked) > 180 {
             *asked = now;
             let _ = self.net.trade.send(TradeJob::Learn { league, class: class.into(), game: self.game_stamp, urgent: true });
+        }
+    }
+
+    /// Попросить у сайта готовую важность аффиксов, не чаще раза в полчаса. true — ответ ещё впереди.
+    fn ask_affixes(&mut self) -> bool {
+        let now = net::now();
+        if !self.affixes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_affixes) > 1800 {
+            self.asked_affixes = now;
+            self.affixes_due = self.net.price.send(PriceJob::Affixes { site: self.cfg.site.clone() }).is_ok();
+        }
+        self.affixes_due
+    }
+
+    /// Важность пересчитана: оценки показываем новые, а выбор строк и цену на экране не трогаем,
+    /// иначе она меняется сама собой.
+    fn reweigh(&mut self) {
+        let old = self.panel.plan.take();
+        self.replan();
+        if let (Some(p), Some(old)) = (&mut self.panel.plan, old) {
+            p.keep(&old);
         }
     }
 
@@ -474,7 +646,6 @@ impl App {
         }
         self.redraw();
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = KillTimer(Some(self.hwnd), T_REST);
             if self.panel.limit.is_some() {
                 SetTimer(Some(self.hwnd), T_LIMIT, 1000, None);
@@ -483,9 +654,111 @@ impl App {
             SetTimer(Some(self.hwnd), T_WATCH, 50, None);
             self.press = input::down(VK_LBUTTON);
             GetAsyncKeyState(VK_LBUTTON.0 as i32); // старые щелчки не считаем
+        }
+        self.raise();
+    }
+
+    /// Поверх всех окон, Esc закрывает.
+    fn raise(&mut self) {
+        self.behind = false;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if !self.esc {
                 self.esc = RegisterHotKey(Some(self.hwnd), HOT_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok();
             }
+        }
+    }
+
+    fn free_esc(&mut self) {
+        if self.esc {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOT_ESC);
+            }
+            self.esc = false;
+        }
+    }
+
+    /// Окно без булавки живёт вместе с игрой. Пока игрок в другом окне, оно стоит сразу над игрой:
+    /// что закрыло игру, закрыло и его, а видна игра — видно и его. Свернули игру — спряталось.
+    fn seat(&mut self) {
+        if !self.visible {
+            return;
+        }
+        // плашки без игры под ними ничего не значат
+        self.marks.appear(self.front || !self.from_game, self.hwnd);
+        if self.front || self.panel.pinned || !self.from_game {
+            if self.behind {
+                self.raise();
+            }
+            return;
+        }
+        unsafe {
+            if !IsWindow(Some(self.game)).as_bool() {
+                log("игра закрыта: окно закрыто вместе с ней");
+                return self.hide();
+            }
+            if !self.behind {
+                self.behind = true;
+                // клавиши нужны той программе, куда ушёл игрок
+                self.free_esc();
+                if self.panel.edit.is_some() {
+                    self.commit(false);
+                    self.redraw();
+                }
+            }
+            if IsIconic(self.game).as_bool() || !IsWindowVisible(self.game).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                return;
+            }
+            let above = GetWindow(self.game, GW_HWNDPREV).unwrap_or(HWND_TOP);
+            if above != self.hwnd || !IsWindowVisible(self.hwnd).as_bool() {
+                let mut how = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                if above == self.hwnd {
+                    how |= SWP_NOZORDER;
+                }
+                let _ = SetWindowPos(self.hwnd, Some(above), 0, 0, 0, 0, how);
+            }
+        }
+    }
+
+    fn over_panel(&self, p: POINT) -> bool {
+        let (x, y) = (p.x - self.pos.0, p.y - self.pos.1);
+        x >= 0 && y >= 0 && x < self.size.0 && y < self.size.1
+    }
+
+    /// Щелчок с прошлой проверки. Без булавки окно закрывает только щелчок по самой игре,
+    /// и только если игрок уже был в ней: щелчок, которым в игру вернулись, не считается.
+    fn watch(&mut self) {
+        // событие Windows о смене окна может опоздать или потеряться, а щелчок судим по тому, что впереди сейчас
+        if unsafe { GetForegroundWindow() } != self.seen {
+            self.foreground();
+        }
+        // младший бит: было нажатие с прошлой проверки, иначе быстрый щелчок потеряется
+        let raw = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16;
+        let fresh = raw & 0x8001 != 0 && !self.press;
+        self.press = raw & 0x8000 != 0;
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        // клавиша или щелчок мимо панели: награду могли забрать, а окно закрыть
+        let past = !self.over_panel(p);
+        if self.marks.check(p) || fresh && past {
+            self.unmark();
+        }
+        self.marks.appear(self.front || !self.from_game, self.hwnd);
+        if !fresh || self.panel.pinned {
+            return;
+        }
+        let under = unsafe { GetAncestor(WindowFromPoint(p), GA_ROOT) };
+        if !past && (!self.behind || under == self.hwnd) {
+            return;
+        }
+        // вызвано не из игры (предмет из буфера): жить не с кем, закрывает любой щелчок мимо
+        if !self.from_game || (self.front && under == self.game) {
+            return self.hide();
+        }
+        if self.panel.edit.is_some() {
+            self.commit(false);
+            self.redraw();
         }
     }
 
@@ -494,18 +767,17 @@ impl App {
             return;
         }
         self.visible = false;
+        self.behind = false;
         self.commit(false);
         self.panel.gen += 1;
         self.panel.state = State::Idle;
+        self.forget_ritual();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), T_FADE);
             let _ = KillTimer(Some(self.hwnd), T_WATCH);
-            if self.esc {
-                let _ = UnregisterHotKey(Some(self.hwnd), HOT_ESC);
-                self.esc = false;
-            }
         }
+        self.free_esc();
         unsafe { SetTimer(Some(self.hwnd), T_REST, REST_MS, None) };
     }
 
@@ -549,7 +821,10 @@ impl App {
         match a {
             Act::None | Act::Drag => {}
             Act::Close => return self.hide(),
-            Act::Pin => self.panel.pinned = !self.panel.pinned,
+            Act::Pin => {
+                self.panel.pinned = !self.panel.pinned;
+                self.seat();
+            }
             Act::League => return self.menu(true),
             Act::Gear => return self.menu(false),
             Act::Row(i) => {
@@ -713,6 +988,28 @@ impl App {
             l.ex = self.market.to_ex(self.pack, l.amount, &l.currency);
         }
         self.panel.done(f);
+        self.share();
+    }
+
+    /// Проверили уникальную вещь — её цена пригодится всем в списке ритуала.
+    fn share(&mut self) {
+        let p = &self.panel;
+        // условия уже поменяли: цена на экране не от них
+        if p.dirty {
+            return;
+        }
+        let (Some(plan), Some(item), State::Done(f, _)) = (&p.plan, &p.item, &p.state) else { return };
+        let Some(s) = uniq::sight(plan, item, &p.shop, f) else { return };
+        let league = self.league();
+        self.quotes.learn(&league, &s, net::now());
+        self.save_quotes();
+        self.tell(uniq::letter(&league, &[s], &[]));
+    }
+
+    fn tell(&mut self, letter: String) {
+        if self.cfg.share && !self.cfg.site.is_empty() && self.told.insert(letter.clone()) {
+            let _ = self.net.price.send(PriceJob::Tell { site: self.cfg.site.clone(), letter });
+        }
     }
 
     /// Ещё один класс полного обхода закончен: изучен или пропущен.
@@ -766,7 +1063,7 @@ impl App {
                     self.panel.state = State::Fail(format!("Не удалось загрузить цены биржи: {e}"));
                 }
             }
-            Reply::Icons => {}
+            Reply::Icons => self.marks.draw(),
             Reply::Update(n) => return self.news(n),
             Reply::Leagues(l) => {
                 if !l.is_empty() {
@@ -801,13 +1098,25 @@ impl App {
                 if ours {
                     self.swept(true);
                 }
-                // Новые оценки показываем, а выбор строк и цену на экране не трогаем: иначе она меняется сама собой.
                 if here && self.visible && !matches!(self.panel.state, State::Exchange(_)) {
-                    let old = self.panel.plan.take();
-                    self.replan();
-                    if let (Some(p), Some(old)) = (&mut self.panel.plan, old) {
-                        p.keep(&old);
+                    self.reweigh();
+                }
+            }
+            Reply::Affixes(s) => {
+                self.affixes_due = false;
+                match s {
+                    Some(s) => {
+                        let (all, taken) = (s.list.len(), self.store.merge(s, net::now()));
+                        log(&format!("важность с сайта: классов {all}, взято {taken}"));
+                        if taken > 0 {
+                            let _ = std::fs::write(config::dir().join("market.cache"), self.store.save());
+                        }
                     }
+                    None => log("важность с сайта: файла нет, изучаю рынок сам"),
+                }
+                // предмет на экране ждал этого файла: оценить по нему или начать изучать самим
+                if self.visible && self.panel.item.is_some() && !matches!(self.panel.state, State::Exchange(_)) {
+                    self.reweigh();
                 }
             }
             Reply::Scan(gen, r) => {
@@ -815,6 +1124,30 @@ impl App {
                     self.listed(r);
                 }
                 return;
+            }
+            Reply::Nothing(gen, why) => {
+                if gen == self.panel.gen {
+                    self.nothing(why);
+                }
+                return;
+            }
+            Reply::Ritual(gen, seen, at) => {
+                if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
+                    self.ritual(seen, at);
+                }
+                return;
+            }
+            Reply::Quotes(q) => {
+                self.quotes_due = false;
+                match q {
+                    Some(q) => {
+                        log(&format!("цены уникальных вещей с сайта: {}", q.len()));
+                        self.quotes.merge(q, net::now());
+                        self.save_quotes();
+                    }
+                    None => log("цены уникальных вещей: сайт молчит, остаются прежние"),
+                }
+                self.reprice_list();
             }
             Reply::Search(gen, Err(Trouble::Limit(t))) => {
                 self.panel.limit = Some(t);
@@ -849,6 +1182,7 @@ impl App {
         if f.is_invalid() {
             return; // фокус как раз переходит, решим по следующему событию
         }
+        self.seen = f;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(f, Some(&mut pid)) };
         let mine = pid == unsafe { GetCurrentProcessId() };
@@ -877,25 +1211,16 @@ impl App {
         }
         if is_game(f) {
             self.from_game = true; // окно на экране вместе с игрой: дальше оно живёт только с ней
-        } else if !mine && self.visible && self.from_game && !self.panel.pinned {
-            // без булавки окно не переживает уход из игры, что бы ни стояло в only_in_game
-            // передний план на миг бывает и у чужих окон: закрываем, если игра не вернулась за треть секунды
-            match self.away {
-                Some(t) if t.elapsed().as_millis() >= 300 => {
-                    log("игра не впереди: окно без булавки закрыто");
-                    self.hide();
-                    self.away = None;
-                }
-                Some(_) => {}
-                None => {
-                    self.away = Some(std::time::Instant::now());
-                    unsafe { SetTimer(Some(self.hwnd), T_AWAY, 350, None) };
-                }
+            if !self.front {
+                self.front = true;
+                // щелчок, которым вернулись в игру, окно не закрывает
+                self.press = input::down(VK_LBUTTON);
+                unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
             }
+        } else if !mine {
+            self.front = false;
         }
-        if is_game(f) || mine {
-            self.away = None;
-        }
+        self.seat();
     }
 
     fn reload(&mut self) {
@@ -1000,6 +1325,9 @@ impl App {
                 6 => {
                     let now = net::now();
                     let need: Vec<&str> = ALL.iter().copied().filter(|c| !self.store.get(&cur, c).is_some_and(|c| c.fresh(now, self.game_stamp))).collect();
+                    if need.is_empty() {
+                        return self.balloon("Рынок изучен", "Важность аффиксов уже свежая для всех классов предметов.");
+                    }
                     self.sweep = need.len();
                     self.sweep_missed = false;
                     for c in need {
@@ -1107,7 +1435,7 @@ fn autostart(set: Option<bool>) -> bool {
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
-    if let Ok(h) = FindWindowW(w!("WraeScopePanel"), None) {
+    if let Ok(h) = FindWindowW(CLASS, None) {
         let _ = PostMessageW(Some(h), WM_FOREGROUND, WPARAM(0), LPARAM(0));
     }
 }
@@ -1137,12 +1465,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
         WM_FOREGROUND => app.foreground(),
+        // книгу прокрутили: строки уехали от своих плашек
+        WM_INPUT => {
+            if marks::wheel(lp) && app.over_book() {
+                app.unmark();
+            }
+            return DefWindowProcW(h, m, wp, lp);
+        }
         // запасной способ заметить игру, если событие Windows потерялось
         WM_TIMER if wp.0 == T_GAME => app.foreground(),
-        WM_TIMER if wp.0 == T_AWAY => {
-            let _ = KillTimer(Some(h), T_AWAY);
-            app.foreground();
-        }
         WM_TIMER if wp.0 == T_BUSY => app.tick(),
         WM_TIMER if wp.0 == T_UPDATE => {
             let _ = KillTimer(Some(h), T_UPDATE);
@@ -1237,22 +1568,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let _ = c.present(h, app.pos.0, app.pos.1, app.alpha as u8);
             }
         }
-        WM_TIMER if wp.0 == T_WATCH => {
-            // нажали мимо панели: убрать её
-            // младший бит: было нажатие с прошлой проверки, иначе быстрый щелчок потеряется
-            let raw = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16;
-            let d = raw & 0x8000 != 0;
-            if raw & 0x8001 != 0 && !app.press && !app.panel.pinned {
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
-                let (x, y) = (p.x - app.pos.0, p.y - app.pos.1);
-                if x < 0 || y < 0 || x >= app.size.0 || y >= app.size.1 {
-                    app.commit(false);
-                    app.hide();
-                }
-            }
-            app.press = d;
-        }
+        WM_TIMER if wp.0 == T_WATCH => app.watch(),
         WM_DESTROY => {
             app.tray(NIM_DELETE, None);
             PostQuitMessage(0);
@@ -1293,7 +1609,7 @@ pub fn run() {
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(None).unwrap_or_default();
-        let class = w!("WraeScopePanel");
+        let class = CLASS;
         RegisterClassExW(&WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(proc), hInstance: inst.into(), hIcon: icon(), lpszClassName: class, ..Default::default() });
         let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!("WraeScope"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst.into()), None) else {
             return;
@@ -1314,11 +1630,20 @@ pub fn run() {
             net: net::start(hwnd, pack),
             store: Store::load(&std::fs::read_to_string(config::dir().join("market.cache")).unwrap_or_default()),
             learning: HashMap::new(),
+            asked_affixes: 0,
+            affixes_due: false,
+            quotes: uniq::Quotes::load(&std::fs::read_to_string(config::dir().join("uniques.cache")).unwrap_or_default()),
+            asked_quotes: 0,
+            quotes_due: false,
+            told: Default::default(),
+            seen_items: vec![],
             picks: eval::Picks::default(),
             sweep: 0,
             sweep_missed: false,
             how: How::Auto,
-            away: None,
+            front: false,
+            seen: HWND::default(),
+            behind: false,
             game: HWND::default(),
             game_stamp: 0,
             busy: 0,
@@ -1334,6 +1659,8 @@ pub fn run() {
             tracking: false,
             warned: false,
             from_game: false,
+            marks: marks::Marks::new(),
+            spot: Spot::None,
             release: None,
             next: None,
         }));
@@ -1344,8 +1671,10 @@ pub fn run() {
         a.reload();
         if !site.is_empty() {
             let _ = a.net.price.send(PriceJob::Leagues { site });
+            a.ask_affixes();
+            a.ask_quotes();
         }
-        a.balloon(if updated { concat!("WraeScope обновлён до ", env!("CARGO_PKG_VERSION")) } else { "WraeScope запущен" }, &format!("Наведи курсор на предмет или книгу экспедиции в игре и нажми {}.", a.cfg.hotkey));
+        a.balloon(if updated { concat!("WraeScope обновлён до ", env!("CARGO_PKG_VERSION")) } else { "WraeScope запущен" }, &format!("Наведи курсор на предмет, книгу экспедиции или пустую клетку ритуала и нажми {}.", a.cfg.hotkey));
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetTimer(Some(hwnd), T_GAME, 1000, None);
         SetTimer(Some(hwnd), T_UPDATE, 3000, None);
@@ -1354,7 +1683,9 @@ pub fn run() {
         #[cfg(feature = "demo")]
         if let Ok(l) = std::env::var("DEMO_LIST") {
             if l == "1" {
-                a.list();
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                a.list(true, at, "Под курсором ничего нет.".into());
             } else {
                 a.listed(Ok(demo::rewards(pack, &a.market, &l)));
             }

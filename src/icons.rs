@@ -1,0 +1,556 @@
+//! Награды ритуала: окно «Дары» показывает одни значки, поэтому вещи узнаём по рисунку.
+//! Здесь только разбор снимка; сам снимок делает `win/ocr.rs`. Образцы лежат в data/ritual.bin,
+//! их собирает tools/build_icons.py.
+//!
+//! Когда дани не хватает, игра рисует значки серыми, поэтому рисунок сравнивается по яркости, а цвет
+//! помогает только там, где он есть. Похожие значки не угадываем: показываем все подходящие названия.
+
+static PACKED: &[u8] = include_bytes!("../data/ritual.bin");
+
+pub const COLS: usize = 12;
+pub const ROWS: usize = 10;
+/// Сторона клетки и верх сетки в долях высоты окна игры.
+const PITCH: f32 = 0.048_813;
+const TOP: f32 = 0.246_8;
+/// Насколько верх сетки может отличаться от расчётного, в клетках. Больше нельзя: сетка тайника
+/// такая же, но сдвинута на две трети клетки.
+const DRIFT: f32 = 0.15;
+/// Слабее этого сходства вещь считается незнакомой.
+const SURE: f32 = 0.68;
+/// Насколько второй значок должен быть хуже первого, чтобы первый считался единственным.
+const NEAR: f32 = 0.07;
+/// Больше стольких одинаковых названий — это уже не ответ.
+const MANY: usize = 6;
+/// Предзнаменования почти на одно лицо: к лучшему добавляем те, что похожи на него сами по себе.
+const TWIN: f32 = 0.84;
+/// Во сколько раз второй из таких близнецов должен расходиться со снимком сильнее первого.
+const CLEAR: f32 = 1.25;
+/// Гнездо для рун рисуется поверх вещи: радиус круга в клетках.
+const SOCKET: f32 = 0.42;
+/// Оттенок слабее этого — значок серый.
+const GREY: f32 = 0.2;
+
+/// По одной верхней части узнаём строже.
+const SURE_TOP: f32 = 0.8;
+/// Доля высоты значка, которую не закрывает чужая цена.
+const PLATE: f32 = 0.62;
+
+struct Icon {
+    en: String,
+    w: usize,
+    h: usize,
+    /// Точек на клетку: у мелких вещей больше.
+    n: usize,
+    /// Яркость и непрозрачность, 0..1.
+    lum: Vec<f32>,
+    mask: Vec<f32>,
+    /// Оттенок: насколько красный, зелёный и синий отличаются от яркости.
+    tint: [f32; 3],
+    /// Цвет каждой точки (красный и синий минус яркость), только у вещей в одну клетку:
+    /// предзнаменования различаются искрами.
+    hue: Vec<[f32; 2]>,
+}
+
+pub struct Icons {
+    list: Vec<Icon>,
+}
+
+/// Снимок, BGRA подряд.
+pub struct Frame<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub px: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grid {
+    pub x: f32,
+    pub y: f32,
+    pub cell: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen {
+    pub col: usize,
+    pub row: usize,
+    /// Сколько клеток занимает.
+    pub w: usize,
+    pub h: usize,
+    /// Английские названия. Несколько — значки неотличимы; пусто — вещь незнакома.
+    pub names: Vec<String>,
+}
+
+impl Seen {
+    /// Место в сетке: столбец буквой, строка числом.
+    pub fn place(&self) -> String {
+        format!("{}{}", (b'A' + self.col as u8) as char, self.row + 1)
+    }
+}
+
+/// Суммы по прямоугольникам: среднее любой области за четыре обращения.
+struct Sums {
+    w: usize,
+    v: Vec<u32>,
+}
+
+impl Sums {
+    fn new(f: &Frame) -> Sums {
+        let w = f.w + 1;
+        let mut v = vec![0u32; w * (f.h + 1)];
+        for y in 0..f.h {
+            let mut row = 0u32;
+            for x in 0..f.w {
+                row = row.wrapping_add(light(&f.px[(y * f.w + x) * 4..][..4]));
+                // на очень больших экранах сумма переполняется, но разности остаются верными
+                v[(y + 1) * w + x + 1] = v[y * w + x + 1].wrapping_add(row);
+            }
+        }
+        Sums { w, v }
+    }
+
+    /// Среднее по прямоугольнику с дробными краями, края округляются до пикселя.
+    fn mean(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+        let h = self.v.len() / self.w - 1;
+        let fit = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
+        let (a, b) = (fit(x0, self.w - 2), fit(y0, h - 1));
+        let (c, d) = (fit(x1, self.w - 1).max(a + 1), fit(y1, h).max(b + 1));
+        let at = |x: usize, y: usize| self.v[y * self.w + x];
+        at(c, d).wrapping_add(at(a, b)).wrapping_sub(at(a, d)).wrapping_sub(at(c, b)) as f32 / ((c - a) * (d - b)) as f32
+    }
+
+    /// То же, но дробные края учитываются точно: для мелких значков пиксель уже много значит.
+    fn exact(&self, x0: f32, y0: f32, side: f32) -> f32 {
+        let h = self.v.len() / self.w - 1;
+        let origin = ((x0.max(0.0) as usize).min(self.w - 1), (y0.max(0.0) as usize).min(h));
+        let at = |i: usize, j: usize| self.v[j * self.w + i];
+        // сумма от угла рядом с областью: числа небольшие, и точности f32 хватает
+        let near = |i: usize, j: usize| at(i, j).wrapping_add(at(origin.0, origin.1)).wrapping_sub(at(origin.0, j)).wrapping_sub(at(i, origin.1)) as f32;
+        let sum = |x: f32, y: f32| {
+            let (x, y) = (x.clamp(origin.0 as f32, self.w as f32 - 1.0), y.clamp(origin.1 as f32, h as f32));
+            let (i, j) = ((x as usize).min(self.w - 2), (y as usize).min(h - 1));
+            let (u, w) = (x - i as f32, y - j as f32);
+            // угол может оказаться на самом краю снимка, тогда области справа от него нет
+            if i < origin.0 || j < origin.1 {
+                return 0.0;
+            }
+            (near(i, j) * (1.0 - u) + near(i + 1, j) * u) * (1.0 - w) + (near(i, j + 1) * (1.0 - u) + near(i + 1, j + 1) * u) * w
+        };
+        let (x1, y1) = (x0 + side, y0 + side);
+        (sum(x1, y1) + sum(x0, y0) - sum(x0, y1) - sum(x1, y0)) / (side * side)
+    }
+}
+
+fn light(p: &[u8]) -> u32 {
+    (11 * p[0] as u32 + 59 * p[1] as u32 + 30 * p[2] as u32 + 50) / 100
+}
+
+/// Найти сетку даров. Высота окна задаёт размер клетки, а по ширине место зависит от открытых панелей,
+/// поэтому ищем его по тонким линиям между клетками.
+fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
+    let cell = f.h as f32 * PITCH;
+    let y0 = f.h as f32 * TOP;
+    if cell < 20.0 || f.w as f32 <= cell * COLS as f32 {
+        return None;
+    }
+    let (gap, inset) = ((cell * 0.08).max(3.0), cell * 0.15);
+    let bright = |a: f32, side: f32| a - side > 4.0 && a > side * 1.25;
+    // линия толщиной в пиксель видна между клетками: ярче того, что рядом с обеих сторон
+    let upright = |x: f32, y: f32| {
+        let m = |x: f32| lum.mean(x, y + inset, x + 1.0, y + cell - inset);
+        bright(m(x), m(x - gap).max(m(x + gap)))
+    };
+    let flat = |x: f32, y: f32| {
+        let m = |y: f32| lum.mean(x + inset, y, x + cell - inset, y + 1.0);
+        bright(m(y), m(y - gap).max(m(y + gap)))
+    };
+    let near = |test: &dyn Fn(f32) -> bool, at: f32| test(at) || test(at - 1.0) || test(at + 1.0);
+    let mut best = (0usize, 0f32);
+    for x in 1..(f.w as f32 - cell * COLS as f32) as usize {
+        let x = x as f32;
+        let n = (0..=COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| upright(x + (c as f32 * cell).round(), y0 + r as f32 * cell)).count();
+        if n > best.0 {
+            best = (n, x);
+        }
+    }
+    let span = (cell * DRIFT) as i32;
+    let place = |x: f32| {
+        let across = |y: f32, r: f32| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r * cell)).count();
+        let (rows, y) = (-span..=span).map(|d| y0 + d as f32).map(|y| ((0..=ROWS).map(|r| across(y, r as f32)).sum::<usize>(), y)).max_by_key(|v| (v.0, -((v.1 - y0).abs() as i32)))?;
+        let columns = (0..=COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| near(&|x| upright(x, y + r as f32 * cell), x + c as f32 * cell)).count();
+        Some((x, y, columns, rows, across(y, -1.0).max(across(y, ROWS as f32 + 1.0))))
+    };
+    // под вещами линии почти не видны, и первый поиск мог ошибиться на целую клетку;
+    // зато у занятых клеток цветной фон, а рамка вокруг сетки такого не даёт
+    let filled = |x: f32, y: f32| (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| matches!(backdrop(f, &Grid { x, y, cell }, c, r), [b, g, r] if b > 2 * g.max(r) || r > 3 * g.max(b))).count();
+    let (x, y, columns, rows, outside) = (-4..=4)
+        .map(|k| best.1 + (k as f32 * cell).round())
+        .filter(|x| *x >= 1.0 && x + cell * COLS as f32 <= f.w as f32)
+        .filter_map(place)
+        .max_by_key(|v| v.2 + v.3 + 3 * filled(v.0, v.1))?;
+    // Сумка персонажа — такая же сетка в 12 столбцов, только рядов пять, и на высоких экранах она попадает
+    // ровно в нижнюю половину. У даров линии есть и сверху, и снизу.
+    let half = |from: usize| (from..from + ROWS / 2).map(|r| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r as f32 * cell)).count()).sum::<usize>();
+    let whole = half(0).min(half(ROWS / 2 + 1)) * 5 >= COLS * ROWS / 2;
+    // Часть линий закрыта вещами. Ниже и выше даров клеток нет, а в тайнике они продолжаются.
+    let enough = columns * 4 >= (COLS + 1) * ROWS && rows * 4 >= (ROWS + 1) * COLS;
+    (enough && whole && outside < COLS / 2).then_some(Grid { x, y, cell })
+}
+
+/// Кусок снимка, приведённый к размеру образца.
+fn patch(s: &Sums, g: &Grid, col: usize, row: usize, w: usize, h: usize, n: usize, shift: (f32, f32)) -> Vec<f32> {
+    let step = g.cell / n as f32;
+    let (x0, y0) = (g.x + (col as f32 + shift.0) * g.cell, g.y + (row as f32 + shift.1) * g.cell);
+    (0..w * n * h * n)
+        .map(|i| {
+            let (x, y) = (x0 + (i % (w * n)) as f32 * step, y0 + (i / (w * n)) as f32 * step);
+            s.exact(x, y, step)
+        })
+        .collect()
+}
+
+/// Сходство рисунков от -1 до 1. Общая яркость и контраст значения не имеют.
+fn alike(a: &[f32], b: impl Fn(usize) -> f32, weight: impl Fn(usize) -> f32) -> f32 {
+    let (mut s, mut sa, mut sb, mut saa, mut sbb, mut sab) = (1e-6, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (i, a) in a.iter().enumerate() {
+        let (w, b) = (weight(i), b(i));
+        s += w;
+        sa += w * a;
+        sb += w * b;
+        saa += w * a * a;
+        sbb += w * b * b;
+        sab += w * a * b;
+    }
+    let (va, vb) = (saa - sa * sa / s, sbb - sb * sb / s);
+    if va <= 1e-3 || vb <= 1e-6 { 0.0 } else { (sab - sa * sb / s) / (va * vb).sqrt() }
+}
+
+impl Icon {
+    /// Половина оценки за рисунок внутри вещи, половина за её очертания.
+    fn score(&self, p: &[f32], seen: &[f32]) -> f32 {
+        let inside = alike(p, |i| self.lum[i], |i| self.mask[i] * seen[i]);
+        let whole = alike(p, |i| self.lum[i] * self.mask[i], |i| seen[i]);
+        (inside + whole) / 2.0
+    }
+
+    /// Цвет точки: красный, зелёный, синий.
+    fn rgb(&self, i: usize) -> [f32; 3] {
+        let (l, [r, b]) = (self.lum[i], self.hue[i]);
+        [l + r, l - (0.3 * r + 0.11 * b) / 0.59, l + b]
+    }
+}
+
+/// Какие точки вещи не закрыты гнёздами: без гнёзд, с одним посередине, с двумя друг под другом.
+fn covers(w: usize, h: usize, n: usize) -> Vec<Vec<f32>> {
+    let kinds: &[&[f32]] = match h {
+        1 => &[&[]],
+        2 => &[&[], &[0.0]],
+        _ => &[&[], &[0.0], &[-0.5, 0.5]],
+    };
+    let open = |i: usize, at: &[f32]| {
+        let (x, y) = (((i % (w * n)) as f32 + 0.5) / n as f32 - w as f32 / 2.0, ((i / (w * n)) as f32 + 0.5) / n as f32 - h as f32 / 2.0);
+        at.iter().all(|c| x * x + (y - c) * (y - c) > SOCKET * SOCKET)
+    };
+    kinds.iter().map(|at| (0..w * n * h * n).map(|i| open(i, at) as u8 as f32).collect()).collect()
+}
+
+/// Что под курсором в окне даров.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Under {
+    /// Вещь: показывать надо только её.
+    Item,
+    /// Пустая клетка или рамка окна.
+    Window,
+    /// Курсор вообще не на этом окне.
+    Away,
+}
+
+/// `x`, `y` — место курсора на снимке.
+pub fn under(f: &Frame, g: &Grid, x: f32, y: f32) -> Under {
+    let (c, r) = ((x - g.x) / g.cell, (y - g.y) / g.cell);
+    let (cols, rows) = (COLS as f32, ROWS as f32);
+    if (0.0..cols).contains(&c) && (0.0..rows).contains(&r) {
+        return if taken(f, g, c as usize, r as usize) { Under::Item } else { Under::Window };
+    }
+    // сверху заголовок и дань, снизу кнопка
+    if (-1.0..cols + 1.0).contains(&c) && (-4.0..rows + 3.0).contains(&r) { Under::Window } else { Under::Away }
+}
+
+impl Icons {
+    pub fn load() -> Icons {
+        let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(PACKED, 16 << 20).expect("ritual");
+        let mut p = &raw[..];
+        let mut list = vec![];
+        while p.len() > 7 {
+            let (w, h, n) = (p[0] as usize, p[1] as usize, p[2] as usize);
+            let tint = [3, 4, 5].map(|i| (p[i] as f32 - 128.0) / 64.0);
+            let len = p[6] as usize;
+            let en = String::from_utf8_lossy(&p[7..7 + len]).into_owned();
+            let size = w * h * n * n;
+            let body = &p[7 + len..][..size];
+            p = &p[7 + len + size..];
+            let mut hue = vec![];
+            if w * h == 1 {
+                hue = p[..size].iter().map(|b| [(b >> 4) as f32, (b & 15) as f32].map(|v| (v - 8.0) / 10.0)).collect();
+                p = &p[size..];
+            }
+            list.push(Icon { en, w, h, n, hue, lum: body.iter().map(|b| (b >> 3) as f32 / 31.0).collect(), mask: body.iter().map(|b| (b & 7) as f32 / 7.0).collect(), tint });
+        }
+        Icons { list }
+    }
+
+    /// Все названия, для которых есть образец.
+    #[cfg(test)]
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.list.iter().map(|i| i.en.as_str())
+    }
+
+    /// Образец для рисования проверочной картинки: размер и точка (яркость, непрозрачность, оттенок) по долям 0..1.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn sample(&self, name: &str) -> Option<(usize, usize, impl Fn(f32, f32) -> (f32, f32, [f32; 3]) + '_)> {
+        let i = self.list.iter().find(|i| i.en == name)?;
+        let (w, h) = (i.w * i.n, i.h * i.n);
+        Some((i.w, i.h, move |x: f32, y: f32| {
+            let k = ((y * h as f32) as usize).min(h - 1) * w + ((x * w as f32) as usize).min(w - 1);
+            (i.lum[k], i.mask[k], i.tint)
+        }))
+    }
+
+    /// Прочитать окно даров. None — на снимке его нет.
+    pub fn read(&self, f: &Frame) -> Option<(Grid, Vec<Seen>)> {
+        if f.w < 200 || f.h < 200 || f.px.len() < f.w * f.h * 4 {
+            return None;
+        }
+        let lum = Sums::new(f);
+        let g = grid(f, &lum)?;
+        let mut free = [[false; ROWS]; COLS];
+        for (c, col) in free.iter_mut().enumerate() {
+            for (r, cell) in col.iter_mut().enumerate() {
+                *cell = taken(f, &g, c, r);
+            }
+        }
+        let fits = |free: &[[bool; ROWS]; COLS], c: usize, r: usize, w: usize, h: usize| c + w <= COLS && r + h <= ROWS && (c..c + w).all(|x| (r..r + h).all(|y| free[x][y]));
+        let mut sizes: Vec<(usize, usize)> = self.list.iter().map(|i| (i.w, i.h)).collect();
+        sizes.sort();
+        sizes.dedup();
+        let mut hits: Vec<(f32, usize, usize, usize, usize, Vec<usize>)> = vec![];
+        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
+            for &(w, h) in sizes.iter().filter(|s| fits(&free, c, r, s.0, s.1)) {
+                if let Some((score, who)) = self.best(&lum, &g, c, r, w, h, false) {
+                    hits.push((score, c, r, w, h, who));
+                }
+            }
+        }
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out = vec![];
+        for (_, c, r, w, h, who) in hits {
+            if !fits(&free, c, r, w, h) {
+                continue;
+            }
+            (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
+            let mut who = if w * h == 1 { self.by_sparks(f, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
+            if who.len() > MANY {
+                who.clear();
+            }
+            out.push(Seen { col: c, row: r, w, h, names: who.iter().map(|&i| self.list[i].en.clone()).collect() });
+        }
+        // другой оверлей мог закрыть низ значка своей ценой: смотрим на верх, но верим только одному названию
+        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
+            if !free[c][r] {
+                continue;
+            }
+            if let Some((_, who)) = self.best(&lum, &g, c, r, 1, 1, true).filter(|x| x.1.len() == 1) {
+                free[c][r] = false;
+                out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![self.list[who[0]].en.clone()] });
+            }
+        }
+        // занятые клетки, которые остались: соседние считаем одной незнакомой вещью
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                if free[c][r] {
+                    let mut todo = vec![(c, r)];
+                    while let Some((x, y)) = todo.pop() {
+                        if x < COLS && y < ROWS && std::mem::take(&mut free[x][y]) {
+                            todo.extend([(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]);
+                        }
+                    }
+                    out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![] });
+                }
+            }
+        }
+        out.sort_by_key(|s| (s.row, s.col));
+        Some((g, out))
+    }
+
+    /// Самый похожий значок такого размера и все, кто от него почти не отличается.
+    #[allow(clippy::too_many_arguments)]
+    fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize, hidden: bool) -> Option<(f32, Vec<usize>)> {
+        let n = self.list.iter().find(|i| (i.w, i.h) == (w, h))?.n;
+        let covers = if hidden { vec![(0..w * n * h * n).map(|i| ((i / (w * n)) as f32 <= (h * n) as f32 * PLATE) as u8 as f32).collect()] } else { covers(w, h, n) };
+        let score = |i: &Icon, p: &[f32]| covers.iter().map(|seen| i.score(p, seen)).fold(-1.0, f32::max);
+        let p = patch(lum, g, c, r, w, h, n, (0.0, 0.0));
+        let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (score(i, &p), k)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.truncate(12);
+        if v.first().is_none_or(|x| x.0 < SURE - 0.3) {
+            return None;
+        }
+        // место в клетке бывает сдвинуто на пиксель-другой
+        for (dx, dy) in shifts() {
+            let p = patch(lum, g, c, r, w, h, n, (dx, dy));
+            v.iter_mut().for_each(|x| x.0 = x.0.max(score(&self.list[x.1], &p)));
+        }
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let top = v[0].0;
+        let first = &self.list[v[0].1];
+        let drawn: Vec<f32> = first.lum.iter().zip(&first.mask).map(|(l, m)| l * m).collect();
+        let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &covers[0]) > TWIN;
+        let who: Vec<usize> = v.iter().filter(|x| x.0 > top - NEAR || x.0 > top - 0.2 && twin(&self.list[x.1])).map(|x| x.1).collect();
+        (top >= if hidden { SURE_TOP } else { SURE }).then_some((top, who))
+    }
+
+    /// Близнецы в одну клетку отличаются только искрами. Рисуем каждый так, как его нарисовала бы игра, цветным и серым,
+    /// и сравниваем со снимком там, где близнецы расходятся.
+    fn by_sparks(&self, f: &Frame, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
+        if who.len() < 2 {
+            return who;
+        }
+        let n = self.list[who[0]].n;
+        let [b, gr, re] = backdrop(f, g, c, r).map(|v| v as f32 / 255.0);
+        let draw = |k: usize, grey: bool| -> Vec<[f32; 3]> {
+            let i = &self.list[k];
+            (0..n * n).map(|p| {
+                let (c, m) = (if grey { [i.lum[p]; 3] } else { i.rgb(p) }, i.mask[p]);
+                [c[0] * m + re * (1.0 - m), c[1] * m + gr * (1.0 - m), c[2] * m + b * (1.0 - m)]
+            }).collect()
+        };
+        let shots: Vec<Vec<[f32; 3]>> = shifts().map(|s| colours(f, g, c, r, n, s)).collect();
+        let mut miss = vec![f32::MAX; who.len()];
+        for grey in [false, true] {
+            let looks: Vec<_> = who.iter().map(|&k| draw(k, grey)).collect();
+            let weight: Vec<f32> = (0..n * n)
+                .map(|p| {
+                    // в левом верхнем углу игра пишет количество
+                    if p % n * 10 < n * 3 && p / n * 10 < n * 4 {
+                        return 0.0;
+                    }
+                    (0..3).map(|ch| looks.iter().map(|l| l[p][ch]).fold(0.0, f32::max) - looks.iter().map(|l| l[p][ch]).fold(1.0, f32::min)).sum()
+                })
+                .collect();
+            for (look, miss) in looks.iter().zip(&mut miss) {
+                for shot in &shots {
+                    let (mut ab, mut aa, mut bb) = (0.0, 1e-6, 1e-6);
+                    for ((l, s), w) in look.iter().zip(shot).zip(&weight) {
+                        for ch in 0..3 {
+                            ab += w * l[ch] * s[ch];
+                            aa += w * l[ch] * l[ch];
+                            bb += w * s[ch] * s[ch];
+                        }
+                    }
+                    *miss = miss.min(1.0 - ab * ab / (aa * bb)); // общая яркость значения не имеет
+                }
+            }
+        }
+        let best = miss.iter().copied().fold(f32::MAX, f32::min);
+        let mut out: Vec<(f32, usize)> = miss.into_iter().zip(who).filter(|x| x.0 <= best * CLEAR).collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.into_iter().map(|x| x.1).collect()
+    }
+
+    /// Одинаковые рисунки разного цвета: если значок не серый, выбрать по оттенку.
+    fn by_colour(&self, f: &Frame, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
+        if who.len() < 2 {
+            return who;
+        }
+        let i = &self.list[who[0]];
+        let mut sum = [0f32; 3];
+        for (k, _) in i.mask.iter().enumerate().filter(|m| *m.1 > 0.9) {
+            let at = |v: usize, from: f32, cell: usize| (from + (cell as f32 + (v as f32 + 0.5) / i.n as f32) * g.cell) as usize;
+            let (x, y) = (at(k % (i.w * i.n), g.x, c), at(k / (i.w * i.n), g.y, r));
+            if x < f.w && y < f.h {
+                (0..3).for_each(|n| sum[n] += f.px[(y * f.w + x) * 4 + 2 - n] as f32);
+            }
+        }
+        let tint = tint(sum);
+        let size = |t: &[f32; 3]| t.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let far = |k: usize| size(&[0, 1, 2].map(|i| self.list[k].tint[i] - tint[i]));
+        if size(&tint) < GREY {
+            return who;
+        }
+        let close = who.iter().map(|&k| far(k)).fold(f32::MAX, f32::min);
+        who.into_iter().filter(|&k| far(k) <= close * 1.4 + 0.04).collect()
+    }
+}
+
+/// Сдвиги рисунка внутри клетки, в долях клетки.
+fn shifts() -> impl Iterator<Item = (f32, f32)> {
+    (0..25).map(|i| (((i % 5) as f32 - 2.0) * 0.02, ((i / 5) as f32 - 2.0) * 0.02))
+}
+
+/// Цветной кусок снимка в одну клетку, приведённый к размеру образца: красный, зелёный, синий, 0..1.
+fn colours(f: &Frame, g: &Grid, col: usize, row: usize, n: usize, shift: (f32, f32)) -> Vec<[f32; 3]> {
+    let step = g.cell / n as f32;
+    let (x0, y0) = (g.x + (col as f32 + shift.0) * g.cell, g.y + (row as f32 + shift.1) * g.cell);
+    // доли пикселей, попавшие в точку образца
+    let parts = |from: f32, max: usize| -> Vec<(usize, f32)> {
+        let to = from + step;
+        (from.max(0.0) as usize..=to.max(0.0) as usize).map(|p| (p.min(max - 1), (to.min(p as f32 + 1.0) - from.max(p as f32)).max(0.0))).collect()
+    };
+    let across: Vec<_> = (0..n).map(|i| parts(x0 + i as f32 * step, f.w)).collect();
+    let down: Vec<_> = (0..n).map(|i| parts(y0 + i as f32 * step, f.h)).collect();
+    let mut out = Vec::with_capacity(n * n);
+    for ys in &down {
+        for xs in &across {
+            let mut sum = [0f32; 3];
+            for (y, h) in ys {
+                for (x, w) in xs {
+                    let p = &f.px[(y * f.w + x) * 4..][..3];
+                    (0..3).for_each(|ch| sum[ch] += p[2 - ch] as f32 * w * h);
+                }
+            }
+            out.push(sum.map(|v| v / (step * step * 255.0)));
+        }
+    }
+    out
+}
+
+fn tint(c: [f32; 3]) -> [f32; 3] {
+    let l = (0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]).max(1e-3);
+    c.map(|v| v / l - 1.0)
+}
+
+/// Занята ли клетка. Пустая — тёмная и серая; под вещью виден синий или красный фон,
+/// а если вещь закрыла его целиком, клетка заметно светлее пустой.
+fn taken(f: &Frame, g: &Grid, c: usize, r: usize) -> bool {
+    let (x0, y0) = (g.x + (c as f32 + 0.1) * g.cell, g.y + (r as f32 + 0.1) * g.cell);
+    let side = (g.cell * 0.8) as usize;
+    let (mut tinted, mut bright) = (0, 0);
+    for i in 0..side * side {
+        let (x, y) = (x0 as usize + i % side, y0 as usize + i / side);
+        if x < f.w && y < f.h {
+            let p = &f.px[(y * f.w + x) * 4..][..3];
+            let (lo, hi) = (*p.iter().min().unwrap(), *p.iter().max().unwrap());
+            tinted += (hi - lo > 14) as usize;
+            bright += (hi > 40) as usize;
+        }
+    }
+    tinted * 25 > side * side || bright * 10 > side * side
+}
+
+/// Цвет тёмных мест клетки (синий, зелёный, красный): там виден фон, а не вещь.
+fn backdrop(f: &Frame, g: &Grid, c: usize, r: usize) -> [usize; 3] {
+    let (x0, y0) = (g.x + (c as f32 + 0.1) * g.cell, g.y + (r as f32 + 0.1) * g.cell);
+    let side = (g.cell * 0.8) as usize;
+    let dark = |ch: usize| {
+        let mut n = [0usize; 256];
+        for i in 0..side * side {
+            let (x, y) = (x0 as usize + i % side, y0 as usize + i / side);
+            if x < f.w && y < f.h {
+                n[f.px[(y * f.w + x) * 4 + ch] as usize] += 1;
+            }
+        }
+        let mut left = side * side * 3 / 10;
+        n.iter().position(|k| { let done = *k > left; left = left.saturating_sub(*k); done }).unwrap_or(0)
+    };
+    [dark(0), dark(1), dark(2)]
+}

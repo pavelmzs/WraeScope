@@ -44,8 +44,6 @@ pub enum Sect {
 pub struct Roll {
     pub lo: f32,
     pub hi: f32,
-    /// Уровень умений: здесь важна каждая единица.
-    pub level: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,10 +77,9 @@ pub struct Row {
 }
 
 pub const STRONG: f32 = 50.0;
-/// Значение уникальной вещи считается удачным, если оно в верхней четверти разброса.
+/// Значение уникальной вещи считается удачным, если оно в верхней четверти разброса. На выбор строк не влияет,
+/// только на то, чья это цена в общей базе: обычной вещи или удачной.
 pub const LUCKY: f32 = 0.75;
-/// Разброс меньше десятой части числа («98(95-100)») на цену не влияет.
-const NARROW: f32 = 0.1;
 
 impl Row {
     fn new(sect: Sect, text: String, target: Target) -> Row {
@@ -109,18 +106,25 @@ impl Row {
         Some(if self.upper { 1.0 - x } else { x })
     }
 
-    /// Чем уникальная вещь отличается от других таких же. None — ничем, искать по строке незачем.
-    fn stands_out(&self) -> Option<f32> {
-        if !matches!(self.target, Target::Stat(_)) {
+    /// Отличает ли эта строка одну уникальную вещь от другой такой же. Смотрим на разброс, а не на удачность:
+    /// слабое число почти ничего не отсекает, а порог терял главное («+86(50-100) ко всем характеристикам»).
+    fn varies(&self) -> bool {
+        if self.merged || !matches!(self.target, Target::Stat(_)) {
+            return false;
+        }
+        self.random || self.roll.is_some()
+    }
+
+    /// Строка уникальной вещи для мягкого поиска: границы шире на четверть разброса. None — число слабое, цену оно
+    /// не держит, а при поиске «хотя бы половина» под него подошла бы любая вещь.
+    fn softer(&self) -> Option<(Option<f32>, Option<f32>)> {
+        let Some(r) = self.roll else { return Some((self.min, self.max)) };
+        if !self.random && self.luck().is_some_and(|l| l < 0.5) {
             return None;
         }
-        let luck = self.luck();
-        if self.random {
-            return Some(1.0 + luck.unwrap_or(0.5));
-        }
-        let r = self.roll?;
-        let spread = if r.level { 1.0 } else { ((r.hi - r.lo) / r.lo.abs().max(r.hi.abs())).min(1.0) };
-        luck.filter(|l| *l >= LUCKY && spread >= NARROW).map(|l| l * (0.5 + 0.5 * spread))
+        let gap = (r.hi - r.lo) * 0.25;
+        let near = |x: f32| if self.decimal { (x * 100.0).round() / 100.0 } else { x.round() };
+        Some((self.min.map(|m| near((m - gap).max(r.lo)).min(m)), self.max.map(|m| near((m + gap).min(r.hi)).max(m))))
     }
 
     /// Поставить границу от значения предмета с запасом: 0.1 — от 90%.
@@ -316,16 +320,16 @@ pub fn tidy(s: &str) -> String {
 }
 
 /// Сумма сопротивлений стихиям важна настолько, насколько рынок ценит сами сопротивления.
-fn res_score(class: Option<&Class>, sum: f32) -> f32 {
+fn res_score(class: Option<&Class>, name: Option<&str>, sum: f32) -> f32 {
     const RES: [&str; 3] = ["stat_3372524247", "stat_4220027924", "stat_1671376347"];
-    let w = RES.iter().map(|id| importance(class, id, "#% to Fire Resistance").0).sum::<f32>() / 3.0;
+    let w = RES.iter().map(|id| importance(class, name, id, "#% to Fire Resistance").0).sum::<f32>() / 3.0;
     ((w + 0.12) * (sum / 75.0).sqrt().clamp(0.35, 1.25) * 100.0).clamp(15.0, 92.0)
 }
 
 /// Сумма характеристик: 60 — хорошее число для одной вещи.
-fn attr_score(class: Option<&Class>, sum: f32) -> f32 {
+fn attr_score(class: Option<&Class>, name: Option<&str>, sum: f32) -> f32 {
     const ATTR: [&str; 3] = ["stat_4080418644", "stat_3261801346", "stat_328541901"];
-    let w = ATTR.iter().map(|id| importance(class, id, "# to Strength").0).sum::<f32>() / 3.0;
+    let w = ATTR.iter().map(|id| importance(class, name, id, "# to Strength").0).sum::<f32>() / 3.0;
     (w * (sum / 60.0).sqrt().clamp(0.35, 1.25) * 100.0).clamp(15.0, 85.0)
 }
 
@@ -338,7 +342,7 @@ fn sum_text(s: &str, one: f32, sum: f32) -> String {
 /// Разброс свойства вместе с уже накопленным. None — число постоянное или больше не значит лучше.
 fn roll_of(st: Stat, f: &Found, lo: f32, hi: f32) -> Option<Roll> {
     let (lo, hi) = (lo + f.lo, hi + f.hi);
-    (hi - lo > 0.001 && st.better != 0).then(|| Roll { lo, hi, level: shape(st.en) == Shape::Level })
+    (hi - lo > 0.001 && st.better != 0).then(|| Roll { lo, hi })
 }
 
 /// `slack` — полный запас: 0.1 значит, что «Расширенный» ищет от 90% значения предмета, а «Быстрая цена» от 95%.
@@ -516,7 +520,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             tiers.iter().position(|r| v >= r.0 - 0.01).map(|p| p as u32 + 1)
         });
         // Важность задаёт рынок, тир её только немного поправляет.
-        let (w, lift) = if l.kind.is_affix() { importance(class, &ids[0], st.en) } else { (importance(None, &ids[0], st.en).0, None) };
+        let (w, lift) = if l.kind.is_affix() { importance(class, category, &ids[0], st.en) } else { (importance(None, category, &ids[0], st.en).0, None) };
         let q = match (tier, count) {
             (Some(t), n) if n > 1 => 1.0 - (t.min(n) - 1) as f32 / (n - 1) as f32,
             (Some(1), _) => 1.0,
@@ -560,17 +564,31 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     let totals: [(f32, fn(&str) -> bool, String, &str, &str, f32); 2] = [
         // «огонь и хаос» остаётся отдельно: хаос в сумму стихий не входит
-        (res_sum, |en| ele_res(en) > 0.0 && !en.contains("Chaos"), t("Сумма сопротивлений стихиям:", "Total elemental resistance:"), "pseudo.pseudo_total_elemental_resistance", "%", res_score(class, res_sum)),
-        (attr_sum, |en| attribute(en) > 0.0, t("Сумма характеристик:", "Total attributes:"), "pseudo.pseudo_total_attributes", "", attr_score(class, attr_sum)),
+        (res_sum, |en| ele_res(en) > 0.0 && !en.contains("Chaos"), t("Сумма сопротивлений стихиям:", "Total elemental resistance:"), "pseudo.pseudo_total_elemental_resistance", "%", res_score(class, category, res_sum)),
+        (attr_sum, |en| attribute(en) > 0.0, t("Сумма характеристик:", "Total attributes:"), "pseudo.pseudo_total_attributes", "", attr_score(class, category, attr_sum)),
     ];
     for (sum, part, text, id, unit, score) in totals {
-        if unique || sum <= 0.0 {
+        if sum <= 0.0 {
             continue;
+        }
+        let weigh = |en: &str| if unit.is_empty() { attribute(en) } else { ele_res(en) };
+        let mut roll = None;
+        if unique {
+            // У уникальной вещи сумма нужна, только когда она складывается из нескольких строк: «+7» базы и «+86»
+            // свойства дают 279 характеристик. Одну строку точнее искать саму по себе, случайную — по её наличию.
+            let of = |r: &Row| matches!(&r.target, Target::Stat(i) if it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| pack.stat_at(f.off)).any(|st| part(st.en) && st.ids.split(' ').any(|x| i[0] == x)));
+            let parts: Vec<&Row> = rows.iter().filter(|r| r.sect != Sect::Total && of(r)).collect();
+            if parts.len() < 2 || parts.iter().any(|r| r.random) {
+                continue;
+            }
+            let (lo, hi) = it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| (weigh(pack.stat_at(f.off).en), f)).fold((0.0, 0.0), |(a, b), (k, f)| (a + k * f.lo, b + k * f.hi));
+            roll = (hi - lo > 0.001).then_some(Roll { lo, hi });
         }
         let mut r = Row::new(Sect::Total, text, Target::Stat(vec![id.into()]));
         r.val = format!("{}{unit}", num(sum));
         r.value = Some(sum);
-        r.score = score;
+        r.roll = roll;
+        r.score = if unique { r.luck().map_or(-1.0, |x| x * 100.0) } else { score };
         rows.push(r);
         for l in it.lines.iter().filter_map(|l| l.found.as_ref()) {
             let st = pack.stat_at(l.off);
@@ -598,7 +616,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
     p.pick(it);
-    p.range(Preset::Quick);
+    // у уникальных пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
+    p.range(if unique { Preset::Exact } else { Preset::Quick });
     p
 }
 
@@ -657,11 +676,8 @@ impl Plan {
         }
 
         if unique {
-            // Обычный экземпляр ищем по имени, удачный — ещё и по тем числам, которые у него лучше, чем у других.
-            let mut out: Vec<(usize, f32)> = self.rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.stands_out()?))).collect();
-            out.sort_by(|a, b| b.1.total_cmp(&a.1));
-            out.truncate(3);
-            best = out.into_iter().map(|x| x.0).collect();
+            // все числа, которые у разных экземпляров разные: цена по одному имени — это цена худших
+            best = (0..self.rows.len()).filter(|i| self.rows[*i].varies()).collect();
         }
 
         for (i, r) in self.rows.iter_mut().enumerate() {
@@ -746,6 +762,7 @@ impl Plan {
     }
 
     /// `level` — насколько мягко искать: 0 — всё как отмечено; 1 — можно без одного стата и без гнёзд, УВС и защита от 85%;
+    /// У уникальной вещи 1 — хотя бы половина её неслабых чисел, границы шире на четверть разброса.
     /// 2 — только два главных стата, УВС и защита от 70%, а уникальная вещь — просто по имени, без значений.
     pub fn query(&self, it: &Item, shop: &Shop, level: u8) -> Value {
         let mut filters: Vec<Value> = vec![];
@@ -759,13 +776,20 @@ impl Plan {
         let mut put = |g: &str, k: &str, v: Value| {
             f.entry(g).or_insert_with(|| json!({"filters": {}}))["filters"][k] = v;
         };
+        let unique = it.rarity == Rarity::Unique;
         let mut rows: Vec<&Row> = self.rows.iter().filter(|r| r.on).collect();
         if level == 2 {
             rows.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
         for r in rows {
             let mut range = Map::new();
-            for (k, v) in [("min", r.min), ("max", r.max)] {
+            let (min, max) = if unique && level == 1 && matches!(r.target, Target::Stat(_)) {
+                let Some(b) = r.softer() else { continue };
+                b
+            } else {
+                (r.min, r.max)
+            };
+            for (k, v) in [("min", min), ("max", max)] {
                 if let Some(v) = v {
                     range.insert(k.into(), number(v));
                 }
@@ -783,7 +807,7 @@ impl Plan {
                         put(g, k, Value::Object(range))
                     }
                 }
-                Target::Stat(_) if level == 2 && it.rarity == Rarity::Unique => {}
+                Target::Stat(_) if level == 2 && unique => {}
                 Target::Stat(_) if level == 2 && filters.len() + pairs >= 2 => {}
                 Target::Stat(ids) if ids.len() == 1 => filters.push(json!({"id": ids[0], "value": range})),
                 Target::Stat(ids) => {
@@ -801,7 +825,9 @@ impl Plan {
         let all = filters.len() + pairs;
         let stats = if level == 1 && all >= 2 {
             filters.append(&mut either);
-            vec![json!({"type": "count", "value": {"min": all - 1}, "filters": filters})]
+            // у уникальной вещи отмечены все числа, и все сразу повторяются редко: хватит половины
+            let need = if unique { all - all / 2 } else { all - 1 };
+            vec![json!({"type": "count", "value": {"min": need}, "filters": filters})]
         } else {
             let mut s = vec![json!({"type": "and", "filters": filters})];
             s.append(&mut groups);
@@ -821,7 +847,6 @@ impl Plan {
             (_, _, Some(c)) => put("type_filters", "category", json!({"option": c})),
             _ => {}
         }
-        let unique = it.rarity == Rarity::Unique;
         if self.category.is_some() && !unique && !it.is_gem {
             // обычные, волшебные и редкие вещи сравнимы между собой, но не с уникальными
             let r = if self.on(Target::Rarity) && it.rarity == Rarity::Rare { "rare" } else { "nonunique" };

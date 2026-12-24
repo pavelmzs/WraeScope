@@ -175,6 +175,10 @@ fn listing(v: &Value) -> Option<Listing> {
     })
 }
 
+pub fn read_all(items: &[Value]) -> Vec<Listing> {
+    items.iter().filter_map(listing).collect()
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Found {
     pub id: String,
@@ -467,12 +471,17 @@ impl Client {
     }
 
     pub fn fetch(&mut self, http: &dyn Http, ids: &[String], query: &str) -> Result<Vec<Listing>, String> {
+        Ok(read_all(&self.items(http, ids, query)?))
+    }
+
+    /// Лоты как прислал trade2: вместе с границами значений.
+    pub fn items(&mut self, http: &dyn Http, ids: &[String], query: &str) -> Result<Vec<Value>, String> {
         let r = self.call(http, false, "GET", &format!("/fetch/{}?query={}", ids.join(","), encode(query)), None)?;
         let b: FetchBody = serde_json::from_slice(&r.body).map_err(|_| trouble(r.status, None))?;
         if b.error.is_some() || r.status != 200 {
             return Err(trouble(r.status, b.error));
         }
-        Ok(b.result.iter().filter_map(listing).collect())
+        Ok(b.result)
     }
 
     /// Поиск вместе со второй страницей: двадцать лотов дают более ровную оценку.

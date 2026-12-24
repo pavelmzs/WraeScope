@@ -12,11 +12,15 @@ pub struct Config {
     pub instant: bool,
     pub scale: f32,
     pub only_in_game: bool,
+    /// Рассказывать сайту цены проверенных уникальных вещей.
+    pub share: bool,
+    /// Цены прямо на наградах ритуала и рядом со строками книги.
+    pub labels: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { hotkey: "Alt+E".into(), league: String::new(), site: "https://wraeclast-market.onrender.com".into(), slack: 10.0, instant: true, scale: 1.0, only_in_game: true }
+        Config { hotkey: "Alt+E".into(), league: String::new(), site: "https://wraeclast-market.onrender.com".into(), slack: 10.0, instant: true, scale: 1.0, only_in_game: true, share: true, labels: true }
     }
 }
 
@@ -51,6 +55,8 @@ impl Config {
                 "instant" => c.instant = yes,
                 "scale" => c.scale = v.replace(',', ".").parse::<f32>().unwrap_or(1.0).clamp(0.7, 2.0),
                 "only_in_game" => c.only_in_game = yes,
+                "share" => c.share = yes,
+                "labels" => c.labels = yes,
                 _ => {}
             }
         }
@@ -67,14 +73,18 @@ impl Config {
              # Запас в процентах: 10 = «Расширенный» ищет от 90% значений, «Быстрая цена» от 95%\r\nslack = {}\r\n\r\n\
              # Только лоты с мгновенным выкупом (да) или все (нет)\r\ninstant = {}\r\n\r\n\
              # Размер окна: 1 = обычный, 1.2 = крупнее\r\nscale = {}\r\n\r\n\
-             # Клавиша работает только в окне игры\r\nonly_in_game = {}\r\n",
+             # Клавиша работает только в окне игры\r\nonly_in_game = {}\r\n\r\n\
+             # Добавлять цены проверенных уникальных вещей в общую базу сайта: только лига, название и цена\r\nshare = {}\r\n\r\n\
+             # Писать цены прямо на наградах ритуала и рядом со строками книги экспедиции\r\nlabels = {}\r\n",
             self.hotkey,
             if self.league.is_empty() { "auto" } else { &self.league },
             self.site,
             self.slack,
             b(self.instant),
             self.scale,
-            b(self.only_in_game)
+            b(self.only_in_game),
+            b(self.share),
+            b(self.labels)
         );
         let _ = std::fs::write(path(), s);
     }

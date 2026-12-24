@@ -4,7 +4,7 @@
 //! поэтому медленный сайт не может задержать поиск, а зависший запрос будет оборван.
 
 use crate::eval::{Plan, Shop};
-use crate::meta::{Class, Progress, Study};
+use crate::meta::{Class, Progress, Store, Study};
 use crate::pack::Pack;
 use crate::parse::Item;
 use crate::price::Market;
@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -23,6 +23,12 @@ pub enum PriceJob {
     /// `league` пусто — текущая лига сайта; `guess` — её имя, если сайт не ответит.
     Prices { site: String, league: String, guess: String },
     Leagues { site: String },
+    /// Важность аффиксов, собранная сайтом для всех.
+    Affixes { site: String },
+    /// Цены уникальных вещей, собранные сайтом для всех.
+    Uniques { site: String },
+    /// Рассказать сайту, что игрок увидел (uniq::letter).
+    Tell { site: String, letter: String },
 }
 
 pub enum TradeJob {
@@ -39,6 +45,8 @@ pub enum Reply {
     /// Для какой лиги просили курсы (пусто — текущая лига сайта) и что пришло.
     Market(String, Result<Market, String>),
     Leagues(Vec<String>),
+    /// Файл важности с сайта. None: сайт молчит или файла у него нет.
+    Affixes(Option<Store>),
     Search(u32, Result<Found, Trouble>),
     /// Появились новые иконки, окно пора перерисовать.
     Icons,
@@ -51,6 +59,12 @@ pub enum Reply {
     Skipped(String),
     /// Предметы, прочитанные с экрана.
     Scan(u32, Result<Vec<crate::scan::Found>, String>),
+    /// Под курсором нет предмета, и на экране нет ни ритуала, ни книги.
+    Nothing(u32, String),
+    /// Вещи, узнанные по значкам в окне ритуала.
+    Ritual(u32, Vec<crate::icons::Seen>, RECT),
+    /// Цены уникальных вещей с сайта. None: сайт молчит или файла у него нет.
+    Quotes(Option<crate::uniq::Quotes>),
     Update(super::upgrade::News),
 }
 
@@ -107,6 +121,12 @@ impl WinHttp {
         let rest = url.trim_start_matches("https://").trim_start_matches("http://");
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
         self.request("GET", host, &format!("/{path}"), None, !url.starts_with("http://"), Duration::from_secs(limit))
+    }
+
+    fn tell(&self, url: &str, body: &str) -> Result<Resp, String> {
+        let rest = url.trim_start_matches("https://").trim_start_matches("http://");
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        self.request("POST", host, &format!("/{path}"), Some(body), !url.starts_with("http://"), Duration::from_secs(20))
     }
 
     /// Иконка с сервера игры, путь вида /gen/image/…
@@ -270,6 +290,17 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                     if let Ok(r) = http.get(&format!("{}/api/leagues", site.trim_end_matches('/')), 20) {
                         post(target, Reply::Leagues(leagues(&r.body)))
                     }
+                }
+                PriceJob::Affixes { site } => {
+                    let r = http.get(&format!("{}/api/affixes", site.trim_end_matches('/')), 20);
+                    let s = r.ok().filter(|r| r.status == 200).map(|r| Store::load(&String::from_utf8_lossy(&r.body)));
+                    post(target, Reply::Affixes(s));
+                }
+                // не дошло — не беда: сайт узнает эту цену от другого игрока или сам
+                PriceJob::Tell { site, letter } => drop(http.tell(&format!("{}/api/uniques", site.trim_end_matches('/')), &letter)),
+                PriceJob::Uniques { site } => {
+                    let r = http.get(&format!("{}/api/uniques", site.trim_end_matches('/')), 20);
+                    post(target, Reply::Quotes(r.ok().filter(|r| r.status == 200).map(|r| crate::uniq::Quotes::load(&String::from_utf8_lossy(&r.body)))));
                 }
             }
         }

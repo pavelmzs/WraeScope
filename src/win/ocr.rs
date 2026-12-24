@@ -1,7 +1,9 @@
-//! Один снимок книги на одно нажатие клавиши и чтение текста средствами самой Windows.
+//! Один снимок игры на одно нажатие клавиши: значки в окне ритуала или текст книги экспедиции.
+//! Текст читают средства самой Windows, значки сравнивает `icons.rs`.
 //! Снимок остаётся в памяти программы, на диск и в сеть не попадает.
 
 use super::net::{log, post, Reply};
+use crate::icons::{under, Frame, Icons, Under, COLS, ROWS};
 use crate::pack::Pack;
 use crate::price::Market;
 use crate::scan::{self, Found, Gray, Names, Word};
@@ -75,6 +77,19 @@ fn recognize(lang: &str, g: &Gray) -> Result<Vec<Vec<Word>>> {
     Ok(out)
 }
 
+impl Shot {
+    /// Часть снимка. Прямоугольник — в пикселях снимка.
+    fn cut(&self, r: RECT) -> Option<Shot> {
+        let fit = |v: i32, max: usize| (v.max(0) as usize).min(max);
+        let (x0, x1, y0, y1) = (fit(r.left, self.w), fit(r.right, self.w), fit(r.top, self.h), fit(r.bottom, self.h));
+        if x1 < x0 + 200 || y1 < y0 + 200 {
+            return None;
+        }
+        let px = (y0..y1).flat_map(|y| &self.px[(y * self.w + x0) * 4..(y * self.w + x1) * 4]).copied().collect();
+        Some(Shot { w: x1 - x0, h: y1 - y0, px })
+    }
+}
+
 fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -86,6 +101,7 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
     }
     let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
     let g = scan::prepare(&shot.px, shot.w, shot.h, max);
+    let shrink = shot.w as f32 / g.w as f32;
     drop(shot);
     let names = Names::new(pack, market);
     let last = LAST.load(Ordering::Relaxed);
@@ -102,7 +118,23 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
                 continue;
             }
         };
-        let f = scan::items(&names, &lines, EDGE.start * g.w as f32..EDGE.end * g.w as f32);
+        let edge = EDGE.start * g.w as f32..EDGE.end * g.w as f32;
+        let mut f = scan::items(&names, &lines, edge.clone());
+        // строки книги прижаты к правому краю; если таких нет, это не книга
+        if !lines.iter().any(|l| l.last().is_some_and(|w| edge.contains(&(w.x + w.w)))) || !f.iter().any(|x| x.clear()) {
+            log(&format!("чтение экрана {}: на книгу не похоже, строк {}", LANGS[i], lines.len()));
+            f.clear();
+        }
+        // у товара пропало «(3)»: прочитать одну эту строку ещё раз, крупнее
+        for x in f.iter_mut().filter(|x| x.lost(market)) {
+            let again = recognize(LANGS[i], &scan::zoom(&g, x, EDGE.end * g.w as f32)).unwrap_or_default();
+            let text = again.iter().flatten().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            log(&format!("количество не прочитано: {}, второй раз: {text}", x.name));
+            if let Some(n) = scan::items(&names, &again, 0.0..0.0).into_iter().find(|n| n.en == x.en && n.counted) {
+                (x.count, x.counted, x.unsure) = (n.count, true, false);
+            }
+        }
+        scan::doubt(&mut f, market);
         log(&format!("чтение экрана {}: снимок {}x{}, строк {}, узнано {}, {:.1} с", LANGS[i], g.w, g.h, lines.len(), f.len(), t.elapsed().as_secs_f32()));
         // незнакомые строки есть на любом языке, поэтому сравниваем по узнанным
         let known = |v: &[Found]| v.iter().filter(|f| f.clear()).count();
@@ -114,17 +146,45 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
             break;
         }
     }
+    best.iter_mut().for_each(|f| f.stretch(shrink));
     match why {
         Some(e) if best.is_empty() => Err(format!("Windows не смогла прочитать экран: {e}")),
         _ => Ok(best),
     }
 }
 
-/// Прочитать снимок в отдельном потоке, ответ придёт окну сообщением.
-pub fn start(hwnd: HWND, gen: u32, shot: Shot, pack: &'static Pack, market: Market) {
+/// Разобрать снимок игры в отдельном потоке, ответ придёт окну сообщением.
+/// Список открываем, только если курсор на самом окне ритуала или книге и не на вещи. `at` — место курсора
+/// на снимке, `book` — место книги, если курсор был над ней, `nothing` — что сказать в остальных случаях.
+#[allow(clippy::too_many_arguments)]
+pub fn start(hwnd: HWND, gen: u32, shot: Shot, at: (f32, f32), book: Option<RECT>, nothing: String, pack: &'static Pack, market: Market) {
     let target = hwnd.0 as isize;
     let started = std::thread::Builder::new().name("ocr".into()).stack_size(1 << 20).spawn(move || {
-        post(target, Reply::Scan(gen, work(shot, pack, &market)));
+        let t = Instant::now();
+        let frame = Frame { w: shot.w, h: shot.h, px: &shot.px };
+        let found = Icons::load().read(&frame);
+        let place = found.as_ref().map(|f| under(&frame, &f.0, at.0, at.1));
+        if let Some(p) = place {
+            log(&format!("окно ритуала видно, курсор: {p:?}"));
+        }
+        match (found.filter(|_| place == Some(Under::Window)), book.filter(|_| place != Some(Under::Item))) {
+            (Some((g, seen)), _) => {
+                let known = seen.iter().filter(|s| !s.names.is_empty()).count();
+                log(&format!("ритуал: снимок {}x{}, вещей {}, узнано {known}, {:.2} с", shot.w, shot.h, seen.len(), t.elapsed().as_secs_f32()));
+                let (w, h) = (g.cell * COLS as f32, g.cell * ROWS as f32);
+                drop(shot);
+                post(target, Reply::Ritual(gen, seen, RECT { left: g.x as i32, top: g.y as i32, right: (g.x + w) as i32, bottom: (g.y + h) as i32 }));
+            }
+            (None, Some(b)) => {
+                let part = shot.cut(b);
+                drop(shot);
+                let r = part.ok_or_else(|| "Окно игры слишком маленькое.".to_string()).and_then(|s| work(s, pack, &market));
+                // книги нет: в этом месте мог быть тайник или описание вещи
+                let empty = matches!(&r, Ok(f) if f.is_empty());
+                post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r) });
+            }
+            (None, None) => post(target, Reply::Nothing(gen, nothing)),
+        }
         super::trim_memory();
     });
     if let Err(e) = started {
