@@ -4,6 +4,7 @@
 
 use super::coin;
 use super::paint::*;
+use crate::field::Edit;
 use crate::eval::{num, Plan, Preset, Row, Sect, Shop, Target};
 use crate::lot::{Lot, Part};
 use crate::pack::Pack;
@@ -138,8 +139,8 @@ pub struct Panel {
     pub waited: u64,
     pub scroll: f32,
     pub max_scroll: f32,
-    /// Строка, это максимум?, набранный текст.
-    pub edit: Option<(usize, bool, String)>,
+    /// Поле, которое сейчас правят.
+    pub edit: Option<Edit>,
     pub hover: (f32, f32),
     pub hits: Vec<(Rect, Act)>,
     pub height: f32,
@@ -154,6 +155,16 @@ pub struct Panel {
     /// Места вещей, которых нет в базе значков.
     pub strange: Vec<String>,
     pub now: u64,
+}
+
+/// Ширина набранного в поле. Точка и запятая одной ширины.
+pub fn field_width(c: &mut Canvas, s: &str) -> f32 {
+    if s.is_empty() { 0.0 } else { c.measure(s, F_SMALL, 1000.0, false).0 }
+}
+
+/// Где в поле начинается число: оно стоит посередине.
+pub fn field_left(c: &mut Canvas, s: &str, b: Rect) -> f32 {
+    b.x + (b.w - field_width(c, s)) / 2.0
 }
 
 impl Panel {
@@ -544,13 +555,18 @@ impl Panel {
             for (is_max, x, v) in [(false, x0 + MAIN + 6.0, r.min), (true, x0 + MAIN + 70.0, r.max)] {
                 let b = Rect::new(x, y + (h - 19.0) / 2.0, 60.0, 19.0);
                 let hot = self.hit(b, if is_max { Act::Max(i) } else { Act::Min(i) });
-                let typing = self.edit.as_ref().filter(|e| e.0 == i && e.1 == is_max).map(|e| e.2.clone());
+                let typing = self.edit.as_ref().filter(|e| e.row == i && e.max == is_max).cloned();
                 // у вошедших в итог строк поля едва видны, пока на них не навели
                 let k = if quiet && !hot && typing.is_none() { 0.4 } else { 1.0 };
                 c.fill(b, 4.0, if typing.is_some() { Color(0x0C0D10, 1.0) } else if r.is_sum() { Color(BG.0, 1.0) } else { Color(CARD.0, k) });
                 c.stroke(b, 4.0, 1.0, if typing.is_some() { GOLD } else if hot { FAINT } else if r.on && v.is_some() { Color(0xE0AE4F, 0.45) } else { Color(LINE.0, 0.7 * k) });
+                if let Some(e) = &typing {
+                    // курсор рисуем отдельно, чтобы число под ним не сдвигалось
+                    let x = (field_left(c, &e.text, b) + field_width(c, &e.text[..e.caret])).round();
+                    c.fill(Rect::new(x, b.y + 3.0, 1.0, b.h - 6.0), 0.0, GOLD);
+                }
                 let (s, col) = match (typing, v) {
-                    (Some(e), _) => (format!("{e}|"), TEXT),
+                    (Some(e), _) => (if ru { e.text.replace('.', ",") } else { e.text }, TEXT),
                     (None, Some(v)) => (num(v).replace('.', if ru { "," } else { "." }), if r.on { TEXT } else if r.is_sum() { DIM } else { Color(FAINT.0, k) }),
                     (None, None) => (if is_max { if ru { "макс" } else { "max" } } else if ru { "мин" } else { "min" }.to_string(), Color(FAINT.0, 0.6 * k)),
                 };

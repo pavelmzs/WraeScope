@@ -15,6 +15,7 @@ mod ui;
 mod upgrade;
 
 use crate::eval;
+use crate::field::{Edit, Key};
 use crate::league::{self, Arrived};
 use crate::pack::Pack;
 use crate::parse;
@@ -43,11 +44,12 @@ const WM_FOREGROUND: u32 = WM_APP + 3;
 const HOT_CHECK: i32 = 1;
 const HOT_ESC: i32 = 2;
 const HOT_EDIT: i32 = 100;
-/// Клавиши ввода числа: код клавиши и символ (верхний ряд, цифровой блок, точка, запятая, минус).
-const EDIT_KEYS: [(u16, char); 27] = [
-    (0x30, '0'), (0x31, '1'), (0x32, '2'), (0x33, '3'), (0x34, '4'), (0x35, '5'), (0x36, '6'), (0x37, '7'), (0x38, '8'), (0x39, '9'),
-    (0x60, '0'), (0x61, '1'), (0x62, '2'), (0x63, '3'), (0x64, '4'), (0x65, '5'), (0x66, '6'), (0x67, '7'), (0x68, '8'), (0x69, '9'),
-    (0xBE, '.'), (0xBC, '.'), (0x6E, '.'), (0xBD, '-'), (0x6D, '-'), (0x08, '\u{8}'), (0x0D, '\r'),
+/// Клавиши ввода числа: верхний ряд, цифровой блок, точка, запятая, минус и правка.
+const EDIT_KEYS: [(u16, Key); 32] = [
+    (0x30, Key::Char('0')), (0x31, Key::Char('1')), (0x32, Key::Char('2')), (0x33, Key::Char('3')), (0x34, Key::Char('4')), (0x35, Key::Char('5')), (0x36, Key::Char('6')), (0x37, Key::Char('7')), (0x38, Key::Char('8')), (0x39, Key::Char('9')),
+    (0x60, Key::Char('0')), (0x61, Key::Char('1')), (0x62, Key::Char('2')), (0x63, Key::Char('3')), (0x64, Key::Char('4')), (0x65, Key::Char('5')), (0x66, Key::Char('6')), (0x67, Key::Char('7')), (0x68, Key::Char('8')), (0x69, Key::Char('9')),
+    (0xBE, Key::Char('.')), (0xBC, Key::Char('.')), (0x6E, Key::Char('.')), (0xBD, Key::Char('-')), (0x6D, Key::Char('-')),
+    (0x08, Key::Back), (0x2E, Key::Delete), (0x25, Key::Left), (0x27, Key::Right), (0x24, Key::Home), (0x23, Key::End), (0x0D, Key::Enter),
 ];
 /// Класс главного окна.
 const CLASS: PCWSTR = w!("WraeScopePanel");
@@ -912,13 +914,15 @@ impl App {
             }
             Act::Min(i) | Act::Max(i) => {
                 let max = matches!(a, Act::Max(_));
-                if self.panel.edit.as_ref().is_some_and(|e| (e.0, e.1) != (i, max)) {
+                if self.panel.edit.as_ref().is_some_and(|e| (e.row, e.max) != (i, max)) {
                     self.commit(true)
                 }
                 if self.panel.edit.is_none() {
-                    self.panel.edit = Some((i, max, String::new()));
+                    let Some(r) = self.panel.plan.as_ref().and_then(|p| p.rows.get(i)) else { return };
+                    self.panel.edit = Some(Edit::new(i, max, if max { r.max } else { r.min }));
                     self.digits(true);
                 }
+                self.caret(a);
             }
             Act::Preset(p) => {
                 if let Some(plan) = &mut self.panel.plan {
@@ -970,15 +974,24 @@ impl App {
         }
     }
 
+    /// Курсор встаёт туда, куда щёлкнули.
+    fn caret(&mut self, a: Act) {
+        let Some(b) = self.panel.hits.iter().rev().find(|h| h.1 == a).map(|h| h.0) else { return };
+        let x = self.panel.hover.0;
+        if let (Some(c), Some(e)) = (&mut self.canvas, &mut self.panel.edit) {
+            let left = ui::field_left(c, &e.text, b);
+            e.point(x - left, |s| ui::field_width(c, s));
+        }
+    }
+
     /// Закончить ввод числа и вернуть цифры игре.
     fn commit(&mut self, keep: bool) {
-        if let Some((i, max, s)) = self.panel.edit.take() {
+        if let Some(e) = self.panel.edit.take() {
             self.digits(false);
-            if let (true, Some(r)) = (keep, self.panel.plan.as_mut().and_then(|p| p.rows.get_mut(i))) {
-                let v = s.parse::<f32>().ok();
-                // пустое поле ничего не меняет, «-» убирает границу
-                if v.is_some() || s == "-" {
-                    *(if max { &mut r.max } else { &mut r.min }) = v;
+            if let (true, Some(r)) = (keep, self.panel.plan.as_mut().and_then(|p| p.rows.get_mut(e.row))) {
+                // нетронутое число ничего не меняет, стёртое убирает границу
+                if let Some(v) = e.result() {
+                    *(if e.max { &mut r.max } else { &mut r.min }) = v;
                     r.on = true;
                     self.panel.custom = true;
                     self.changed(true);
@@ -1030,6 +1043,8 @@ impl App {
     fn wheel(&mut self, x: f32, y: f32, up: bool) {
         let a = self.panel.at(x, y);
         if let Act::Min(i) | Act::Max(i) = a {
+            // колесо крутит уже набранное число
+            self.commit(true);
             if let Some(r) = self.panel.plan.as_mut().and_then(|p| p.rows.get_mut(i)) {
                 let s = r.step() * if up { 1.0 } else { -1.0 };
                 let v = r.value;
@@ -1044,18 +1059,15 @@ impl App {
         self.redraw();
     }
 
-    fn on_char(&mut self, ch: char) {
-        let Some((_, _, s)) = &mut self.panel.edit else { return };
-        match ch {
-            '\u{8}' => drop(s.pop()),
-            '\r' => {
-                self.commit(true);
-                if self.panel.dirty {
-                    self.press();
-                }
+    fn on_key(&mut self, k: Key) {
+        let Some(e) = &mut self.panel.edit else { return };
+        if k == Key::Enter {
+            self.commit(true);
+            if self.panel.dirty {
+                self.press();
             }
-            c if s.len() < 7 => s.push(c),
-            _ => {}
+        } else {
+            e.press(k);
         }
         self.redraw();
     }
@@ -1542,7 +1554,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_HOTKEY => {
             if let Some(k) = EDIT_KEYS.get((wp.0 as i32 - HOT_EDIT) as usize) {
-                app.on_char(k.1)
+                app.on_key(k.1)
             }
         }
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
@@ -1618,6 +1630,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     app.pos = (r.left, r.top);
                 }
             } else {
+                app.panel.hover = p;
                 let a = app.panel.at(p.0, p.1);
                 app.act(a);
             }
@@ -1627,6 +1640,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let p = at(lp);
             let a = app.panel.at(p.0, p.1);
             if let Act::Min(i) | Act::Max(i) = a {
+                app.commit(true);
                 if let Some(r) = app.panel.plan.as_mut().and_then(|p| p.rows.get_mut(i)) {
                     *(if matches!(a, Act::Max(_)) { &mut r.max } else { &mut r.min }) = None;
                     app.panel.custom = true;
