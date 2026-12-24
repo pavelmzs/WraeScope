@@ -2127,3 +2127,27 @@ fn waystone_totals() {
         assert_eq!(pl.query(&it, &Shop::default(), 0)["query"]["filters"]["map_filters"]["filters"]["map_rare_monsters"]["min"], 36);
     }
 }
+
+/// Граница стоит с той стороны, где числа лучше: пояс с 14% уменьшения зарядов не должен искать пояса с 5%.
+#[test]
+fn reduced_numbers_look_for_better() {
+    let pack = Pack::load();
+    for (line, id, min, max) in [
+        ("14% reduced Charm Charges used", "1570770415", Some(14.0), None),
+        ("5% increased Charm Charges used", "1570770415", Some(-5.0), None),
+        ("14% reduced Flask Charges used", "644456512", Some(14.0), None),
+        ("40% reduced Effect of Chill on you", "1478653032", Some(40.0), None),
+        ("40% reduced effect of Shock on you", "3801067695", Some(40.0), None),
+        ("40% reduced Magnitude of Ignite on you", "1269971728", Some(40.0), None),
+        ("40% reduced Poison Duration on you", "3301100256", None, Some(-40.0)),
+        ("40% reduced Duration of Bleeding on You", "1692879867", None, Some(-40.0)),
+        ("15% reduced Charges per use", "388617051", None, Some(-15.0)),
+    ] {
+        let text = format!("Item Class: Belts\nRarity: Rare\nDoom Girdle\nWide Belt\n--------\nItem Level: 80\n--------\n{{ Suffix Modifier \"X\" (Tier: 1) }}\n{line}\n");
+        let it = parse(&pack, &text).unwrap();
+        let mut p = plan(&pack, &it, 0.1, None);
+        p.range(Preset::Exact);
+        let r = p.rows.iter().find(|r| matches!(&r.target, Target::Stat(i) if i[0].ends_with(id))).expect(line);
+        assert_eq!((r.min, r.max), (min, max), "{line}");
+    }
+}
