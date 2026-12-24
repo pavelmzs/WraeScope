@@ -50,8 +50,6 @@ const T_WATCH: usize = 1;
 const T_FADE: usize = 2;
 const T_GAME: usize = 3;
 const T_BUSY: usize = 4;
-/// Впереди не игра: проверить ещё раз и закрыть окно без булавки.
-const T_AWAY: usize = 5;
 /// Панель давно закрыта: пора отдать память.
 const T_REST: usize = 6;
 /// Отсчёт лимита на кнопке поиска.
@@ -88,8 +86,12 @@ struct App {
     sweep_missed: bool,
     /// Следующий поиск — по кнопке «Обновить», недавний ответ не подходит.
     how: How,
-    /// С какого момента впереди не игра.
-    away: Option<std::time::Instant>,
+    /// Впереди игра (или окно самой программы, открытое поверх неё).
+    front: bool,
+    /// Какое окно было впереди при последней проверке.
+    seen: HWND,
+    /// Игрок ушёл из игры, и окно без булавки стоит сразу над игрой, а не поверх всех окон.
+    behind: bool,
     busy: u64,
     pos: (i32, i32),
     size: (i32, i32),
@@ -210,7 +212,8 @@ impl App {
         #[cfg(feature = "demo")]
         let text = std::env::var("DEMO_ITEM").ok().and_then(|f| std::fs::read_to_string(f).ok()).ok_or(String::from("нет файла")).or(text);
         self.commit(false);
-        self.from_game = !from_clipboard;
+        self.from_game = !from_clipboard && is_game(unsafe { GetForegroundWindow() });
+        self.front |= self.from_game;
         let item = text.and_then(|t| parse::parse(self.pack, &t));
         let p = &mut self.panel;
         p.gen += 1;
@@ -266,6 +269,7 @@ impl App {
         }
         self.panel.gen += 1;
         self.from_game = true;
+        self.front = true;
         match ocr::capture(ocr::book(self.area().0)) {
             Some(s) => ocr::start(self.hwnd, self.panel.gen, s, self.pack, self.market.clone()),
             None => self.listed(Err("Не удалось сделать снимок экрана.".into())),
@@ -474,7 +478,6 @@ impl App {
         }
         self.redraw();
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             let _ = KillTimer(Some(self.hwnd), T_REST);
             if self.panel.limit.is_some() {
                 SetTimer(Some(self.hwnd), T_LIMIT, 1000, None);
@@ -483,9 +486,102 @@ impl App {
             SetTimer(Some(self.hwnd), T_WATCH, 50, None);
             self.press = input::down(VK_LBUTTON);
             GetAsyncKeyState(VK_LBUTTON.0 as i32); // старые щелчки не считаем
+        }
+        self.raise();
+    }
+
+    /// Поверх всех окон, Esc закрывает.
+    fn raise(&mut self) {
+        self.behind = false;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if !self.esc {
                 self.esc = RegisterHotKey(Some(self.hwnd), HOT_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok();
             }
+        }
+    }
+
+    fn free_esc(&mut self) {
+        if self.esc {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOT_ESC);
+            }
+            self.esc = false;
+        }
+    }
+
+    /// Окно без булавки живёт вместе с игрой. Пока игрок в другом окне, оно стоит сразу над игрой:
+    /// что закрыло игру, закрыло и его, а видна игра — видно и его. Свернули игру — спряталось.
+    fn seat(&mut self) {
+        if !self.visible {
+            return;
+        }
+        if self.front || self.panel.pinned || !self.from_game {
+            if self.behind {
+                self.raise();
+            }
+            return;
+        }
+        unsafe {
+            if !IsWindow(Some(self.game)).as_bool() {
+                log("игра закрыта: окно закрыто вместе с ней");
+                return self.hide();
+            }
+            if !self.behind {
+                self.behind = true;
+                // клавиши нужны той программе, куда ушёл игрок
+                self.free_esc();
+                if self.panel.edit.is_some() {
+                    self.commit(false);
+                    self.redraw();
+                }
+            }
+            if IsIconic(self.game).as_bool() || !IsWindowVisible(self.game).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                return;
+            }
+            let above = GetWindow(self.game, GW_HWNDPREV).unwrap_or(HWND_TOP);
+            if above != self.hwnd || !IsWindowVisible(self.hwnd).as_bool() {
+                let mut how = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                if above == self.hwnd {
+                    how |= SWP_NOZORDER;
+                }
+                let _ = SetWindowPos(self.hwnd, Some(above), 0, 0, 0, 0, how);
+            }
+        }
+    }
+
+    /// Щелчок с прошлой проверки. Без булавки окно закрывает только щелчок по самой игре,
+    /// и только если игрок уже был в ней: щелчок, которым в игру вернулись, не считается.
+    fn watch(&mut self) {
+        // событие Windows о смене окна может опоздать или потеряться, а щелчок судим по тому, что впереди сейчас
+        if unsafe { GetForegroundWindow() } != self.seen {
+            self.foreground();
+        }
+        // младший бит: было нажатие с прошлой проверки, иначе быстрый щелчок потеряется
+        let raw = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16;
+        let fresh = raw & 0x8001 != 0 && !self.press;
+        self.press = raw & 0x8000 != 0;
+        if !fresh || self.panel.pinned {
+            return;
+        }
+        let mut p = POINT::default();
+        let under = unsafe {
+            let _ = GetCursorPos(&mut p);
+            GetAncestor(WindowFromPoint(p), GA_ROOT)
+        };
+        let (x, y) = (p.x - self.pos.0, p.y - self.pos.1);
+        let inside = x >= 0 && y >= 0 && x < self.size.0 && y < self.size.1;
+        if inside && (!self.behind || under == self.hwnd) {
+            return;
+        }
+        // вызвано не из игры (предмет из буфера): жить не с кем, закрывает любой щелчок мимо
+        if !self.from_game || (self.front && under == self.game) {
+            return self.hide();
+        }
+        if self.panel.edit.is_some() {
+            self.commit(false);
+            self.redraw();
         }
     }
 
@@ -494,6 +590,7 @@ impl App {
             return;
         }
         self.visible = false;
+        self.behind = false;
         self.commit(false);
         self.panel.gen += 1;
         self.panel.state = State::Idle;
@@ -501,11 +598,8 @@ impl App {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), T_FADE);
             let _ = KillTimer(Some(self.hwnd), T_WATCH);
-            if self.esc {
-                let _ = UnregisterHotKey(Some(self.hwnd), HOT_ESC);
-                self.esc = false;
-            }
         }
+        self.free_esc();
         unsafe { SetTimer(Some(self.hwnd), T_REST, REST_MS, None) };
     }
 
@@ -549,7 +643,10 @@ impl App {
         match a {
             Act::None | Act::Drag => {}
             Act::Close => return self.hide(),
-            Act::Pin => self.panel.pinned = !self.panel.pinned,
+            Act::Pin => {
+                self.panel.pinned = !self.panel.pinned;
+                self.seat();
+            }
             Act::League => return self.menu(true),
             Act::Gear => return self.menu(false),
             Act::Row(i) => {
@@ -849,6 +946,7 @@ impl App {
         if f.is_invalid() {
             return; // фокус как раз переходит, решим по следующему событию
         }
+        self.seen = f;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(f, Some(&mut pid)) };
         let mine = pid == unsafe { GetCurrentProcessId() };
@@ -877,25 +975,16 @@ impl App {
         }
         if is_game(f) {
             self.from_game = true; // окно на экране вместе с игрой: дальше оно живёт только с ней
-        } else if !mine && self.visible && self.from_game && !self.panel.pinned {
-            // без булавки окно не переживает уход из игры, что бы ни стояло в only_in_game
-            // передний план на миг бывает и у чужих окон: закрываем, если игра не вернулась за треть секунды
-            match self.away {
-                Some(t) if t.elapsed().as_millis() >= 300 => {
-                    log("игра не впереди: окно без булавки закрыто");
-                    self.hide();
-                    self.away = None;
-                }
-                Some(_) => {}
-                None => {
-                    self.away = Some(std::time::Instant::now());
-                    unsafe { SetTimer(Some(self.hwnd), T_AWAY, 350, None) };
-                }
+            if !self.front {
+                self.front = true;
+                // щелчок, которым вернулись в игру, окно не закрывает
+                self.press = input::down(VK_LBUTTON);
+                unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) };
             }
+        } else if !mine {
+            self.front = false;
         }
-        if is_game(f) || mine {
-            self.away = None;
-        }
+        self.seat();
     }
 
     fn reload(&mut self) {
@@ -1139,10 +1228,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_FOREGROUND => app.foreground(),
         // запасной способ заметить игру, если событие Windows потерялось
         WM_TIMER if wp.0 == T_GAME => app.foreground(),
-        WM_TIMER if wp.0 == T_AWAY => {
-            let _ = KillTimer(Some(h), T_AWAY);
-            app.foreground();
-        }
         WM_TIMER if wp.0 == T_BUSY => app.tick(),
         WM_TIMER if wp.0 == T_UPDATE => {
             let _ = KillTimer(Some(h), T_UPDATE);
@@ -1237,22 +1322,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let _ = c.present(h, app.pos.0, app.pos.1, app.alpha as u8);
             }
         }
-        WM_TIMER if wp.0 == T_WATCH => {
-            // нажали мимо панели: убрать её
-            // младший бит: было нажатие с прошлой проверки, иначе быстрый щелчок потеряется
-            let raw = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16;
-            let d = raw & 0x8000 != 0;
-            if raw & 0x8001 != 0 && !app.press && !app.panel.pinned {
-                let mut p = POINT::default();
-                let _ = GetCursorPos(&mut p);
-                let (x, y) = (p.x - app.pos.0, p.y - app.pos.1);
-                if x < 0 || y < 0 || x >= app.size.0 || y >= app.size.1 {
-                    app.commit(false);
-                    app.hide();
-                }
-            }
-            app.press = d;
-        }
+        WM_TIMER if wp.0 == T_WATCH => app.watch(),
         WM_DESTROY => {
             app.tray(NIM_DELETE, None);
             PostQuitMessage(0);
@@ -1318,7 +1388,9 @@ pub fn run() {
             sweep: 0,
             sweep_missed: false,
             how: How::Auto,
-            away: None,
+            front: false,
+            seen: HWND::default(),
+            behind: false,
             game: HWND::default(),
             game_stamp: 0,
             busy: 0,
