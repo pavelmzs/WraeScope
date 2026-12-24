@@ -1739,6 +1739,8 @@ mod ritual {
         check(include_bytes!("shots/grey_ring.png"), 1440, (243, 355), &[("A1", "Hand of Weeping Black"), ("C1", "Coat of Red"), ("A4", "Threaded Light"), ("C4", "Luminous Pace"), ("A7", "Meginord's Girdle"), ("A8", "Beacon of Azis"), ("B8", "Coat of Red"), ("A9", "Omen of Resurgence")]);
         check(include_bytes!("shots/plates.png"), 1440, (245, 353), &[("A1", "Corona of the Red Sun"), ("C1", "Amor Mandragora"), ("A3", "Alkem Eira"), ("C3", "Dunkelhalt"), ("C5", "Omen of Resurgence"), ("A6", "Lycosidae"), ("A10", "Ming's Heart"), ("B10", "Omen of Gambling")]);
         check(include_bytes!("shots/full_hd.png"), 1080, (306, 267), &[("A1", "Radiant Grief"), ("C1", "Leer Cast"), ("A3", "Corona of the Red Sun"), ("C3", "Redbeak"), ("A5", "Crown of the Pale King"), ("A7", "Ligurium Talisman"), ("B7", "Omen of Gambling"), ("A8", "Siegebreaker"), ("A9", "Visage of Ayah")]);
+        // под дарами длинная светлая шкала; снимок друга был увеличен, уменьшен обратно
+        check(include_bytes!("shots/full_bar.png"), 1080, (280, 267), &[("A1", ""), ("B1", "Ming's Heart"), ("C1", "Doomgate"), ("A2", "Venopuncture"), ("B2", "Omen of Greater Exaltation"), ("A3", "Painter's Servant"), ("A5", "Igniferis"), ("A6", "Doomgate"), ("A10", "Glowswarm")]);
         check(include_bytes!("shots/burning_shield.png"), 1080, (243, 267), &[("A1", "Heartbound Loop"), ("B1", "Omen of Bartering"), ("C1", "Slivertongue"), ("A2", "Sculpted Suffering"), ("A5", "Sculpted Suffering"), ("C5", "Redbeak"), ("A8", "Rise of the Phoenix")]);
     }
 
@@ -1809,6 +1811,23 @@ mod ritual {
         // такая же сетка на две трети клетки ниже — это тайник
         assert!(read(&icons, &screen(&icons, &[("Redbeak", 2, 2)], false, 0.66)).is_none());
         assert!(icons.read(&Frame { w: 100, h: 100, px: &[0; 40000] }).is_none());
+    }
+
+    /// У тайника клетки продолжаются ниже, а край шкалы под дарами даёт только одну ровную линию.
+    #[test]
+    fn line_below_is_not_more_cells() {
+        let icons = Icons::load();
+        let mut px = screen(&icons, &[("Redbeak", 2, 2)], false, 0.0);
+        let (cell, y0) = (H as f32 * 0.048813, H as f32 * 0.2468);
+        let x0 = icons.read(&Frame { w: W, h: H, px: &px }).unwrap().0.x;
+        let across = (y0 + 11.0 * cell).round() as usize;
+        (x0 as usize..(x0 + 12.0 * cell) as usize).for_each(|x| px[(across * W + x) * 4..][..3].fill(48));
+        assert!(read(&icons, &px).is_some());
+        for c in 0..=12 {
+            let x = (x0 + c as f32 * cell).round() as usize;
+            ((y0 + 10.0 * cell) as usize..across).for_each(|y| px[(y * W + x) * 4..][..3].fill(48));
+        }
+        assert!(read(&icons, &px).is_none());
     }
 
     /// Сумка персонажа: пять нижних рядов той же сетки, сверху гладкая стена.

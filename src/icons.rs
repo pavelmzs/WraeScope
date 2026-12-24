@@ -198,7 +198,9 @@ fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
         let across = |y: f32, r: f32| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r * cell)).count();
         let (rows, y) = (-span..=span).map(|d| y0 + d as f32).map(|y| ((0..=ROWS).map(|r| across(y, r as f32)).sum::<usize>(), y)).max_by_key(|v| (v.0, -((v.1 - y0).abs() as i32)))?;
         let columns = (0..=COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| near(&|x| upright(x, y + r as f32 * cell), x + c as f32 * cell)).count();
-        Some((x, y, columns, rows, across(y, -1.0).max(across(y, ROWS as f32 + 1.0))))
+        // Шкала под дарами у конца ритуала светлая и длинная, её край похож на линию клеток. У настоящих клеток есть и стенки.
+        let cells = |edge: f32, row: f32| across(y, edge) >= COLS / 2 && (0..=COLS).filter(|&c| near(&|x| upright(x, y + row * cell), x + c as f32 * cell)).count() >= COLS / 3;
+        Some((x, y, columns, rows, cells(-1.0, -1.0) || cells(ROWS as f32 + 1.0, ROWS as f32)))
     };
     // под вещами линии почти не видны, и первый поиск мог ошибиться на целую клетку;
     // зато у занятых клеток цветной фон, а рамка вокруг сетки такого не даёт
@@ -214,7 +216,7 @@ fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
     let whole = half(0).min(half(ROWS / 2 + 1)) * 5 >= COLS * ROWS / 2;
     // Часть линий закрыта вещами. Ниже и выше даров клеток нет, а в тайнике они продолжаются.
     let enough = columns * 4 >= (COLS + 1) * ROWS && rows * 4 >= (ROWS + 1) * COLS;
-    (enough && whole && outside < COLS / 2).then_some(Grid { x, y, cell })
+    (enough && whole && !outside).then_some(Grid { x, y, cell })
 }
 
 /// Кусок снимка, приведённый к размеру образца.
