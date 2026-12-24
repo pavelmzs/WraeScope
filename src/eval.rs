@@ -436,7 +436,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     let mut prop = |text: String, key: &'static str, v: f32, unit: &str, decimal: bool, score: f32| {
         if v > 0.0 {
-            let mut r = num_row(Sect::Props, text, format!("{}{unit}", if decimal { format!("{v:.2}") } else { num(v) }), "equipment_filters", key, v);
+            let mut r = num_row(Sect::Props, text, format!("{}{unit}", if decimal { format!("{v:.2}") } else if v >= 100.0 { num(v.round()) } else { num(v) }), "equipment_filters", key, v);
             r.decimal = decimal || v < 20.0;
             r.score = score;
             rows.push(r);
