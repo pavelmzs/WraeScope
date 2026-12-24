@@ -19,4 +19,13 @@ jobs:
       - name: Выпуск
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" target/x86_64-pc-windows-gnu/release/WraeScope.exe NOTICE.md --title "WraeScope ${GITHUB_REF_NAME#v}" --generate-notes
+        # выпуск могли создать на сайте GitHub вместе с меткой: тогда добавляем в него файлы
+        run: |
+          files="target/x86_64-pc-windows-gnu/release/WraeScope.exe NOTICE.md"
+          title="WraeScope ${GITHUB_REF_NAME#v}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file RELEASE.md
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $files --title "$title" --notes-file RELEASE.md
+          fi
