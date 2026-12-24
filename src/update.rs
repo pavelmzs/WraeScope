@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Метка пробной сборки: у таких сборок номер версии общий. В выпусках её нет.
+const BUILD: Option<&str> = option_env!("WRAESCOPE_BUILD");
+
+/// Номер версии, а у пробной сборки ещё и её метка.
+pub fn named() -> String {
+    BUILD.map_or(VERSION.to_string(), |b| format!("{VERSION}, сборка {b}"))
+}
+
 /// Так файл должен называться в выпуске.
 pub const ASSET: &str = "WraeScope.exe";
 /// С этим ключом старая версия запускает новую.
