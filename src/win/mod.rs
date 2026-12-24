@@ -27,7 +27,7 @@ use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use ui::{Act, Fresh, Hunt, Panel, State, LISTED, MARGIN};
+use ui::{Act, Fresh, Hunt, More, Panel, State, LISTED, MARGIN};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -256,7 +256,7 @@ impl App {
         p.scroll = 0.0;
         p.dirty = false;
         p.show_hidden = false;
-        p.shop = eval::Shop { status: if self.cfg.instant { "securable" } else { "online" }, ..Default::default() };
+        p.shop = eval::Shop::default(); // личный обмен включают на один предмет, на следующий он не переходит
         p.old = None;
         p.open = None;
         coin::retry();
@@ -988,7 +988,9 @@ impl App {
                 open(&url);
             }
             Act::More => {
-                if let State::Done(f, _) = &self.panel.state {
+                // второй щелчок, пока идёт первый запрос, ничего не добавит
+                if let (State::Done(f, _), true) = (&self.panel.state, self.panel.more != More::Busy) {
+                    self.panel.more = More::Busy;
                     let _ = self.net.trade.send(TradeJob::More { gen: self.panel.gen, found: f.clone() });
                 }
             }
@@ -1069,7 +1071,7 @@ impl App {
         let ru = self.panel.item.as_ref().map_or(true, |i| i.russian);
         let list: Vec<(&'static str, &str)> = match n {
             0 => [("", "Любая валюта", "Any currency"), ("divine", "Божественные сферы", "Divine orbs"), ("exalted", "Сферы возвышения", "Exalted orbs"), ("chaos", "Сферы хаоса", "Chaos orbs")].iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect(),
-            1 => [("securable", "Сразу купить", "Instant buyout"), ("online", "Продавец в сети", "Seller online"), ("any", "Все лоты", "All listings")].iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect(),
+            1 => [("securable", "Сразу купить", "Instant buyout"), ("online", "Продавец в сети (личный обмен)", "Seller online (in person)")].iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect(),
             _ => LISTED.iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect(),
         };
         let scale = self.scale();
@@ -1085,10 +1087,6 @@ impl App {
             return;
         }
         *field = list[i].0;
-        if n == 1 {
-            self.cfg.instant = list[i].0 == "securable";
-            self.cfg.save();
-        }
         self.changed(false);
         self.redraw();
     }
@@ -1315,6 +1313,7 @@ impl App {
                 }
                 unsafe { SetTimer(Some(self.hwnd), T_LIMIT, 1000, None) };
                 // «Показать ещё» упёрлось в лимит: найденное остаётся на экране
+                self.panel.more = More::Ready;
                 if !matches!(self.panel.state, State::Done(..)) {
                     self.panel.state = State::Limit;
                 }
@@ -1326,6 +1325,8 @@ impl App {
                 }
                 match r {
                     Ok(f) => self.finish(f),
+                    // «Показать ещё» не вышло: найденная цена остаётся, повторить можно той же кнопкой
+                    Err(Trouble::Other(_)) if matches!(self.panel.state, State::Done(..)) => self.panel.more = More::Failed,
                     Err(Trouble::Other(e)) => self.panel.state = State::Fail(e),
                     Err(Trouble::Ask) => self.panel.state = State::Ask,
                     Err(Trouble::Limit(_)) => {}
@@ -1383,7 +1384,14 @@ impl App {
     }
 
     fn reload(&mut self) {
-        self.cfg = Config::load();
+        self.cfg = match Config::load() {
+            // файл занят: остаёмся с тем, что было
+            c if c.unread => {
+                self.balloon("Настройки не прочитались", "Файл settings.ini занят другой программой. Закрой её и нажми «Перечитать настройки».");
+                Config { unread: true, ..self.cfg.clone() }
+            }
+            c => c,
+        };
         unsafe {
             if self.hot {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOT_CHECK);

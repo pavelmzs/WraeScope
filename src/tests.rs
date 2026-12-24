@@ -1253,7 +1253,7 @@ fn query_is_what_the_window_shows() {
                     (r.min, r.max) = (Some(rnd(50) as f32), (rnd(2) == 0).then(|| 50.0 + rnd(50) as f32));
                 }
             }
-            let shop = Shop { status: ["securable", "online", "any"][rnd(3) as usize], currency: ["", "divine", "chaos"][rnd(3) as usize], listed: ["", "1day"][rnd(2) as usize] };
+            let shop = Shop { status: ["securable", "online"][rnd(2) as usize], currency: ["", "divine", "chaos"][rnd(3) as usize], listed: ["", "1day"][rnd(2) as usize] };
             let q = pl.query(&it, &shop, 0);
             assert_eq!((q.to_string(), pl.levels()), (pl.clone().query(&it, &shop, 0).to_string(), 1));
             let q = &q["query"];
@@ -2191,6 +2191,67 @@ fn uniques_mark_every_line() {
     let pl = plan(&p, &it, 0.1, None);
     let on = |k: Kind| pl.rows.iter().find(|r| r.kind == k).unwrap().on;
     assert_eq!((on(Kind::Enchant), on(Kind::Rune), on(Kind::Explicit)), (true, false, true));
+}
+
+/// Руну вставит любой: собственные числа уникальной вещи ищутся без неё.
+#[test]
+fn rune_stays_out_of_unique_totals() {
+    let pack = Pack::load();
+    let item = |lines: &str| parse(&pack, &format!("Item Class: Boots\nRarity: Unique\nThunderstep\nSteeltoe Boots\n--------\nItem Level: 81\n--------\n{lines}")).unwrap();
+    let stats = |lines: &str| {
+        let it = item(lines);
+        let p = plan(&pack, &it, 0.1, None);
+        p.query(&it, &Shop::default(), 0)["query"]["stats"][0]["filters"].clone()
+    };
+    let one = "{ Unique Modifier }\n+38(30-50)% to Lightning Resistance\n";
+    let rune = "+12% to Cold Resistance (rune)\n--------\n";
+    assert_eq!(stats(&format!("{rune}{one}")), serde_json::json!([{"id": "explicit.stat_1671376347", "value": {"min": 38}}]));
+    // две своих строки складываются как раньше, руна к ним не добавляется
+    let two = format!("{one}{{ Unique Modifier }}\n+20(10-30)% to Fire Resistance\n");
+    let sum = serde_json::json!([{"id": "pseudo.pseudo_total_elemental_resistance", "value": {"min": 58}}]);
+    assert_eq!((stats(&two), stats(&format!("{rune}{two}"))), (sum.clone(), sum));
+    let strong = "+15 to Strength (rune)\n--------\n{ Unique Modifier }\n+20(10-30) to Strength\n";
+    assert_eq!(stats(strong)[0]["value"]["min"], 20);
+}
+
+/// Осквернённую вещь сравниваем с осквернёнными, обычную с обычными; камню карты это не важно.
+#[test]
+fn corrupted_is_marked_at_once() {
+    let pack = Pack::load();
+    let ring = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Virile\" (Tier: 1) }\n+119(100-119) to maximum Life\n";
+    for (text, want) in [(ring.to_string(), "false"), (format!("{ring}--------\nCorrupted\n"), "true")] {
+        let it = parse(&pack, &text).unwrap();
+        let p = plan(&pack, &it, 0.1, None);
+        assert!((0..3).all(|l| p.query(&it, &Shop::default(), l)["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"] == want));
+    }
+}
+
+/// Цена личного обмена не попадает в общую базу.
+#[test]
+fn in_person_price_is_not_shared() {
+    let pack = Pack::load();
+    let it = parse(&pack, "Item Class: Rings\nRarity: Unique\nIgniferis\nRuby Ring\n--------\nItem Level: 80\n").unwrap();
+    let p = plan(&pack, &it, 0.1, None);
+    let lot = |n: u32| crate::price::Listing { ex: Some(n as f32), amount: n as f32, currency: "exalted".into(), seller: n.to_string(), ..Default::default() };
+    let mut f = crate::trade::Found::default();
+    (f.total, f.list) = (6, (1..7).map(lot).collect());
+    assert!(crate::uniq::sight(&p, &it, &Shop::default(), &f).is_some());
+    assert!(crate::uniq::sight(&p, &it, &Shop { status: "online", ..Default::default() }, &f).is_none());
+}
+
+#[test]
+fn settings_survive_any_notepad() {
+    use crate::settings::{decode, Config};
+    let mine = Config { hotkey: "Ctrl+D".into(), slack: 12.5, share: false, league: "Standard".into(), ..Default::default() };
+    let text = mine.text();
+    assert_eq!(Config::parse(&decode(text.as_bytes())), mine);
+    let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    assert_eq!(Config::parse(&decode(&wide)), mine);
+    // Блокнот в кодировке ANSI: русские буквы одним байтом
+    let ansi: Vec<u8> = text.chars().filter_map(|c| match c as u32 { n @ 0..=127 => Some(n as u8), n @ 0x410..=0x44F => Some((n - 0x410 + 0xC0) as u8), _ => None }).collect();
+    assert_eq!(Config::parse(&decode(&ansi)), mine);
+    // прежняя строка про личный обмен больше ничего не значит, запятая в числе подходит
+    assert_eq!(Config::parse("instant = нет\nslack = 12,5\nscale = 1,2\n"), Config { slack: 12.5, scale: 1.2, ..Default::default() });
 }
 
 #[test]

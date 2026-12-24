@@ -196,7 +196,7 @@ pub struct Plan {
 /// Что показывать в списке лотов.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shop {
-    /// securable — мгновенный выкуп, online — продавец в сети, any — все.
+    /// securable — мгновенный выкуп; online — личный обмен с продавцом, который в сети: отдельный режим на один предмет.
     pub status: &'static str,
     /// Валюта цены: "" — любая.
     pub currency: &'static str,
@@ -509,8 +509,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         if f.option != 0 {
             ids.iter_mut().filter(|i| !i.contains('|')).for_each(|i| *i = format!("{i}|{}", f.option));
         }
-        // руны сайт тоже кладёт в эти суммы
-        if let Some(v) = f.value {
+        // Руны сайт тоже кладёт в эти суммы. Но у уникальной вещи ищем её собственные числа, а руну вставит любой:
+        // с ней в сумме отсеялись бы все такие же вещи без руны.
+        if let Some(v) = f.value.filter(|_| !(unique && l.kind == Kind::Rune)) {
             res_sum += ele_res(st.en) * v;
             attr_sum += attribute(st.en) * v;
         }
@@ -608,11 +609,11 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             // У уникальной вещи сумма нужна, только когда она складывается из нескольких строк: «+7» базы и «+86»
             // свойства дают 279 характеристик. Одну строку точнее искать саму по себе, случайную — по её наличию.
             let of = |r: &Row| matches!(&r.target, Target::Stat(i) if it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| pack.stat_at(f.off)).any(|st| part(st.en) && st.ids.split(' ').any(|x| i[0] == x)));
-            let parts: Vec<&Row> = rows.iter().filter(|r| r.sect != Sect::Total && of(r)).collect();
+            let parts: Vec<&Row> = rows.iter().filter(|r| r.sect != Sect::Total && r.kind != Kind::Rune && of(r)).collect();
             if parts.len() < 2 || parts.iter().any(|r| r.random) {
                 continue;
             }
-            let (lo, hi) = it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| (weigh(pack.stat_at(f.off).en), f)).fold((0.0, 0.0), |(a, b), (k, f)| (a + k * f.lo, b + k * f.hi));
+            let (lo, hi) = it.lines.iter().filter(|l| l.kind != Kind::Rune).filter_map(|l| l.found.as_ref()).map(|f| (weigh(pack.stat_at(f.off).en), f)).fold((0.0, 0.0), |(a, b), (k, f)| (a + k * f.lo, b + k * f.hi));
             roll = (hi - lo > 0.001).then_some(Roll { lo, hi });
         }
         let mut r = Row::new(Sect::Total, text, Target::Stat(vec![id.into()]));
@@ -626,7 +627,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         for l in it.lines.iter().filter_map(|l| l.found.as_ref()) {
             let st = pack.stat_at(l.off);
             if part(st.en) {
-                for r in rows.iter_mut().filter(|r| r.sect != Sect::Total) {
+                for r in rows.iter_mut().filter(|r| r.sect != Sect::Total && !(unique && r.kind == Kind::Rune)) {
                     if matches!(&r.target, Target::Stat(i) if st.ids.split(' ').any(|x| i[0] == x)) {
                         r.merged = true
                     }
@@ -721,7 +722,7 @@ impl Plan {
                 Target::Unknown => false,
                 Target::Base => narrow,
                 Target::Rarity => !unique,
-                Target::Corrupted => !it.corrupted && it.category != "Map",
+                Target::Corrupted => it.category != "Map", // и у осквернённой: с неосквернёнными её не сравнить
                 Target::Num(_, "ilvl") => it.rarity == Rarity::Normal && it.ilvl >= 80,
                 Target::Num(_, "rune_sockets") => it.sockets > 2,
                 Target::Num(_, "gem_sockets") => it.sockets >= 4,

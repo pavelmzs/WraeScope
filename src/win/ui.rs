@@ -102,6 +102,14 @@ pub enum State {
     Ask,
 }
 
+/// Кнопка «Показать ещё» под лотами.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum More {
+    Ready,
+    Busy,
+    Failed,
+}
+
 /// Полоса о новой версии программы под заголовком.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fresh {
@@ -118,6 +126,7 @@ pub struct Panel {
     pub state: State,
     /// Прошлые лоты: остаются на экране, пока идёт новый поиск.
     pub old: Option<Found>,
+    pub more: More,
     pub gen: u32,
     /// Условия уже не те, по которым найдена цена: ждём кнопку.
     pub dirty: bool,
@@ -175,6 +184,7 @@ impl Panel {
             plan: None,
             state: State::Idle,
             old: None,
+            more: More::Ready,
             gen: 0,
             dirty: false,
             custom: false,
@@ -236,6 +246,7 @@ impl Panel {
     pub fn done(&mut self, f: Found) {
         let e = estimate(&f.list, f.total, f.relaxed);
         self.old = None;
+        self.more = More::Ready;
         self.state = State::Done(f, e);
         // условия могли поменять, пока шёл поиск
         self.dirty = self.stale();
@@ -837,9 +848,8 @@ impl Panel {
             _ => t("Любая валюта", "Any currency"),
         };
         let who = match self.shop.status {
-            "securable" => t("Сразу купить", "Instant buyout"),
             "online" => t("Продавец в сети", "Seller online"),
-            _ => t("Все лоты", "All listings"),
+            _ => t("Сразу купить", "Instant buyout"),
         };
         let when = LISTED.iter().find(|x| x.0 == self.shop.listed).map_or("", |x| if ru { x.1 } else { x.2 });
         let w = (width - 20.0 - 12.0) / 3.0;
@@ -853,7 +863,7 @@ impl Panel {
                 coin::draw(c, self.shop.currency, r.x + 18.0, r.y + 13.5, 20.0, 1.0);
                 dx = 31.0;
             }
-            c.text(s, F_SMALL, Rect::new(r.x + dx, r.y, r.w - dx - 20.0, r.h), Align::Left, false, TEXT);
+            c.text(s, F_SMALL, Rect::new(r.x + dx, r.y, r.w - dx - 20.0, r.h), Align::Left, false, if i == 1 && self.shop.status == "online" { GOLD } else { TEXT });
             let (cx, cy) = (r.x + r.w - 14.0, r.y + 13.0);
             c.line((cx - 3.5, cy - 1.5), (cx, cy + 2.0), 1.4, DIM);
             c.line((cx, cy + 2.0), (cx + 3.5, cy - 1.5), 1.4, DIM);
@@ -932,9 +942,14 @@ impl Panel {
         }
         if f.more() && fresh && self.limit.is_none() {
             let r = Rect::new(cx, y + 6.0, w, 26.0);
-            let hot = self.hit(r, Act::More);
+            let hot = self.more != More::Busy && self.hit(r, Act::More);
             c.fill(r, 6.0, if hot { CARD_HOT } else { CARD });
-            c.text(t("Показать ещё 10", "Show 10 more"), F_SMALL, r, Align::Center, false, TEXT);
+            let (s, ink) = match self.more {
+                More::Ready => (t("Показать ещё 10", "Show 10 more"), TEXT),
+                More::Busy => (t("Загружаю…", "Loading…"), DIM),
+                More::Failed => (t("Не загрузилось, нажми ещё раз", "Not loaded, press again"), BAD),
+            };
+            c.text(s, F_SMALL, r, Align::Center, false, ink);
             y += 34.0;
         }
         y + 4.0

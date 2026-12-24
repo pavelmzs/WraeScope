@@ -118,9 +118,13 @@ pub struct Sight {
 }
 
 /// Что рассказать сайту об этом поиске. None — цена ничего не говорит о вещи вообще: искали осквернённую,
-/// с гнёздами, за одну валюту или нашли только похожие.
+/// с гнёздами, у продавцов с личным обменом, за одну валюту или нашли только похожие.
 pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found) -> Option<Sight> {
     let name = it.unique_en.clone()?;
+    // цены личного обмена в общую базу не идут: по ним вещь сразу не купить
+    if shop.status != Shop::default().status {
+        return None;
+    }
     let q = plan.query(it, shop, found.relaxed);
     let plain_filters = q["query"]["filters"].as_object()?.iter().all(|(g, f)| {
         f["filters"].as_object().is_some_and(|f| f.iter().all(|(k, v)| g == "misc_filters" && k == "corrupted" && v["option"] == "false"))
