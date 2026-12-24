@@ -104,6 +104,8 @@ pub struct Item {
     pub block: f32,
     pub spirit: f32,
     pub map_tier: u32,
+    /// Итоги путевого камня из шапки: редкость предметов, размер групп, редкость, эффективность монстров, шанс выпадения камня.
+    pub map: [f32; 5],
     pub area_level: u32,
     pub lines: Vec<Line>,
 }
@@ -512,6 +514,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         block: 0.0,
         spirit: 0.0,
         map_tier: 0,
+        map: [0.0; 5],
         area_level: 0,
         lines: vec![],
     };
@@ -590,6 +593,16 @@ fn property(it: &mut Item, l: &str) -> bool {
     }
     if set(&mut lvl, after(l, &["Waystone Tier", "Уровень путевого камня", "Map Tier"]), first) {
         it.map_tier = lvl as u32;
+        return true;
+    }
+    const MAP: [[&str; 2]; 5] = [
+        ["Item Rarity", "Редкость предметов"],
+        ["Pack Size", "Размер групп монстров"],
+        ["Monster Rarity", "Редкость монстров"],
+        ["Monster Effectiveness", "Эффективность монстров"],
+        ["Waystone Drop Chance", "Шанс выпадения путевого камня"],
+    ];
+    if it.category == "Map" && it.map.iter_mut().zip(&MAP).any(|(dst, names)| set(dst, after(l, names), first)) {
         return true;
     }
     if set(&mut lvl, after(l, &["Area Level", "Уровень области"]), first) {
