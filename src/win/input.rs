@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -54,18 +54,22 @@ pub fn clipboard(hwnd: HWND) -> Option<String> {
 }
 
 pub fn set_clipboard(hwnd: HWND, s: &str) {
-    let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    let b: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    put(hwnd, CF_UNICODETEXT.0 as u32, &b);
+}
+
+fn put(hwnd: HWND, kind: u32, data: &[u8]) {
     if !open(hwnd) {
         return;
     }
     unsafe {
         let _ = EmptyClipboard();
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
-            let p = GlobalLock(g) as *mut u16;
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len()) {
+            let p = GlobalLock(g) as *mut u8;
             if !p.is_null() {
-                std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
                 let _ = GlobalUnlock(g);
-                let _ = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(g.0)));
+                let _ = SetClipboardData(kind, Some(HANDLE(g.0)));
             }
         }
         let _ = CloseClipboard();
@@ -173,9 +177,37 @@ fn press_copy(hwnd: HWND, with: &[(VIRTUAL_KEY, u16)], seq: u32, wait: u64) -> O
     found
 }
 
+/// Картинка или файлы, которые лежали в буфере без текста. Их Windows хранит обычным куском памяти.
+fn other(hwnd: HWND) -> Option<(u32, Vec<u8>)> {
+    unsafe {
+        let kind = [CF_HDROP, CF_DIBV5, CF_DIB].map(|k| k.0 as u32).into_iter().find(|k| IsClipboardFormatAvailable(*k).is_ok())?;
+        if !open(hwnd) {
+            return None;
+        }
+        let data = (|| {
+            let g = HGLOBAL(GetClipboardData(kind).ok()?.0);
+            let n = GlobalSize(g);
+            // снимок 8К весит 130 МБ, больше не бывает
+            if n == 0 || n > 140 << 20 {
+                return None;
+            }
+            let p = GlobalLock(g) as *const u8;
+            if p.is_null() {
+                return None;
+            }
+            let v = std::slice::from_raw_parts(p, n).to_vec();
+            let _ = GlobalUnlock(g);
+            Some((kind, v))
+        })();
+        let _ = CloseClipboard();
+        data
+    }
+}
+
 /// Просит игру скопировать предмет под курсором. Старый текст буфера возвращается на место.
 pub fn copy_item(hwnd: HWND) -> Result<String, String> {
     let old = clipboard(hwnd);
+    let thing = if old.is_none() { other(hwnd) } else { None };
     let alt = down(VK_MENU); // для журнала: от этого зависит, что увидит игра
     let seq = unsafe { GetClipboardSequenceNumber() };
     // с Alt игра пишет тиры и границы свойств, но на стопки (осколки, валюту) не отвечает вовсе: им нужен простой Ctrl+C
@@ -193,6 +225,8 @@ pub fn copy_item(hwnd: HWND) -> Result<String, String> {
     if let Some(s) = found {
         if let Some(o) = old.filter(|o| !o.is_empty() && !crate::parse::looks_like_item(o)) {
             set_clipboard(hwnd, &o);
+        } else if let Some((kind, data)) = thing {
+            put(hwnd, kind, &data);
         }
         return Ok(s);
     }

@@ -462,7 +462,8 @@ impl Client {
             return Err(format!("Лимит запросов trade2. Подожди {} с.", w.as_secs() + 1));
         }
         let mut last = String::new();
-        // если адрес молчит, один раз пробуем второй
+        let mut refused: Option<Resp> = None;
+        // если адрес молчит или не пускает (VPN, обслуживание), один раз пробуем второй
         for k in [self.host, 1 - self.host] {
             if late(Instant::now() + w) {
                 last = "Поиск занял слишком много времени.".into();
@@ -474,6 +475,8 @@ impl Client {
                 self.asked = Some(Instant::now());
             }
             match http.send(method, HOSTS[k].0, &format!("{}{path}", HOSTS[k].1), body) {
+                // отказ без объяснения от самого trade2: до него запрос не дошёл
+                Ok(r) if refused.is_none() && (r.status == 403 || r.status >= 500) && serde_json::from_slice::<SearchBody>(&r.body).map_or(true, |b| b.error.is_none()) => refused = Some(r),
                 Ok(r) => {
                     self.host = k;
                     self.status = r.status;
@@ -490,6 +493,10 @@ impl Client {
                 }
                 Err(e) => last = e,
             }
+        }
+        if let Some(r) = refused {
+            self.status = r.status;
+            return Ok(r);
         }
         Err(if last.contains("VPN") { last } else { format!("trade2 не отвечает. {last} Проверь интернет или VPN и нажми «Повторить».") })
     }

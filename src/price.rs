@@ -144,6 +144,11 @@ impl Market {
         self.items.binary_search_by_key(&h, |x| x.0).is_ok_and(|i| self.items[i].1 < 0.0)
     }
 
+    /// Курсы старше шести часов: биржа обновляется раз в час, значит, ни сайт, ни GGG давно не отвечали.
+    pub fn old(&self, now: u64) -> bool {
+        self.epoch > 0 && now.saturating_sub(self.epoch) > 6 * 3600
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -209,6 +214,8 @@ pub struct Estimate {
     pub high: f32,
     /// Лоты дешевле этой цены сочтены приманкой (0 — таких нет).
     pub bait: f32,
+    /// Сколько разных продавцов в оценке, без приманок.
+    pub sellers: usize,
     /// Продавцов меньше `FEW`: это не оценка, а просто цены нескольких лотов от `low` до `high`.
     pub few: bool,
     /// 1 — низкая надёжность, 2 — средняя, 3 — высокая.
@@ -261,7 +268,7 @@ pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
         (5.., _) if spread <= 8.0 => 2,
         _ => 1,
     };
-    Some(Estimate { ex: quantile(s, 0.25), low, high, bait: if skip > 0 { s[0] } else { 0.0 }, few, trust })
+    Some(Estimate { ex: quantile(s, 0.25), low, high, bait: if skip > 0 { s[0] } else { 0.0 }, sellers: s.len(), few, trust })
 }
 
 /// 1234.5 -> "1235", 12.34 -> "12.3", 0.034 -> "0.034"

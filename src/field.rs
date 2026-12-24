@@ -122,7 +122,12 @@ impl Edit {
     pub fn paste(&mut self, s: &str) {
         let s = s.trim().replace(',', ".");
         if s.len() <= LONG && s.chars().all(|c| c.is_ascii_digit() || "-.".contains(c)) && s.parse::<f32>().is_ok() {
-            s.chars().for_each(|c| self.put(c));
+            // минус из буфера ставит знак, а не меняет его: «-5» остаётся отрицательным
+            let bare = s.trim_start_matches('-');
+            bare.chars().for_each(|c| self.put(c));
+            if bare.len() < s.len() && !self.text.starts_with('-') {
+                self.put('-');
+            }
         }
     }
 
