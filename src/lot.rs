@@ -1,0 +1,327 @@
+//! Карточка чужого лота: всё, что игра показывает о вещи, из уже полученного ответа trade2.
+//! Ни одного запроса сверх поиска: здесь только разбор и готовые русские подписи.
+
+use crate::eval::{ele_res, num};
+use crate::pack::{Ns, Pack};
+use crate::parse::translate;
+use serde_json::Value;
+
+/// Свойство вещи: «Броня: 1247». `up` — число улучшено качеством или аффиксами.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prop {
+    pub name: String,
+    pub value: String,
+    pub up: bool,
+}
+
+/// Что за строка: от этого зависят место, цвет и подпись слева.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Enchant,
+    Rune,
+    Implicit,
+    Affix,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mod {
+    pub part: Part,
+    /// «P1», «S3», «P4+P1», пусто — тира нет.
+    pub tier: String,
+    pub text: String,
+}
+
+/// Вещь из лота как она пришла с trade2, по-английски.
+#[derive(Clone, Debug, Default)]
+pub struct Lot {
+    pub base: String,
+    /// Собственное имя уникальной вещи.
+    pub unique: String,
+    pub rarity: String,
+    /// Вид вещи, как его пишет trade2: «Tower Shield».
+    pub kind: String,
+    /// Путь картинки на сервере игры, вида /gen/image/…
+    pub icon: String,
+    /// Размер вещи в клетках.
+    pub cells: (u32, u32),
+    pub ilvl: u32,
+    /// Требования: «Level» 65, «Strength» 91.
+    pub needs: Vec<(String, String)>,
+    pub sockets: usize,
+    pub props: Vec<Prop>,
+    pub skills: Vec<String>,
+    pub mods: Vec<Mod>,
+    /// УВС: всего, физический, стихии.
+    pub dps: [f32; 3],
+    pub corrupted: bool,
+    pub mirrored: bool,
+    pub sanctified: bool,
+    pub unidentified: bool,
+}
+
+/// «[Physical|Physical] Damage» -> «Physical Damage»
+fn clean(s: &str) -> String {
+    let mut o = String::new();
+    let mut r = s;
+    while let Some(a) = r.find('[') {
+        o.push_str(&r[..a]);
+        let Some(b) = r[a..].find(']') else { break };
+        o.push_str(r[a + 1..a + b].rsplit('|').next().unwrap_or(""));
+        r = &r[a + b + 1..];
+    }
+    (o + r).replace('\n', " ")
+}
+
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    v.as_array().into_iter().flatten()
+}
+
+/// Свойство или требование: имя, значения через запятую, улучшено ли.
+fn pair(v: &Value) -> Prop {
+    let values: Vec<&str> = list(&v["values"]).filter_map(|x| x[0].as_str()).collect();
+    let mut name = clean(v["name"].as_str().unwrap_or(""));
+    let mut value = values.join(", ");
+    if v["displayMode"].as_u64() == Some(3) {
+        // значения стоят внутри текста: «Recovers {0} Life over {1} Seconds»
+        for (i, x) in values.iter().enumerate() {
+            name = name.replace(&format!("{{{i}}}"), x);
+        }
+        value.clear();
+    }
+    Prop { name, value: clean(&value), up: list(&v["values"]).any(|x| x[1].as_u64() == Some(1)) }
+}
+
+impl Lot {
+    pub fn read(i: &Value) -> Lot {
+        let text = |k: &str| i[k].as_str().unwrap_or("").to_string();
+        let flag = |k: &str| i[k].as_bool().unwrap_or(false);
+        let mut mods = vec![];
+        for (k, part) in [
+            ("enchantMods", Part::Enchant),
+            ("runeMods", Part::Rune),
+            ("implicitMods", Part::Implicit),
+            ("explicitMods", Part::Affix),
+            ("fracturedMods", Part::Affix),
+            ("desecratedMods", Part::Affix),
+            ("craftedMods", Part::Affix),
+        ] {
+            for m in list(&i[k]) {
+                let text = clean(m["description"].as_str().or(m.as_str()).unwrap_or(""));
+                if !text.is_empty() {
+                    let tier = list(&m["mods"]).filter_map(|x| x["tier"].as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("+");
+                    mods.push(Mod { part, tier, text });
+                }
+            }
+        }
+        let e = |k: &str| i["extended"][k].as_f64().unwrap_or(0.0) as f32;
+        let cell = |k: &str| i[k].as_u64().unwrap_or(1).clamp(1, 4) as u32;
+        // чужие адреса не открываем: только картинки с сервера игры
+        let icon = i["icon"].as_str().and_then(|u| u.strip_prefix("https://web.poecdn.com")).filter(|p| p.starts_with("/gen/image/"));
+        let rarity = text("rarity");
+        Lot {
+            base: text("baseType"),
+            kind: list(&i["properties"]).map(pair).next().filter(|p| p.value.is_empty()).map_or(String::new(), |p| p.name),
+            unique: if rarity == "Unique" { text("name") } else { String::new() },
+            rarity,
+            icon: icon.unwrap_or("").into(),
+            cells: (cell("w"), cell("h")),
+            ilvl: i["ilvl"].as_u64().unwrap_or(0) as u32,
+            needs: list(&i["requirements"]).map(pair).filter(|p| !p.value.is_empty()).map(|p| (p.name, p.value)).collect(),
+            sockets: list(&i["sockets"]).count(),
+            // свойство без значения — это вид вещи, его пишем сами
+            props: list(&i["properties"]).map(pair).filter(|p| !p.value.is_empty() || p.name.contains(' ') && p.name.chars().any(|c| c.is_ascii_digit())).take(12).collect(),
+            skills: list(&i["grantedSkills"]).map(|s| pair(s).value).filter(|s| !s.is_empty()).collect(),
+            mods,
+            dps: [e("dps"), e("pdps"), e("edps")],
+            corrupted: flag("corrupted"),
+            mirrored: flag("mirrored") || flag("duplicated"),
+            sanctified: flag("sanctified"),
+            unidentified: i["identified"].as_bool() == Some(false),
+        }
+    }
+
+    /// Суммы по всей вещи вместе с рунами: сопротивление стихиям и характеристики. None — складывать нечего.
+    pub fn sums(&self) -> (Option<f32>, Option<f32>) {
+        let (mut res, mut attr) = ((0.0, 0), (0.0, 0));
+        for m in &self.mods {
+            // «+38% to Cold Resistance» -> 38 и «#% to Cold Resistance»; у «Bonded: …» числа впереди нет
+            let end = m.text.char_indices().find(|(i, c)| !(c.is_ascii_digit() || *c == '.' || *i == 0 && matches!(c, '+' | '-'))).map_or(m.text.len(), |x| x.0);
+            let Ok(v) = m.text[..end].trim_start_matches('+').parse::<f32>() else { continue };
+            let form = format!("#{}", &m.text[end..]);
+            for (sum, k) in [(&mut res, ele_res(&form)), (&mut attr, attributes(&form))] {
+                if k > 0.0 {
+                    sum.0 += v * k;
+                    sum.1 += 1;
+                }
+            }
+        }
+        let out = |s: (f32, u32)| (s.1 > 1).then_some(s.0);
+        (out(res), out(attr))
+    }
+
+    pub fn title(&self, pack: &Pack, ru: bool) -> (String, String) {
+        let say = |ns, s: &str| pack.item(ns, s).filter(|_| ru).map_or(s.to_string(), |e| e.ru.to_string());
+        (say(Ns::Unique, &self.unique), say(Ns::Item, &self.base))
+    }
+
+    /// Вид вещи: «Ростовой щит». В базе он бывает общим («Щит»), поэтому сначала слово trade2.
+    pub fn class(&self, pack: &Pack, ru: bool) -> &str {
+        let c = pack.item(Ns::Item, &self.base).map_or("", |e| e.category);
+        let named = CLASSES.iter().find(|x| x.1.eq_ignore_ascii_case(&self.kind)).or_else(|| CLASSES.iter().find(|x| x.0 == c));
+        named.map_or("", |x| if ru { x.2 } else { x.1 })
+    }
+
+    /// «Требует: уровень 65, 91 сила».
+    pub fn requires(&self, ru: bool) -> String {
+        let one = |(n, v): &(String, String)| {
+            let short = |s: &'static str| format!("{v} {s}");
+            match (n.as_str(), ru) {
+                ("Level", true) => format!("уровень {v}"),
+                ("Level", false) => format!("Level {v}"),
+                ("Str" | "Strength", true) => short("силы"),
+                ("Dex" | "Dexterity", true) => short("ловкости"),
+                ("Int" | "Intelligence", true) => short("интеллекта"),
+                _ => format!("{v} {n}"),
+            }
+        };
+        self.needs.iter().map(one).collect::<Vec<_>>().join(", ")
+    }
+
+    /// «Поднять щит», «Искра 18 уровня». Имени нет в базе — остаётся английское.
+    pub fn skill(pack: &Pack, s: &str, ru: bool) -> String {
+        if !ru {
+            return s.into();
+        }
+        let (level, name) = match s.strip_prefix("Level ").and_then(|r| r.split_once(' ')) {
+            Some((n, name)) if n.chars().all(|c| c.is_ascii_digit()) => (Some(n), name),
+            _ => (None, s),
+        };
+        let name = match name {
+            "Raise Shield" => "Поднять щит".into(),
+            _ => pack.item(Ns::Gem, name).map_or(name.to_string(), |e| e.ru.to_string()),
+        };
+        level.map_or(name.clone(), |n| format!("{name} {n} уровня"))
+    }
+
+    pub fn say(pack: &Pack, s: &str, ru: bool) -> String {
+        if ru { translate(pack, s) } else { s.into() }
+    }
+
+    /// Состояние вещи: осквернена, отражена и так далее.
+    pub fn marks(&self, ru: bool) -> Vec<&'static str> {
+        [(self.unidentified, "Неопознано", "Unidentified"), (self.corrupted, "Осквернено", "Corrupted"), (self.mirrored, "Отражено", "Mirrored"), (self.sanctified, "Освящено", "Sanctified")]
+            .iter()
+            .filter(|x| x.0)
+            .map(|x| if ru { x.1 } else { x.2 })
+            .collect()
+    }
+
+    /// Итоговые строки под свойствами.
+    pub fn totals(&self, ru: bool) -> Vec<String> {
+        let sign = |v: f32| format!("{}{}", if v < 0.0 { "" } else { "+" }, num(v));
+        let (res, attr) = self.sums();
+        let mut out = vec![];
+        if let Some(v) = res {
+            out.push(if ru { format!("Всего {}% сопротивления стихиям", sign(v)) } else { format!("{}% total Elemental Resistance", sign(v)) });
+        }
+        if let Some(v) = attr {
+            out.push(if ru { format!("Всего {} к характеристикам", sign(v)) } else { format!("{} total to Attributes", sign(v)) });
+        }
+        out
+    }
+
+    /// «УВС: 651» и из чего он состоит.
+    pub fn power(&self, ru: bool) -> Option<(String, String)> {
+        let [all, phys, ele] = self.dps;
+        if all <= 0.0 {
+            return None;
+        }
+        let part = |v: f32, r: &str, e: &str| (v > 0.0 && v < all).then(|| format!("{} {v:.0}", if ru { r } else { e }));
+        let parts: Vec<String> = [part(phys, "физ.", "phys"), part(ele, "стихии", "elemental")].into_iter().flatten().collect();
+        Some((if ru { "УВС" } else { "DPS" }.into(), if parts.is_empty() { format!("{all:.0}") } else { format!("{all:.0}  ({})", parts.join(", ")) }))
+    }
+}
+
+fn attributes(form: &str) -> f32 {
+    match form {
+        "# to all Attributes" => 3.0,
+        "# to Strength and Dexterity" | "# to Strength and Intelligence" | "# to Dexterity and Intelligence" => 2.0,
+        "# to Strength" | "# to Dexterity" | "# to Intelligence" => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Название свойства по-русски, как в игре. Незнакомое остаётся английским.
+pub fn label(name: &str) -> &str {
+    PROPS.iter().find(|x| x.0.eq_ignore_ascii_case(name)).map_or(name, |x| x.1)
+}
+
+const PROPS: [(&str, &str); 27] = [
+    ("Quality", "Качество"),
+    ("Armour", "Броня"),
+    ("Evasion Rating", "Уклонение"),
+    ("Evasion", "Уклонение"),
+    ("Energy Shield", "Энергетический щит"),
+    ("Block chance", "Шанс блока"),
+    ("Chance to Block", "Шанс блока"),
+    ("Spirit", "Дух"),
+    ("Physical Damage", "Физический урон"),
+    ("Elemental Damage", "Урон от стихий"),
+    ("Fire Damage", "Урон от огня"),
+    ("Cold Damage", "Урон от холода"),
+    ("Lightning Damage", "Урон от молнии"),
+    ("Chaos Damage", "Урон хаосом"),
+    ("Critical Hit Chance", "Шанс крит. попадания"),
+    ("Attacks per Second", "Атак в секунду"),
+    ("Reload Time", "Время перезарядки"),
+    ("Level", "Уровень"),
+    ("Monster Level", "Уровень монстров"),
+    ("Item Rarity", "Редкость предметов"),
+    ("Pack Size", "Размер групп монстров"),
+    ("Magic Monsters", "Волшебные монстры"),
+    ("Rare Monsters", "Редкие монстры"),
+    ("Monster Rarity", "Редкость монстров"),
+    ("Monster Effectiveness", "Эффективность монстров"),
+    ("Stack Size", "Размер стопки"),
+    ("Limited to", "Не больше"),
+];
+
+/// Класс в базе, по-английски, по-русски.
+const CLASSES: [(&str, &str, &str); 36] = [
+    ("Amulet", "Amulet", "Амулет"),
+    ("Belt", "Belt", "Пояс"),
+    ("Ring", "Ring", "Кольцо"),
+    ("Body Armour", "Body Armour", "Нательный доспех"),
+    ("Helmet", "Helmet", "Шлем"),
+    ("Gloves", "Gloves", "Перчатки"),
+    ("Boots", "Boots", "Сапоги"),
+    ("Shield", "Shield", "Щит"),
+    ("TowerShield", "Tower Shield", "Ростовой щит"),
+    ("CrestShield", "Crest Shield", "Гербовый щит"),
+    ("Buckler", "Buckler", "Баклер"),
+    ("Targe", "Targe", "Тарджет"),
+    ("Focus", "Focus", "Фокус"),
+    ("Quiver", "Quiver", "Колчан"),
+    ("Bow", "Bow", "Лук"),
+    ("Crossbow", "Crossbow", "Самострел"),
+    ("Wand", "Wand", "Жезл"),
+    ("Staff", "Staff", "Посох"),
+    ("Warstaff", "Quarterstaff", "Боевой посох"),
+    ("One Hand Mace", "One Hand Mace", "Одноручная булава"),
+    ("Two Hand Mace", "Two Hand Mace", "Двуручная булава"),
+    ("One Hand Sword", "One Hand Sword", "Одноручный меч"),
+    ("Two Hand Sword", "Two Hand Sword", "Двуручный меч"),
+    ("One Hand Axe", "One Hand Axe", "Одноручный топор"),
+    ("Two Hand Axe", "Two Hand Axe", "Двуручный топор"),
+    ("Dagger", "Dagger", "Кинжал"),
+    ("Claw", "Claw", "Коготь"),
+    ("Flail", "Flail", "Кистень"),
+    ("Spear", "Spear", "Копьё"),
+    ("Sceptre", "Sceptre", "Скипетр"),
+    ("Talisman", "Talisman", "Талисман"),
+    ("Jewel", "Jewel", "Самоцвет"),
+    ("Map", "Waystone", "Путевой камень"),
+    ("TowerAugment", "Tablet", "Плитка"),
+    ("Charm", "Charm", "Оберег"),
+    ("Relic", "Relic", "Реликвия"),
+];

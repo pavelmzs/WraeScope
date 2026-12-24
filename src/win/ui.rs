@@ -5,9 +5,10 @@
 use super::coin;
 use super::paint::*;
 use crate::eval::{num, Plan, Preset, Row, Sect, Shop, Target};
+use crate::lot::{Lot, Part};
 use crate::pack::Pack;
-use crate::parse::{translate, Item, Kind, Rarity};
-use crate::price::{estimate, BASIS, money, pretty, Estimate, Listing, Market};
+use crate::parse::{Item, Kind, Rarity};
+use crate::price::{estimate, money, pretty, Estimate, Market, BASIS};
 use crate::trade::Found;
 use std::time::Instant;
 
@@ -798,7 +799,7 @@ impl Panel {
             cell(c, 4, y, 27.0, &age(self.now.saturating_sub(l.indexed) / 60, ru), F_SMALL, DIM);
             y += 27.0;
             if open {
-                y = lot(c, pack, l, cx, y, w, ru);
+                y = lot(c, pack, &l.item, cx, y, w, ru);
             }
             c.line((cx + 4.0, y), (cx + w - 4.0, y), 1.0, Color(LINE.0, 0.45));
         }
@@ -896,35 +897,136 @@ fn flow(c: &mut Canvas, r: Rect, bits: &[Bit]) {
     }
 }
 
-/// Раскрытый лот: база и все его свойства с тирами.
-fn lot(c: &mut Canvas, pack: &Pack, l: &Listing, x: f32, mut y: f32, w: f32, ru: bool) -> f32 {
-    let say = |s: &str| if ru { translate(pack, s) } else { s.to_string() };
-    let rows: Vec<(String, String, f32)> = l
-        .mods
+/// Раскрытый лот — та же карточка, что в игре: картинка, база, требования, защита или урон,
+/// все свойства с тирами, а под ними суммы и пометки.
+fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -> f32 {
+    /// Строка карточки: подпись слева, текст, выделенное число, цвета и высота.
+    struct Line {
+        tag: String,
+        text: String,
+        val: String,
+        ink: Color,
+        val_ink: Color,
+        h: f32,
+    }
+    const SIDE: f32 = 86.0;
+    let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+    let tint = match l.rarity.as_str() {
+        "Magic" => Color(0x9AA0FF, 1.0),
+        "Rare" => Color(0xF0DC6E, 1.0),
+        "Unique" => Color(0xD9803F, 1.0),
+        _ => TEXT,
+    };
+    // куски карточки, между ними черта
+    let mut parts: Vec<Vec<Line>> = vec![];
+    let plain = |text: String, val: String, val_ink: Color| Line { tag: String::new(), text, val, ink: DIM, val_ink, h: 18.0 };
+
+    let mut head = vec![];
+    let class = l.class(pack, ru);
+    if !class.is_empty() {
+        head.push(plain(class.into(), String::new(), TEXT));
+    }
+    if l.ilvl > 0 {
+        head.push(plain(t("Уровень предмета:", "Item level:").into(), l.ilvl.to_string(), TEXT));
+    }
+    if !l.needs.is_empty() {
+        head.push(plain(t("Требуется:", "Requires:").into(), l.requires(ru), TEXT));
+    }
+    if l.sockets > 0 {
+        head.push(plain(t("Гнёзда:", "Sockets:").into(), l.sockets.to_string(), TEXT));
+    }
+    parts.push(head);
+
+    let mut props: Vec<Line> = l
+        .props
         .iter()
-        .map(|(t, s)| {
-            let s = say(s);
-            let h = c.measure(&s, F_SMALL, w - 80.0, true).1 + 3.0;
-            (t.clone(), s, h)
+        .map(|p| {
+            let name = if ru { crate::lot::label(&p.name) } else { &p.name };
+            plain(if p.value.is_empty() { name.into() } else { format!("{name}:") }, p.value.clone(), if p.up { MOD } else { TEXT })
         })
         .collect();
-    let h = 24.0 + rows.iter().map(|r| r.2).sum::<f32>() + 6.0;
-    c.fill(Rect::new(x, y, w, h), 5.0, Color(0x0F1114, 1.0));
-    let base = if ru { pack.item(crate::pack::Ns::Item, &l.name).map_or(l.name.clone(), |e| e.ru.to_string()) } else { l.name.clone() };
-    c.text(&base, F_LABEL, Rect::new(x, y + 3.0, w, 20.0), Align::Center, false, Color(0xF0DC6E, 1.0));
-    let from = y;
-    y += 24.0;
-    for (t, s, rh) in rows {
-        let col = match t.chars().next() {
-            Some('P') => PREFIX,
-            Some('S') => SUFFIX,
-            _ => FAINT,
-        };
-        c.text(&t, F_TINY, Rect::new(x + 4.0, y, 36.0, rh), Align::Center, false, col);
-        c.text(&s, F_SMALL, Rect::new(x + 40.0, y, w - 80.0, rh), Align::Center, true, if col.0 == FAINT.0 { RUNE } else { MOD });
-        y += rh;
+    if let Some((name, v)) = l.power(ru) {
+        props.push(plain(format!("{name}:"), v, GOLD));
     }
-    from + h
+    parts.push(props);
+
+    let mods = |c: &mut Canvas, part: Part| -> Vec<Line> {
+        l.mods
+            .iter()
+            .filter(|m| m.part == part)
+            .map(|m| {
+                let text = Lot::say(pack, &m.text, ru);
+                let h = c.measure(&text, F_SMALL, w - 2.0 * 52.0, true).1 + 4.0;
+                let (tag, ink) = match part {
+                    Part::Enchant => (t("чары", "ench").to_string(), RUNE),
+                    Part::Rune => (t("руна", "rune").to_string(), RUNE),
+                    _ => (m.tier.clone(), MOD),
+                };
+                Line { tag, text, val: String::new(), ink, val_ink: TEXT, h }
+            })
+            .collect()
+    };
+    parts.push(mods(c, Part::Enchant));
+    parts.push(mods(c, Part::Rune));
+    parts.push(l.skills.iter().map(|s| Line { ink: MOD, ..plain(format!("{} {}", t("Дарует умение:", "Grants Skill:"), Lot::skill(pack, s, ru)), String::new(), TEXT) }).collect());
+    parts.push(mods(c, Part::Implicit));
+    parts.push(mods(c, Part::Affix));
+    parts.push(l.totals(ru).into_iter().map(|s| Line { ink: TEXT, ..plain(s, String::new(), TEXT) }).collect());
+    parts.push(l.marks(ru).into_iter().map(|s| Line { ink: BAD, ..plain(s.into(), String::new(), TEXT) }).collect());
+
+    let (own, base) = l.title(pack, ru);
+    let name = if own.is_empty() { base } else { format!("{own}  ·  {base}") };
+    const TOP: f32 = 26.0;
+    const GAP: f32 = 7.0;
+    // шапка и числа стоят рядом с картинкой, остальное — под ней
+    let tall = |p: &[Vec<Line>]| p.iter().filter(|p| !p.is_empty()).map(|p| p.iter().map(|l| l.h).sum::<f32>() + GAP).sum::<f32>();
+    let art = if l.icon.is_empty() { 0.0 } else { (SIDE * l.cells.1 as f32 / l.cells.0 as f32).clamp(44.0, 118.0) };
+    let first = tall(&parts[..2]).max(if art > 0.0 { art + GAP } else { 0.0 });
+    let h = TOP + first + tall(&parts[2..]) + 4.0;
+    c.fill(Rect::new(x, y, w, h), 5.0, Color(0x0F1114, 1.0));
+    c.text(&name, F_BOLD, Rect::new(x + 8.0, y + 4.0, w - 16.0, 20.0), Align::Center, false, tint);
+    if art > 0.0 {
+        super::art::draw(c, &l.icon, Rect::new(x + 12.0, y + TOP, SIDE, art), 1.0);
+    }
+
+    let mut at = y + TOP;
+    let mut drawn = false;
+    for (n, part) in parts.iter().enumerate() {
+        if n == 2 {
+            at = y + TOP + first;
+        }
+        if part.is_empty() {
+            continue;
+        }
+        if drawn {
+            let m = x + w / 2.0;
+            c.line((m - 70.0, at - GAP / 2.0 + 0.5), (m + 70.0, at - GAP / 2.0 + 0.5), 1.0, Color(0xE0AE4F, 0.28));
+        }
+        drawn = true;
+        for l in part {
+            if !l.tag.is_empty() {
+                let col = match l.tag.chars().next() {
+                    Some('P') => PREFIX,
+                    Some('S') => SUFFIX,
+                    _ => FAINT,
+                };
+                c.text(&l.tag, if col.0 == FAINT.0 { F_TINY } else { F_LABEL }, Rect::new(x + 4.0, at, 46.0, l.h), Align::Center, false, col);
+            }
+            if l.val.is_empty() {
+                c.text(&l.text, F_SMALL, Rect::new(x + 52.0, at, w - 104.0, l.h), Align::Center, true, l.ink);
+            } else {
+                // подпись серая, число яркое, вместе по центру
+                let a = c.measure(&l.text, F_SMALL, w, false).0 + 4.0;
+                let b = c.measure(&l.val, F_LABEL, w, false).0;
+                let sx = x + (w - a - b) / 2.0;
+                c.text(&l.text, F_SMALL, Rect::new(sx, at, a + 2.0, l.h), Align::Left, false, l.ink);
+                c.text(&l.val, F_LABEL, Rect::new(sx + a, at, b + 6.0, l.h), Align::Left, false, l.val_ink);
+            }
+            at += l.h;
+        }
+        at += GAP;
+    }
+    y + h
 }
 
 /// Варианты «когда выставлено»: код trade2, по-русски, по-английски.

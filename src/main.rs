@@ -4,6 +4,7 @@
 
 mod eval;
 mod league;
+mod lot;
 mod meta;
 mod pack;
 mod parse;

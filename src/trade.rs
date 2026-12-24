@@ -161,31 +161,8 @@ fn listing(v: &Value) -> Option<Listing> {
     }
     stats.sort();
     stats.dedup();
-    // «[Physical|Physical] Damage» -> «Physical Damage»
-    let clean = |s: &str| {
-        let mut o = String::new();
-        let mut r = s;
-        while let Some(a) = r.find('[') {
-            o.push_str(&r[..a]);
-            let Some(b) = r[a..].find(']') else { break };
-            o.push_str(r[a + 1..a + b].rsplit('|').next().unwrap_or(""));
-            r = &r[a + b + 1..];
-        }
-        o + r
-    };
-    let mut mods = vec![];
-    for k in ["runeMods", "implicitMods", "explicitMods", "fracturedMods", "desecratedMods", "craftedMods"] {
-        for m in i[k].as_array().into_iter().flatten() {
-            let text = clean(m["description"].as_str().or(m.as_str()).unwrap_or(""));
-            let tier = m["mods"].as_array().into_iter().flatten().filter_map(|x| x["tier"].as_str()).collect::<Vec<_>>().join("+");
-            if !text.is_empty() {
-                mods.push((if k == "runeMods" { "руна".into() } else { tier }, text));
-            }
-        }
-    }
     Some(Listing {
-        name: i["baseType"].as_str().unwrap_or("").into(),
-        mods,
+        item: crate::lot::Lot::read(i),
         amount: f(&p["amount"]),
         currency: p["currency"].as_str()?.into(),
         ex: None,
