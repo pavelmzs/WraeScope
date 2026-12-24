@@ -2073,3 +2073,35 @@ fn unique_skill_level_is_searched() {
         assert!(f.iter().any(|x| x["id"] == "explicit.stat_1379411836"), "{f:#?}");
     }
 }
+
+#[test]
+fn field_keeps_number() {
+    use crate::field::{Edit, Key};
+    let press = |e: &mut Edit, keys: &[Key]| keys.iter().for_each(|k| e.press(*k));
+    // щёлкнули и ушли: число на месте, ничего не изменилось, даже если на экране оно округлено
+    let e = Edit::new(3, false, Some(22.54));
+    assert_eq!((e.text.as_str(), e.caret, e.result()), ("22.5", 4, None));
+    // 22.5 -> 25 -> 125
+    let mut e = e;
+    press(&mut e, &[Key::Left, Key::Back, Key::Left, Key::Delete]);
+    assert_eq!((e.text.as_str(), e.result()), ("25", Some(Some(25.0))));
+    press(&mut e, &[Key::Home, Key::Char('1')]);
+    assert_eq!((e.text.as_str(), e.caret, e.result()), ("125", 1, Some(Some(125.0))));
+    // минус меняет знак, цифра перед ним не встаёт, вторая точка не нужна
+    let mut e = Edit::new(0, true, Some(-23.0));
+    press(&mut e, &[Key::Home, Key::Char('1')]);
+    assert_eq!(e.text, "-123");
+    press(&mut e, &[Key::Char('-'), Key::End, Key::Char('.'), Key::Char('.'), Key::Char('5')]);
+    assert_eq!((e.text.as_str(), e.result()), ("123.5", Some(Some(123.5))));
+    // стёрли всё: границы нет; пустое поле, которое не трогали, ничего не меняет
+    let mut e = Edit::new(0, false, Some(7.0));
+    press(&mut e, &[Key::Back, Key::Back]);
+    assert_eq!(e.result(), Some(None));
+    assert_eq!(Edit::new(0, true, None).result(), None);
+    // щелчок ставит курсор к ближайшему краю цифры
+    let mut e = Edit::new(0, false, Some(100.0));
+    for (x, at) in [(-5.0, 0), (6.0, 1), (11.0, 2), (90.0, 3)] {
+        e.point(x, |s| s.len() as f32 * 6.0);
+        assert_eq!(e.caret, at);
+    }
+}

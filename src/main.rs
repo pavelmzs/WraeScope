@@ -3,6 +3,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod eval;
+mod field;
 mod icons;
 mod league;
 mod lot;
