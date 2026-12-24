@@ -360,13 +360,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     let gear = category.is_some();
     let weapon = is_weapon(&it.category);
     let attack = weapon && !is_caster(&it.category) && it.aps > 0.0;
+    // trade2 сравнивает неосквернённые вещи так, будто их довели до качества 20%, и числа здесь всегда такие же
     let q20 = if it.corrupted || it.quality >= 20.0 { 1.0 } else { 1.2 / (1.0 + it.quality / 100.0) };
-    // trade2 сравнивает неосквернённые вещи так, будто их довели до качества 20%, и число здесь тоже такое
-    let full = |r: &str, e: &str| match (q20 > 1.001, ru) {
-        (false, _) => t(r, e),
-        (_, true) => format!("{} при качестве 20%:", r.trim_end_matches(':')),
-        _ => format!("{} at 20% quality:", e.trim_end_matches(':')),
-    };
     let mut rows: Vec<Row> = vec![];
 
     // ---------------------------------------------------------------- шапка предмета
@@ -431,8 +426,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         // насколько DPS похож на дорогие вещи этого класса
         let rank = class.and_then(|c| c.power_at(all)).map_or(60.0, |x| (38.0 + 34.0 * x).clamp(20.0, 92.0));
         let sc = |k: &str| if k == lead { rank } else { rank * 0.6 };
-        prop(if p > 0.0 { full("УВС:", "DPS:") } else { t("УВС:", "DPS:") }, "dps", all, "", false, sc("dps"));
-        prop(full("Физический УВС:", "Physical DPS:"), "pdps", p, "", false, sc("pdps"));
+        prop(t("УВС:", "DPS:"), "dps", all, "", false, sc("dps"));
+        prop(t("Физический УВС:", "Physical DPS:"), "pdps", p, "", false, sc("pdps"));
         prop(t("Стихийный УВС:", "Elemental DPS:"), "edps", e, "", false, sc("edps"));
         prop(t("Шанс крит. попадания:", "Critical hit chance:"), "crit", it.crit, "%", true, -1.0);
         prop(t("Атак в секунду:", "Attacks per second:"), "aps", it.aps, "", true, -1.0);
@@ -441,9 +436,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         let sum = (it.armour + it.evasion + it.es) * q20;
         let rank = class.and_then(|c| c.power_at(sum)).map(|x| (38.0 + 34.0 * x).clamp(20.0, 90.0));
         for (key, v, base, name) in [
-            ("ar", it.armour, it.base_armour[0], full("Броня:", "Armour:")),
-            ("ev", it.evasion, it.base_armour[1], full("Уклонение:", "Evasion:")),
-            ("es", it.es, it.base_armour[2], full("Энергетический щит:", "Energy shield:")),
+            ("ar", it.armour, it.base_armour[0], t("Броня:", "Armour:")),
+            ("ev", it.evasion, it.base_armour[1], t("Уклонение:", "Evasion:")),
+            ("es", it.es, it.base_armour[2], t("Энергетический щит:", "Energy shield:")),
         ] {
             // чистая база при 20% качества даёт 1.2, хороший крафт от 2
             let gain = if base > 0.0 { v * q20 / (base * 1.2) } else { 1.0 };

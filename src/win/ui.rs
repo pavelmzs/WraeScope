@@ -1090,7 +1090,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
         .iter()
         .map(|p| {
             let name = if ru { crate::lot::label(&p.name) } else { &p.name };
-            plain(if p.value.is_empty() { name.into() } else { format!("{name}:") }, l.value(p, ru), if p.up { MOD } else { TEXT })
+            plain(if p.value.is_empty() { name.into() } else { format!("{name}:") }, l.value(p), if p.up { MOD } else { TEXT })
         })
         .collect();
     if let Some((name, v)) = l.power(ru) {
