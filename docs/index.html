@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WraeScope: цены предметов в Path of Exile 2</title>
+<meta name="description" content="Бесплатный оверлей для Path of Exile 2. Наведи курсор на предмет, нажми Alt+E и увидишь примерную цену и похожие лоты.">
+<meta name="theme-color" content="#120d0f">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="ru_RU">
+<meta property="og:title" content="WraeScope: цены предметов в Path of Exile 2">
+<meta property="og:description" content="Наведи курсор на предмет, нажми Alt+E и увидишь примерную цену и похожие лоты.">
+<meta property="og:url" content="https://pavelmzs.github.io/WraeScope/">
+<meta property="og:image" content="https://pavelmzs.github.io/WraeScope/img/share.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/Forum-400-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="logo" href="#top"><img src="icon.svg" alt="" width="30" height="30">WraeScope</a>
+  <nav aria-label="Разделы">
+    <a href="#expedition">Экспедиция</a>
+    <a href="#lots">Лоты</a>
+    <a href="#modes">Режимы</a>
+    <a href="#install">Установка</a>
+    <a href="#faq">Вопросы</a>
+  </nav>
+  <a class="gh" href="https://github.com/pavelmzs/WraeScope">GitHub</a>
+</header>
+
+<main id="top">
+<section class="hero">
+  <div class="say">
+    <h1>Узнай цену, <br>не выходя из игры</h1>
+    <p>Наведи курсор на предмет в Path of Exile 2, нажми <kbd>Alt</kbd> + <kbd>E</kbd>, и&nbsp;рядом откроется окно с примерной ценой и похожими лотами.</p>
+    <a class="get" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope</a>
+    <p class="meta">Бесплатно, для Windows. Один файл, 1,6 МБ<span id="ver"></span></p>
+  </div>
+  <div class="stage">
+    <span class="drop" aria-hidden="true">Большой меч</span>
+    <div class="win"><img src="img/window.webp" width="1092" height="2138" fetchpriority="high" alt="Окно WraeScope: свойства редкого двуручного меча, оценочная стоимость 6 божественных сфер и список похожих лотов"></div>
+  </div>
+</section>
+
+<section class="exp" id="expedition">
+  <div class="in">
+    <img class="shot" src="img/expedition.webp" width="808" height="956" loading="lazy" alt="Список наград экспедиции: сверху божественная сфера, ниже сферы отмены, удачи, хаоса и другие по убыванию цены">
+    <div>
+      <h2>Какую награду экспедиции взять</h2>
+      <p>Открой у останца книгу «Рунотворческие комбинации», наведи на неё курсор и нажми ту же клавишу. Программа прочитает названия и покажет награды по цене: самая дорогая сверху.</p>
+      <p>Количество она учитывает: у трёх сфер хаоса будет и общая цена, и цена за штуку. Если список длинный, прокрути книгу и нажми <kbd>Alt</kbd> + <kbd>E</kbd> ещё раз, новые строки добавятся.</p>
+    </div>
+  </div>
+</section>
+
+<section class="lots" id="lots">
+  <div class="in">
+    <div>
+      <h2>Лот целиком, со всеми свойствами</h2>
+      <p>Щёлкни по лоту в списке, и он раскроется прямо в окне. Видно, за что просят такую цену и чем чужая вещь лучше твоей.</p>
+      <dl>
+        <div><dt>УВС и защита</dt><dd>итог по всей вещи, а не только строки свойств</dd></div>
+        <div><dt>Тиры</dt><dd>P у префиксов, S у суффиксов, 1 самый высокий</dd></div>
+        <div><dt>Руны и гнёзда</dt><dd>отдельно от собственных свойств</dd></div>
+        <div><dt>Требования</dt><dd>уровень, сила, ловкость, интеллект</dd></div>
+      </dl>
+    </div>
+    <img class="shot" src="img/lot.webp" width="1056" height="968" loading="lazy" alt="Раскрытый лот: сбалансированный длинный меч, УВС 693, руны, префиксы и суффиксы с тирами">
+  </div>
+</section>
+
+<section class="modes" id="modes">
+  <div class="in">
+    <h2>Насколько похожие вещи искать</h2>
+    <p class="lead">Программа сама отмечает важные строки. Щёлкни по любой, чтобы включить её или убрать, а режимом выбери, насколько близкие числа подойдут. Вот что он сделает с мечом, у которого физический УВС 542,5.</p>
+    <ul>
+      <li><h3>Точное совпадение</h3><span class="bar"><i style="--from:75%"></i></span><b>от 542,5</b><p>Не хуже твоей вещи.</p></li>
+      <li><h3>Быстрая цена</h3><span class="bar"><i style="--from:50%"></i></span><b>от 515</b><p>Запас 5%. Включена сразу.</p></li>
+      <li><h3>Расширенный</h3><span class="bar"><i style="--from:25%"></i></span><b>от 488</b><p>Запас 10%, когда лотов мало.</p></li>
+    </ul>
+  </div>
+</section>
+
+<section class="install" id="install">
+  <div class="in">
+    <h2>Запуск за минуту</h2>
+    <ol>
+      <li><h3>Скачай файл</h3><p>Установка не нужна. Положи <b>WraeScope.exe</b> куда удобно и запусти. Рядом с часами появится золотой кристалл.</p></li>
+      <li><h3>Включи окно без рамки</h3><p>В настройках графики игры выбери «Оконный без рамки». Поверх полноэкранного режима окно не видно.</p></li>
+      <li><h3>Нажми Alt + E</h3><p>Наведи курсор на предмет и нажми клавишу. Другую можно назначить в настройках.</p></li>
+    </ol>
+    <aside>
+      <h3>Windows показала синее окно?</h3>
+      <p>У программы нет платной цифровой подписи, поэтому Windows может написать «Система Windows защитила ваш компьютер». Нажми <b>Подробнее</b>, затем <b>Выполнить в любом случае</b>. Качай программу только отсюда или со страницы <a href="https://github.com/pavelmzs/WraeScope/releases/latest">выпусков на GitHub</a>.</p>
+    </aside>
+  </div>
+</section>
+
+<section class="faq" id="faq">
+  <div class="in">
+    <h2>Вопросы</h2>
+    <div>
+      <details open><summary>Это разрешено правилами игры?</summary><p>WraeScope не читает память игры и не меняет её файлы. На каждое твоё нажатие она один раз копирует описание предмета сочетанием Ctrl + Alt + C, а если под курсором книга экспедиции, один раз снимает этот участок экрана. Но это сторонняя программа: Grinding Gear Games её не проверяла и не одобряла, поэтому решать тебе.</p></details>
+      <details><summary>Откуда берутся цены?</summary><p>Вещи программа ищет на торговом сайте trade2 прямо с твоего компьютера. Цены валюты, рун и другого биржевого товара приходят с сайта Wraeclast Market, а если он не отвечает, с почасовой биржи самой игры.</p></details>
+      <details><summary>Насколько точна цена?</summary><p>Это ориентир, а не гарантия продажи. Рядом с ценой указаны диапазон и надёжность: чем больше похожих лотов и чем ближе их цены, тем она выше. Если продавцов меньше пяти, программа покажет цены их лотов «от» и «до».</p></details>
+      <details><summary>Почему на кнопке поиска идёт отсчёт?</summary><p>Сайт trade2 ограничивает число поисков с одного адреса. Когда лимит кончился, программа ждёт и ничего не отправляет. Лимит общий: его тратят и сам сайт в браузере, и другие оверлеи.</p></details>
+      <details><summary>Окно не появляется. Что проверить?</summary><p>Включён ли в игре режим «Оконный без рамки» и горит ли золотой кристалл рядом с часами. Если игра запущена от имени администратора, запусти так же и WraeScope.</p></details>
+      <details><summary>Работает ли с английской игрой?</summary><p>Да, предметы читаются на русском и на английском.</p></details>
+      <details><summary>Книга экспедиции не читается</summary><p>Текст распознаёт сама Windows, и ей нужен модуль для языка игры. На русской Windows он обычно уже есть. Если программа пишет, что его нет, запусти PowerShell от имени администратора и выполни команду:</p><pre><code>Add-WindowsCapability -Online -Name "Language.OCR~~~ru-RU~0.0.1.0"</code></pre></details>
+      <details><summary>Как обновлять?</summary><p>О новой версии программа скажет сама. Нажми «Обновить», и она скачает файл, проверит его и перезапустится. Настройки останутся.</p></details>
+    </div>
+  </div>
+</section>
+
+<section class="end">
+  <div class="gate">
+    <h2>Проверь, что у&nbsp;тебя в&nbsp;сундуке</h2>
+    <a class="get" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope</a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="in">
+    <p>WraeScope не связана с Grinding Gear Games и не одобрена ею. Path of Exile 2, её названия, тексты и изображения предметов принадлежат Grinding Gear Games.<br><span lang="en">This product isn't affiliated with or endorsed by Grinding Gear Games in any way.</span></p>
+    <p>На снимках настоящее окно программы. Имена продавцов заменены, цены для примера.</p>
+    <p class="links"><a href="https://github.com/pavelmzs/WraeScope">Исходный код</a><a href="https://github.com/pavelmzs/WraeScope/releases">Все версии</a><a href="https://github.com/pavelmzs/WraeScope/blob/main/NOTICE.md">Лицензии</a></p>
+  </div>
+</footer>
+<script>
+// номер последней версии; если GitHub не ответит, строка просто останется без него
+fetch('https://api.github.com/repos/pavelmzs/WraeScope/releases/latest').then(r => r.ok ? r.json() : null).then(r => {
+  if (r && /^v[\d.]+$/.test(r.tag_name)) document.getElementById('ver').textContent = ', версия ' + r.tag_name.slice(1);
+}).catch(() => {});
+</script>
+</body>
+</html>
