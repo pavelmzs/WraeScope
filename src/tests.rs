@@ -1607,11 +1607,22 @@ mod ritual {
             let got: Vec<(String, String)> = got.into_iter().map(|s| (s.place(), s.names.join("|"))).collect();
             assert_eq!(got.iter().map(|g| (g.0.as_str(), g.1.as_str())).collect::<Vec<_>>(), want);
         };
+        // A1 и A2 отложены: рамка и знак поверх значка; у A3 низ закрыт нашей же плашкой с ценой
+        check(include_bytes!("shots/deferred.png"), 1440, (275, 354), &[("A1", "Astramentis"), ("B1", "The Empty Roar"), ("D1", "Hysseg's Claw"), ("F1", "Omen of Refreshment"), ("G1", "Omen of Resurgence"), ("A2", "Omen of Sinistral Crystallisation"), ("F2", "Omen of Gambling"), ("G2", "Omen of Bartering"), ("A3", ""), ("D3", "Omen of Refreshment"), ("E3", "Doomgate"), ("G3", "Omen of Resurgence"), ("A4", "Stone of Lazhwar"), ("D4", "Omen of Gambling"), ("G4", "Omen of Resurgence"), ("A5", "Nightscale"), ("C5", "Lycosidae"), ("G5", "Omen of Resurgence"), ("G6", "Omen of Greater Exaltation"), ("A7", "Idol of the Pharisee"), ("B7", "Omen of Sinistral Exaltation"), ("E7", "Doomgate"), ("A8", "Beetlebite"), ("C9", "The Three Dragons"), ("A10", "Omen of Dextral Exaltation"), ("B10", "Omen of Greater Exaltation")]);
         check(include_bytes!("shots/grey_idol.png"), 1440, (203, 355), &[("A1", "Omen of Sinistral Crystallisation"), ("B1", "Omen of Bartering"), ("A2", "Idol of the Pharisee"), ("B2", "Omen of Gambling"), ("A3", "Omen of Catalysing Exaltation"), ("B3", "Omen of Greater Exaltation"), ("A4", "Dreadfist"), ("A6", "Widowhail"), ("A10", "Omen of Greater Exaltation"), ("B10", "Omen of Refreshment")]);
         check(include_bytes!("shots/grey_ring.png"), 1440, (243, 355), &[("A1", "Hand of Weeping Black"), ("C1", "Coat of Red"), ("A4", "Threaded Light"), ("C4", "Luminous Pace"), ("A7", "Meginord's Girdle"), ("A8", "Beacon of Azis"), ("B8", "Coat of Red"), ("A9", "Omen of Resurgence")]);
         check(include_bytes!("shots/plates.png"), 1440, (245, 353), &[("A1", "Corona of the Red Sun"), ("C1", "Amor Mandragora"), ("A3", "Alkem Eira"), ("C3", "Dunkelhalt"), ("C5", "Omen of Resurgence"), ("A6", "Lycosidae"), ("A10", "Ming's Heart"), ("B10", "Omen of Gambling")]);
         check(include_bytes!("shots/full_hd.png"), 1080, (306, 267), &[("A1", "Radiant Grief"), ("C1", "Leer Cast"), ("A3", "Corona of the Red Sun"), ("C3", "Redbeak"), ("A5", "Crown of the Pale King"), ("A7", "Ligurium Talisman"), ("B7", "Omen of Gambling"), ("A8", "Siegebreaker"), ("A9", "Visage of Ayah")]);
         check(include_bytes!("shots/burning_shield.png"), 1080, (243, 267), &[("A1", "Heartbound Loop"), ("B1", "Omen of Bartering"), ("C1", "Slivertongue"), ("A2", "Sculpted Suffering"), ("A5", "Sculpted Suffering"), ("C5", "Redbeak"), ("A8", "Rise of the Phoenix")]);
+    }
+
+    /// Незнакомая вещь называется целиком, а не одной клеткой.
+    #[test]
+    fn unknown_place_is_named_in_full() {
+        let icons = Icons::load();
+        let less = icons.without("Rise of the Phoenix");
+        let (_, got) = less.read(&Frame { w: W, h: H, px: &screen(&icons, &[("Rise of the Phoenix", 2, 2), ("Omen of Gambling", 6, 2)], false, 0.0) }).unwrap();
+        assert_eq!(got.iter().filter(|s| s.names.is_empty()).map(|s| s.span()).collect::<Vec<_>>(), ["C3–D5"]);
     }
 
     /// Всё, что занимает одну клетку: доступное цветным и недоступное серым. Сетка вмещает по 30 штук за раз.

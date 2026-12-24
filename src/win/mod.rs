@@ -417,7 +417,7 @@ impl App {
         let _ = self.listed(Ok(vec![]));
         self.panel.message = seen.is_empty().then(|| "В окне «Дары» пусто.".into());
         self.panel.scan = None;
-        self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
+        self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.span()).collect();
         let strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| (s.col, s.row)).collect();
         self.seen_items = seen;
         self.panel.unpriced = self.unpriced().len();

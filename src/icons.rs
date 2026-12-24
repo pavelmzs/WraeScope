@@ -29,6 +29,11 @@ const CLEAR: f32 = 1.25;
 const CLEAR_GOODS: f32 = 1.6;
 /// Гнездо для рун рисуется поверх вещи: радиус круга в клетках.
 const SOCKET: f32 = 0.42;
+/// На отложенных наградах игра рисует серебряную рамку и круглый знак в правом нижнем углу.
+/// Толщина рамки, место знака от угла и его радиус, в клетках.
+const FRAME: f32 = 0.12;
+const BADGE: (f32, f32) = (0.22, 0.2);
+const BADGE_R: f32 = 0.19;
 /// Оттенок слабее этого — значок серый.
 const GREY: f32 = 0.2;
 
@@ -91,6 +96,12 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Все клетки незнакомой вещи: «A1» или «A1–B3».
+    pub fn span(&self) -> String {
+        let end = Seen { col: self.col + self.w - 1, row: self.row + self.h - 1, w: 1, h: 1, names: vec![] };
+        if self.w * self.h > 1 { format!("{}–{}", self.place(), end.place()) } else { self.place() }
+    }
+
     /// Место в сетке: столбец буквой, строка числом.
     pub fn place(&self) -> String {
         format!("{}{}", (b'A' + self.col as u8) as char, self.row + 1)
@@ -249,6 +260,37 @@ impl Icon {
     }
 }
 
+/// Обведена ли вещь рамкой отложенной награды: со всех четырёх сторон ровная полоса ярче того, что внутри.
+fn framed(s: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize) -> bool {
+    let k = g.cell;
+    let (x0, y0, x1, y1) = (g.x + c as f32 * k, g.y + r as f32 * k, g.x + (c + w) as f32 * k, g.y + (r + h) as f32 * k);
+    let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let skip = 0.2 * k;
+    // снизу и справа смотрим только на половину: дальше знак или наша цена
+    let sides = |a: f32, b: f32| {
+        let (a, b) = (a * k, b * k);
+        [
+            s.mean(x0 + skip, y0 + a, x1 - skip, y0 + b),
+            s.mean(x0 + skip, y1 - b, mx, y1 - a),
+            s.mean(x0 + a, y0 + skip, x0 + b, y1 - skip),
+            s.mean(x1 - b, y0 + skip, x1 - a, my),
+        ]
+    };
+    sides(0.04, 0.09).iter().zip(sides(0.14, 0.19)).all(|(edge, inside)| *edge > 22.0 && *edge > inside + 6.0)
+}
+
+/// Точки, не закрытые рамкой и знаком отложенной награды.
+fn unmarked(w: usize, h: usize, n: usize) -> Vec<f32> {
+    (0..w * n * h * n)
+        .map(|i| {
+            let (x, y) = (((i % (w * n)) as f32 + 0.5) / n as f32, ((i / (w * n)) as f32 + 0.5) / n as f32);
+            let (right, below) = (w as f32 - x, h as f32 - y);
+            let badge = (right - BADGE.0).powi(2) + (below - BADGE.1).powi(2) < BADGE_R * BADGE_R;
+            (x.min(y).min(right).min(below) > FRAME && !badge) as u8 as f32
+        })
+        .collect()
+}
+
 /// Какие точки вещи не закрыты гнёздами: без гнёзд, с одним посередине, с двумя друг под другом.
 fn covers(w: usize, h: usize, n: usize) -> Vec<Vec<f32>> {
     let kinds: &[&[f32]] = match h {
@@ -375,9 +417,9 @@ impl Icons {
                 continue;
             }
             (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
-            let mut who = if w * h == 1 { self.by_sparks(f, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
-            if w * h == 1 && score < SURE_ALONE && who.iter().any(|&i| self.list[i].goods) {
-                shaky.push((c, r));
+            let mut who = if w * h == 1 { self.by_sparks(f, &lum, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
+            if w * h > 1 && score < SURE_GOODS || score < SURE_ALONE && who.iter().any(|&i| self.list[i].goods) {
+                shaky.push((c, r, w, h));
             }
             if who.len() > MANY {
                 who.clear();
@@ -394,24 +436,34 @@ impl Icons {
                 out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![self.list[who[0]].en.clone()] });
             }
         }
-        // «товар» вплотную к незнакомой вещи скорее её кусок: возвращаем клетку ей
-        for (c, r) in shaky {
-            if (c > 0 && free[c - 1][r]) || (c + 1 < COLS && free[c + 1][r]) || (r > 0 && free[c][r - 1]) || (r + 1 < ROWS && free[c][r + 1]) {
-                free[c][r] = true;
+        // «товар» или слабое совпадение вплотную к незнакомой вещи скорее её кусок: возвращаем клетки ей
+        for (c, r, w, h) in shaky {
+            let side = (r..r + h).any(|y| c > 0 && free[c - 1][y] || c + w < COLS && free[c + w][y]);
+            if side || (c..c + w).any(|x| r > 0 && free[x][r - 1] || r + h < ROWS && free[x][r + h]) {
+                (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = true));
                 out.retain(|s| (s.col, s.row) != (c, r));
+            }
+        }
+        // рамка показывает точные границы, даже если сама вещь незнакома
+        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
+            if let Some(&(w, h)) = sizes.iter().rev().find(|s| fits(&free, c, r, s.0, s.1) && framed(&lum, &g, c, r, s.0, s.1)) {
+                (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
+                out.push(Seen { col: c, row: r, w, h, names: vec![] });
             }
         }
         // занятые клетки, которые остались: соседние считаем одной незнакомой вещью
         for r in 0..ROWS {
             for c in 0..COLS {
                 if free[c][r] {
+                    let (mut left, mut right, mut below) = (c, c, r);
                     let mut todo = vec![(c, r)];
                     while let Some((x, y)) = todo.pop() {
                         if x < COLS && y < ROWS && std::mem::take(&mut free[x][y]) {
+                            (left, right, below) = (left.min(x), right.max(x), below.max(y));
                             todo.extend([(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]);
                         }
                     }
-                    out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![] });
+                    out.push(Seen { col: left, row: r, w: right - left + 1, h: below - r + 1, names: vec![] });
                 }
             }
         }
@@ -423,7 +475,14 @@ impl Icons {
     #[allow(clippy::too_many_arguments)]
     fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize, hidden: bool) -> Option<(f32, Vec<usize>)> {
         let n = self.list.iter().find(|i| (i.w, i.h) == (w, h))?.n;
-        let covers = if hidden { vec![(0..w * n * h * n).map(|i| ((i / (w * n)) as f32 <= (h * n) as f32 * PLATE) as u8 as f32).collect()] } else { covers(w, h, n) };
+        let covers = if hidden { vec![(0..w * n * h * n).map(|i| ((i / (w * n)) as f32 <= (h * n) as f32 * PLATE) as u8 as f32).collect()] } else {
+            let mut all = covers(w, h, n);
+            if framed(lum, g, c, r, w, h) {
+                let open = unmarked(w, h, n);
+                all.iter_mut().for_each(|c| c.iter_mut().zip(&open).for_each(|(c, o)| *c *= o));
+            }
+            all
+        };
         let score = |i: &Icon, p: &[f32]| covers.iter().map(|seen| i.score(p, seen)).fold(-1.0, f32::max);
         let p = patch(lum, g, c, r, w, h, n, (0.0, 0.0));
         let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (score(i, &p), k)).collect();
@@ -442,18 +501,19 @@ impl Icons {
         let top = v.first()?.0;
         let first = &self.list[v[0].1];
         let drawn: Vec<f32> = first.lum.iter().zip(&first.mask).map(|(l, m)| l * m).collect();
-        let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &covers[0]) > TWIN;
+        let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &vec![1.0; drawn.len()]) > TWIN;
         let who: Vec<usize> = v.iter().filter(|x| x.0 > top - NEAR || x.0 > top - 0.2 && twin(&self.list[x.1])).map(|x| x.1).collect();
         (top >= if hidden { SURE_TOP } else { SURE }).then_some((top, who))
     }
 
     /// Близнецы в одну клетку отличаются только искрами. Рисуем каждый так, как его нарисовала бы игра, цветным и серым,
     /// и сравниваем со снимком там, где близнецы расходятся.
-    fn by_sparks(&self, f: &Frame, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
+    fn by_sparks(&self, f: &Frame, lum: &Sums, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
         if who.len() < 2 {
             return who;
         }
         let n = self.list[who[0]].n;
+        let open = if framed(lum, g, c, r, 1, 1) { unmarked(1, 1, n) } else { vec![1.0; n * n] };
         let [b, gr, re] = backdrop(f, g, c, r).map(|v| v as f32 / 255.0);
         let draw = |k: usize, grey: bool| -> Vec<[f32; 3]> {
             let i = &self.list[k];
@@ -469,7 +529,7 @@ impl Icons {
             let weight: Vec<f32> = (0..n * n)
                 .map(|p| {
                     // в левом верхнем углу игра пишет количество
-                    if p % n * 10 < n * 3 && p / n * 10 < n * 4 {
+                    if p % n * 10 < n * 3 && p / n * 10 < n * 4 || open[p] == 0.0 {
                         return 0.0;
                     }
                     (0..3).map(|ch| looks.iter().map(|l| l[p][ch]).fold(0.0, f32::max) - looks.iter().map(|l| l[p][ch]).fold(1.0, f32::min)).sum()
