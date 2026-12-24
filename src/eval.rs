@@ -404,7 +404,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         (it.map[1], "Размер групп монстров:", "Pack size:", "map_packsize"),
         (it.map[2], "Редкость монстров:", "Monster rarity:", "map_rare_monsters"),
         (it.map[3], "Эффективность монстров:", "Monster effectiveness:", "map_magic_monsters"),
-        (it.map[4], "Шанс выпадения камня:", "Waystone drop chance:", MAP_BONUS),
+        (it.map[4], "Шанс выпадения камня:", "Waystone drop chance:", "map_bonus"),
     ] {
         if v > 0.0 {
             rows.push(num_row(Sect::Props, t(ru, en), format!("+{}%", num(v)), "map_filters", key, v));
@@ -643,9 +643,6 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     p
 }
 
-/// Шанс выпадения путевого камня: строка есть, но сама не отмечается (решение пользователя).
-const MAP_BONUS: &str = "map_bonus";
-
 /// Дешёвые расходники ищем просто по типу, аффиксы почти не влияют на цену.
 fn by_type(c: &str) -> bool {
     matches!(c, "Map" | "Charm" | "Flask")
@@ -717,7 +714,7 @@ impl Plan {
                 Target::Num(_, "gem_level") => it.gem_level >= 18,
                 Target::Num(_, "quality") => if it.is_gem { it.quality >= 20.0 } else { it.quality > 20.0 && plain },
                 Target::Num(_, "map_tier") => it.base_en.is_empty(),
-                Target::Num("map_filters", k) => *k != MAP_BONUS,
+                Target::Num("map_filters", _) => true, // и шанс выпадения: Overwolf его тоже отмечает (PoE Overlay II 1.47.0)
                 Target::Num(..) => best.contains(&i),
                 Target::Stat(_) => best.contains(&i),
             };
