@@ -16,6 +16,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/Forum-400-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add("js",...matchMedia("(prefers-reduced-motion: reduce)").matches?[]:["go"])</script>
 </head>
 <body>
 <header class="top">
@@ -34,19 +35,24 @@
 <section class="hero">
   <div class="say">
     <h1>Узнай цену, <br>не выходя из игры</h1>
-    <p>Наведи курсор на предмет в Path of Exile 2, нажми <kbd>Alt</kbd> + <kbd>E</kbd>, и&nbsp;рядом откроется окно с примерной ценой и похожими лотами.</p>
+    <p>Наведи курсор на предмет в Path of&nbsp;Exile&nbsp;2, нажми <button class="combo" type="button" aria-label="Alt + E: показать, как это работает"><kbd>Alt</kbd> + <kbd>E</kbd></button>, и&nbsp;рядом откроется окно с примерной ценой и похожими лотами. Попробуй прямо здесь.</p>
     <a class="get" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope</a>
     <p class="meta">Бесплатно, для Windows. Один файл, 1,6 МБ<span id="ver"></span></p>
   </div>
   <div class="stage">
+    <div class="hall" aria-hidden="true"><i class="back"></i><i class="mid"></i><i class="front"></i></div>
     <span class="drop" aria-hidden="true">Большой меч</span>
-    <div class="win"><img src="img/window.webp" width="1092" height="2138" fetchpriority="high" alt="Окно WraeScope: свойства редкого двуручного меча, оценочная стоимость 6 божественных сфер и список похожих лотов"></div>
+    <span class="keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
+    <div class="win"><div class="roll"><img src="img/window.webp" width="1092" height="2138" fetchpriority="high" alt="Окно WraeScope: свойства редкого двуручного меча, оценочная стоимость 6 божественных сфер и список похожих лотов"></div></div>
+    <svg class="cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
   </div>
+  <canvas class="fx" aria-hidden="true"></canvas>
+  <button class="still" type="button" hidden>Остановить анимацию</button>
 </section>
 
 <section class="exp" id="expedition">
   <div class="in">
-    <img class="shot" src="img/expedition.webp" width="808" height="956" loading="lazy" alt="Список наград экспедиции: сверху божественная сфера, ниже сферы отмены, удачи, хаоса и другие по убыванию цены">
+    <div class="shot list"><img src="img/expedition.webp" width="808" height="956" loading="lazy" alt="Список наград экспедиции: сверху божественная сфера, ниже сферы отмены, удачи, хаоса и другие по убыванию цены"></div>
     <div>
       <h2>Какую награду экспедиции взять</h2>
       <p>Открой у останца книгу «Рунотворческие комбинации», наведи на неё курсор и нажми ту же клавишу. Программа прочитает названия и покажет награды по цене: самая дорогая сверху.</p>
@@ -61,13 +67,13 @@
       <h2>Лот целиком, со всеми свойствами</h2>
       <p>Щёлкни по лоту в списке, и он раскроется прямо в окне. Видно, за что просят такую цену и чем чужая вещь лучше твоей.</p>
       <dl>
-        <div><dt>УВС и защита</dt><dd>итог по всей вещи, а не только строки свойств</dd></div>
-        <div><dt>Тиры</dt><dd>P у префиксов, S у суффиксов, 1 самый высокий</dd></div>
-        <div><dt>Руны и гнёзда</dt><dd>отдельно от собственных свойств</dd></div>
-        <div><dt>Требования</dt><dd>уровень, сила, ловкость, интеллект</dd></div>
+        <div data-spot="uvs"><dt>УВС и защита</dt><dd>итог по всей вещи, а не только строки свойств</dd></div>
+        <div data-spot="tier"><dt>Тиры</dt><dd>P у префиксов, S у суффиксов, 1 самый высокий</dd></div>
+        <div data-spot="rune"><dt>Руны и гнёзда</dt><dd>отдельно от собственных свойств</dd></div>
+        <div data-spot="req"><dt>Требования</dt><dd>уровень, сила, ловкость, интеллект</dd></div>
       </dl>
     </div>
-    <img class="shot" src="img/lot.webp" width="1056" height="968" loading="lazy" alt="Раскрытый лот: сбалансированный длинный меч, УВС 693, руны, префиксы и суффиксы с тирами">
+    <div class="shot lot"><img src="img/lot.webp" width="1056" height="968" loading="lazy" alt="Раскрытый лот: сбалансированный длинный меч, УВС 693, руны, префиксы и суффиксы с тирами"></div>
   </div>
 </section>
 
@@ -75,11 +81,17 @@
   <div class="in">
     <h2>Насколько похожие вещи искать</h2>
     <p class="lead">Программа сама отмечает важные строки. Щёлкни по любой, чтобы включить её или убрать, а режимом выбери, насколько близкие числа подойдут. Вот что он сделает с мечом, у которого физический УВС 542,5.</p>
-    <ul>
-      <li><h3>Точное совпадение</h3><span class="bar"><i style="--from:75%"></i></span><b>от 542,5</b><p>Не хуже твоей вещи.</p></li>
-      <li><h3>Быстрая цена</h3><span class="bar"><i style="--from:50%"></i></span><b>от 515</b><p>Запас 5%. Включена сразу.</p></li>
-      <li><h3>Расширенный</h3><span class="bar"><i style="--from:25%"></i></span><b>от 488</b><p>Запас 10%, когда лотов мало.</p></li>
-    </ul>
+    <fieldset>
+      <legend>Режим поиска</legend>
+      <label><input type="radio" name="mode" value="542.5"><span><b>Точное совпадение</b>от 542,5: не хуже твоей вещи</span></label>
+      <label><input type="radio" name="mode" value="515" checked><span><b>Быстрая цена</b>от 515: запас 5%, включена сразу</span></label>
+      <label><input type="radio" name="mode" value="488"><span><b>Расширенный</b>от 488: запас 10%, когда лотов мало</span></label>
+    </fieldset>
+    <div class="scale" hidden>
+      <p class="from">от <output id="from">515</output></p>
+      <div class="track" aria-hidden="true"><i class="fit"></i><i class="mine"><span>твой меч</span></i></div>
+      <p class="count"><span id="count"></span> Лоты на шкале придуманы для примера.</p>
+    </div>
   </div>
 </section>
 
@@ -116,9 +128,11 @@
 
 <section class="end">
   <div class="gate">
+    <div class="hall" aria-hidden="true"><i class="back"></i><i class="mid"></i><i class="front"></i></div>
     <h2>Проверь, что у&nbsp;тебя в&nbsp;сундуке</h2>
     <a class="get" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope</a>
   </div>
+  <canvas class="fx" aria-hidden="true"></canvas>
 </section>
 </main>
 
@@ -129,11 +143,6 @@
     <p class="links"><a href="https://github.com/pavelmzs/WraeScope">Исходный код</a><a href="https://github.com/pavelmzs/WraeScope/releases">Все версии</a><a href="https://github.com/pavelmzs/WraeScope/blob/main/NOTICE.md">Лицензии</a></p>
   </div>
 </footer>
-<script>
-// номер последней версии; если GitHub не ответит, строка просто останется без него
-fetch('https://api.github.com/repos/pavelmzs/WraeScope/releases/latest').then(r => r.ok ? r.json() : null).then(r => {
-  if (r && /^v[\d.]+$/.test(r.tag_name)) document.getElementById('ver').textContent = ', версия ' + r.tag_name.slice(1);
-}).catch(() => {});
-</script>
+<script src="site.js" onerror="document.documentElement.className=''"></script>
 </body>
 </html>
