@@ -1,7 +1,9 @@
-//! Один снимок книги на одно нажатие клавиши и чтение текста средствами самой Windows.
+//! Один снимок игры на одно нажатие клавиши: значки в окне ритуала или текст книги экспедиции.
+//! Текст читают средства самой Windows, значки сравнивает `icons.rs`.
 //! Снимок остаётся в памяти программы, на диск и в сеть не попадает.
 
 use super::net::{log, post, Reply};
+use crate::icons::{Frame, Icons, COLS, ROWS};
 use crate::pack::Pack;
 use crate::price::Market;
 use crate::scan::{self, Found, Gray, Names, Word};
@@ -75,6 +77,19 @@ fn recognize(lang: &str, g: &Gray) -> Result<Vec<Vec<Word>>> {
     Ok(out)
 }
 
+impl Shot {
+    /// Часть снимка. Прямоугольник — в пикселях снимка.
+    fn cut(&self, r: RECT) -> Option<Shot> {
+        let fit = |v: i32, max: usize| (v.max(0) as usize).min(max);
+        let (x0, x1, y0, y1) = (fit(r.left, self.w), fit(r.right, self.w), fit(r.top, self.h), fit(r.bottom, self.h));
+        if x1 < x0 + 200 || y1 < y0 + 200 {
+            return None;
+        }
+        let px = (y0..y1).flat_map(|y| &self.px[(y * self.w + x0) * 4..(y * self.w + x1) * 4]).copied().collect();
+        Some(Shot { w: x1 - x0, h: y1 - y0, px })
+    }
+}
+
 fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -120,11 +135,28 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
     }
 }
 
-/// Прочитать снимок в отдельном потоке, ответ придёт окну сообщением.
-pub fn start(hwnd: HWND, gen: u32, shot: Shot, pack: &'static Pack, market: Market) {
+/// Разобрать снимок игры в отдельном потоке, ответ придёт окну сообщением.
+/// Сначала ищем окно ритуала, потом читаем книгу, если курсор был над ней. `book` — её место на снимке.
+pub fn start(hwnd: HWND, gen: u32, shot: Shot, book: Option<RECT>, nothing: String, pack: &'static Pack, market: Market) {
     let target = hwnd.0 as isize;
     let started = std::thread::Builder::new().name("ocr".into()).stack_size(1 << 20).spawn(move || {
-        post(target, Reply::Scan(gen, work(shot, pack, &market)));
+        let t = Instant::now();
+        let found = Icons::load().read(&Frame { w: shot.w, h: shot.h, px: &shot.px });
+        match (found, book) {
+            (Some((g, seen)), _) => {
+                let known = seen.iter().filter(|s| !s.names.is_empty()).count();
+                log(&format!("ритуал: снимок {}x{}, вещей {}, узнано {known}, {:.2} с", shot.w, shot.h, seen.len(), t.elapsed().as_secs_f32()));
+                let (w, h) = (g.cell * COLS as f32, g.cell * ROWS as f32);
+                drop(shot);
+                post(target, Reply::Ritual(gen, seen, RECT { left: g.x as i32, top: g.y as i32, right: (g.x + w) as i32, bottom: (g.y + h) as i32 }));
+            }
+            (None, Some(b)) => {
+                let part = shot.cut(b);
+                drop(shot);
+                post(target, Reply::Scan(gen, part.ok_or_else(|| "Окно игры слишком маленькое.".to_string()).and_then(|s| work(s, pack, &market))));
+            }
+            (None, None) => post(target, Reply::Nothing(gen, nothing)),
+        }
         super::trim_memory();
     });
     if let Err(e) = started {

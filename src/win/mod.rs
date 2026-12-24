@@ -18,6 +18,7 @@ use crate::pack::Pack;
 use crate::parse;
 use crate::price::Market;
 use crate::trade::{web_link, How, Trouble};
+use crate::uniq;
 use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
@@ -80,6 +81,15 @@ struct App {
     /// Когда просили у сайта файл важности и ждём ли его сейчас.
     asked_affixes: u64,
     affixes_due: bool,
+    /// Цены уникальных вещей, то же про их файл на сайте.
+    quotes: uniq::Quotes,
+    asked_quotes: u64,
+    quotes_due: bool,
+    /// Награды ритуала на экране и те из них, чью цену ещё ищем.
+    seen_items: Vec<crate::icons::Seen>,
+    wanted: Vec<String>,
+    /// О чём уже спросили trade2: лига и названия.
+    errand: (String, Vec<String>),
     picks: eval::Picks,
     game: HWND,
     /// Время файла игры: сменилось — вышел патч, данные рынка устарели.
@@ -207,10 +217,10 @@ impl App {
         } else {
             let book = self.over_book();
             let t = input::copy_item(self.hwnd, if book { 250 } else { 450 });
-            if t.is_err() && book {
-                return self.list();
+            match t {
+                Err(why) => return self.list(book, why),
+                t => t,
             }
-            t
         };
         #[cfg(feature = "demo")]
         let text = std::env::var("DEMO_ITEM").ok().and_then(|f| std::fs::read_to_string(f).ok()).ok_or(String::from("нет файла")).or(text);
@@ -233,6 +243,8 @@ impl App {
         p.note.clear();
         p.message = None;
         p.scan = None;
+        self.forget_ritual();
+        let p = &mut self.panel;
         p.state = State::Idle;
         match item {
             Err(e) => {
@@ -262,8 +274,8 @@ impl App {
         unsafe { GetCursorPos(&mut p) }.is_ok() && p.x >= b.left && p.x < b.right && p.y >= b.top && p.y < b.bottom
     }
 
-    /// Прочитать книгу. Одно нажатие — один снимок.
-    fn list(&mut self) {
+    /// Под курсором нет предмета: посмотреть, не открыт ли ритуал или книга. Одно нажатие — один снимок.
+    fn list(&mut self, book: bool, nothing: String) {
         self.commit(false);
         self.refresh_prices(false);
         // панель уже показывает книгу: её прокрутили, новые строки добавятся к старым
@@ -271,15 +283,19 @@ impl App {
             self.panel.scan = None;
         }
         self.panel.gen += 1;
-        self.from_game = true;
-        self.front = true;
-        match ocr::capture(ocr::book(self.area().0)) {
-            Some(s) => ocr::start(self.hwnd, self.panel.gen, s, self.pack, self.market.clone()),
+        self.from_game = !self.game.is_invalid() && is_game(unsafe { GetForegroundWindow() });
+        self.front |= self.from_game;
+        let a = self.area().0;
+        let b = ocr::book(a);
+        let b = book.then_some(RECT { left: b.left - a.left, top: b.top - a.top, right: b.right - a.left, bottom: b.bottom - a.top });
+        match ocr::capture(a) {
+            Some(s) => ocr::start(self.hwnd, self.panel.gen, s, b, nothing, self.pack, self.market.clone()),
             None => self.listed(Err("Не удалось сделать снимок экрана.".into())),
         }
     }
 
     fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>) {
+        self.forget_ritual();
         let old: Vec<_> = self.panel.scan.take().unwrap_or_default().into_iter().map(|x| x.found).collect();
         let p = &mut self.panel;
         p.item = None;
@@ -317,8 +333,80 @@ impl App {
         }
     }
 
+    /// Нет ни предмета, ни списка: сказать об этом.
+    fn nothing(&mut self, why: String) {
+        let _ = self.listed(Err(why));
+        self.panel.scan = None;
+        self.redraw();
+    }
+
+    /// Награды ритуала узнаны по значкам. `at` — место сетки на снимке игры.
+    fn ritual(&mut self, seen: Vec<crate::icons::Seen>, at: RECT) {
+        let fresh = !self.visible;
+        let _ = self.listed(Ok(vec![]));
+        self.panel.message = seen.is_empty().then(|| "В окне «Дары» пусто.".into());
+        self.panel.scan = None;
+        self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.place()).collect();
+        self.seen_items = seen;
+        self.price_ritual();
+        self.panel.ritual = Some(self.rewards());
+        if fresh {
+            // справа от сетки, чтобы не закрыть награды
+            let a = self.area().0;
+            self.pos.0 = (a.left + at.right + (at.right - at.left) / 24).min(a.right - self.size.0).max(a.left);
+        }
+        self.redraw();
+    }
+
+    /// Спросить цены, которых не хватает: сначала готовый файл сайта, потом trade2.
+    fn price_ritual(&mut self) {
+        let (league, now) = (self.league(), net::now());
+        self.wanted = uniq::missing(self.pack, &self.quotes, &league, &self.seen_items, now);
+        // после отказа trade2 сами не повторяем, ждём нового нажатия
+        if self.wanted.is_empty() || !self.panel.ritual_note.is_empty() {
+            return;
+        }
+        if !self.quotes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_quotes) > 1800 {
+            self.asked_quotes = now;
+            self.quotes_due = self.net.price.send(PriceJob::Uniques { site: self.cfg.site.clone() }).is_ok();
+        }
+        // без курсов цены в разных валютах не сравнить: придут курсы, тогда и спросим
+        if self.quotes_due || self.market.len() == 0 {
+            return;
+        }
+        // эти же вещи уже в работе
+        if self.errand.0 == league && self.wanted.iter().all(|n| self.errand.1.contains(n)) {
+            return;
+        }
+        self.errand = (league.clone(), self.wanted.clone());
+        let _ = self.net.trade.send(TradeJob::Uniques { league, names: self.wanted.clone(), market: self.market.clone() });
+    }
+
+    fn rewards(&self) -> Vec<uniq::Reward> {
+        uniq::rewards(self.pack, &self.market, &self.quotes, &self.league(), &self.seen_items, &self.wanted, net::now())
+    }
+
+    /// Список наград закрыт: trade2 о них больше не спрашиваем.
+    fn forget_ritual(&mut self) {
+        self.panel.ritual = None;
+        self.seen_items.clear();
+        self.panel.ritual_note.clear();
+        self.wanted.clear();
+        if !std::mem::take(&mut self.errand).1.is_empty() {
+            let _ = self.net.trade.send(TradeJob::Uniques { league: String::new(), names: vec![], market: Market::default() });
+        }
+    }
+
+    fn save_quotes(&self) {
+        let _ = std::fs::write(config::dir().join("uniques.cache"), self.quotes.save());
+    }
+
     /// Пересчитать список с экрана по свежим курсам.
     fn reprice_list(&mut self) {
+        if self.panel.ritual.is_some() {
+            self.price_ritual();
+            self.panel.ritual = Some(self.rewards());
+        }
         if let Some(s) = &self.panel.scan {
             let found: Vec<_> = s.iter().map(|x| x.found.clone()).collect();
             self.panel.scan = Some(crate::scan::price(&self.market, &found));
@@ -441,7 +529,7 @@ impl App {
         log(&format!("поиск {}: отправлен", self.panel.gen));
         if let Err(e) = self.net.trade.send(job) {
             log("поток trade2 не отвечает, запускаю новый");
-            self.net.trade = net::start_trade(self.hwnd);
+            self.net.trade = net::start_trade(self.hwnd, self.pack);
             let _ = self.net.trade.send(e.0);
         }
     }
@@ -621,6 +709,7 @@ impl App {
         self.commit(false);
         self.panel.gen += 1;
         self.panel.state = State::Idle;
+        self.forget_ritual();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = KillTimer(Some(self.hwnd), T_FADE);
@@ -951,6 +1040,48 @@ impl App {
                     self.listed(r);
                 }
                 return;
+            }
+            Reply::Nothing(gen, why) => {
+                if gen == self.panel.gen {
+                    self.nothing(why);
+                }
+                return;
+            }
+            Reply::Ritual(gen, seen, at) => {
+                if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
+                    self.ritual(seen, at);
+                }
+                return;
+            }
+            Reply::Quotes(q) => {
+                self.quotes_due = false;
+                match q {
+                    Some(q) => {
+                        log(&format!("цены уникальных вещей с сайта: {}", q.len()));
+                        self.quotes.merge(q, net::now());
+                        self.save_quotes();
+                    }
+                    None => log("цены уникальных вещей: на сайте файла нет, спрашиваю trade2"),
+                }
+                self.reprice_list();
+            }
+            Reply::Quote(league, name, q, last) => {
+                self.quotes.put(&league, &name, q);
+                if last {
+                    self.wanted.retain(|n| *n != name);
+                    self.save_quotes();
+                }
+                if self.panel.ritual.is_some() {
+                    self.panel.ritual = Some(self.rewards());
+                }
+            }
+            Reply::NoQuotes(why) => {
+                self.wanted.clear();
+                self.errand = Default::default();
+                if self.panel.ritual.is_some() {
+                    self.panel.ritual_note = format!("{why} Нажми клавишу ещё раз позже.");
+                    self.panel.ritual = Some(self.rewards());
+                }
             }
             Reply::Search(gen, Err(Trouble::Limit(t))) => {
                 self.panel.limit = Some(t);
@@ -1428,6 +1559,12 @@ pub fn run() {
             learning: HashMap::new(),
             asked_affixes: 0,
             affixes_due: false,
+            quotes: uniq::Quotes::load(&std::fs::read_to_string(config::dir().join("uniques.cache")).unwrap_or_default()),
+            asked_quotes: 0,
+            quotes_due: false,
+            seen_items: vec![],
+            wanted: vec![],
+            errand: Default::default(),
             picks: eval::Picks::default(),
             sweep: 0,
             sweep_missed: false,
@@ -1462,7 +1599,7 @@ pub fn run() {
             let _ = a.net.price.send(PriceJob::Leagues { site });
             a.ask_affixes();
         }
-        a.balloon(if updated { concat!("WraeScope обновлён до ", env!("CARGO_PKG_VERSION")) } else { "WraeScope запущен" }, &format!("Наведи курсор на предмет или книгу экспедиции в игре и нажми {}.", a.cfg.hotkey));
+        a.balloon(if updated { concat!("WraeScope обновлён до ", env!("CARGO_PKG_VERSION")) } else { "WraeScope запущен" }, &format!("Наведи курсор на предмет, книгу экспедиции или пустую клетку ритуала и нажми {}.", a.cfg.hotkey));
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetTimer(Some(hwnd), T_GAME, 1000, None);
         SetTimer(Some(hwnd), T_UPDATE, 3000, None);
@@ -1471,7 +1608,7 @@ pub fn run() {
         #[cfg(feature = "demo")]
         if let Ok(l) = std::env::var("DEMO_LIST") {
             if l == "1" {
-                a.list();
+                a.list(true, String::new());
             } else {
                 a.listed(Ok(demo::rewards(pack, &a.market, &l)));
             }

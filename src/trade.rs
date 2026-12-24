@@ -57,6 +57,10 @@ impl Limiter {
         self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 2 < max)
     }
 
+    fn room(&self, now: Instant) -> bool {
+        self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 5 < max * 4)
+    }
+
     /// Занято две трети правила на минуту или на 5 минут: запас пора беречь.
     pub fn tight(&self, now: Instant) -> bool {
         self.rules.iter().filter(|r| (60..=600).contains(&r.1)).any(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 3 >= max * 2)
@@ -173,6 +177,10 @@ fn listing(v: &Value) -> Option<Listing> {
         defence: f(&e["ar"]) + f(&e["ev"]) + f(&e["es"]),
         stats,
     })
+}
+
+pub fn read_all(items: &[Value]) -> Vec<Listing> {
+    items.iter().filter_map(listing).collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -404,6 +412,11 @@ impl Client {
         self.search.spare(Instant::now()) && self.fetch.spare(Instant::now())
     }
 
+    /// Можно ли узнать ещё одну цену для списка наград: пятая часть каждого лимита остаётся игроку.
+    pub fn room(&self, now: Instant) -> bool {
+        self.search.room(now) && self.fetch.room(now)
+    }
+
     /// Фоновые поиски идут не чаще одного за 8 с: иначе изучение рынка съедает минутный лимит пачкой.
     pub fn calm(&self, now: Instant) -> bool {
         !self.asked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(8))
@@ -467,12 +480,17 @@ impl Client {
     }
 
     pub fn fetch(&mut self, http: &dyn Http, ids: &[String], query: &str) -> Result<Vec<Listing>, String> {
+        Ok(read_all(&self.items(http, ids, query)?))
+    }
+
+    /// Лоты как прислал trade2: вместе с границами значений.
+    pub fn items(&mut self, http: &dyn Http, ids: &[String], query: &str) -> Result<Vec<Value>, String> {
         let r = self.call(http, false, "GET", &format!("/fetch/{}?query={}", ids.join(","), encode(query)), None)?;
         let b: FetchBody = serde_json::from_slice(&r.body).map_err(|_| trouble(r.status, None))?;
         if b.error.is_some() || r.status != 200 {
             return Err(trouble(r.status, b.error));
         }
-        Ok(b.result.iter().filter_map(listing).collect())
+        Ok(b.result)
     }
 
     /// Поиск вместе со второй страницей: двадцать лотов дают более ровную оценку.

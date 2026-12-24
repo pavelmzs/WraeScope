@@ -8,12 +8,13 @@ use crate::meta::{Class, Progress, Store, Study};
 use crate::pack::Pack;
 use crate::parse::Item;
 use crate::price::Market;
+use crate::uniq::Errand;
 use crate::trade::{encode, Desk, Found, How, Http, Resp, Trouble};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -25,6 +26,8 @@ pub enum PriceJob {
     Leagues { site: String },
     /// Важность аффиксов, собранная сайтом для всех.
     Affixes { site: String },
+    /// Цены уникальных вещей, собранные сайтом для всех.
+    Uniques { site: String },
 }
 
 pub enum TradeJob {
@@ -35,6 +38,8 @@ pub enum TradeJob {
     Learn { league: String, class: String, game: u64, urgent: bool },
     /// Выбрана эта лига: остальные из очереди изучения убрать.
     Only(String),
+    /// Узнать цены этих уникальных вещей, пока открыт список наград. Пустой список — больше не нужно.
+    Uniques { league: String, names: Vec<String>, market: Market },
 }
 
 pub enum Reply {
@@ -55,6 +60,16 @@ pub enum Reply {
     Skipped(String),
     /// Предметы, прочитанные с экрана.
     Scan(u32, Result<Vec<crate::scan::Found>, String>),
+    /// Под курсором нет предмета, и на экране нет ни ритуала, ни книги.
+    Nothing(u32, String),
+    /// Вещи, узнанные по значкам в окне ритуала.
+    Ritual(u32, Vec<crate::icons::Seen>, RECT),
+    /// Цены уникальных вещей с сайта. None: сайт молчит или файла у него нет.
+    Quotes(Option<crate::uniq::Quotes>),
+    /// Цена одной вещи: лига, название, цена, окончательная ли она.
+    Quote(String, String, crate::uniq::Quote, bool),
+    /// Цены уникальных вещей пока не узнать: лимит или сбой trade2.
+    NoQuotes(String),
     Update(super::upgrade::News),
 }
 
@@ -280,14 +295,18 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                     let s = r.ok().filter(|r| r.status == 200).map(|r| Store::load(&String::from_utf8_lossy(&r.body)));
                     post(target, Reply::Affixes(s));
                 }
+                PriceJob::Uniques { site } => {
+                    let r = http.get(&format!("{}/api/uniques", site.trim_end_matches('/')), 20);
+                    post(target, Reply::Quotes(r.ok().filter(|r| r.status == 200).map(|r| crate::uniq::Quotes::load(&String::from_utf8_lossy(&r.body)))));
+                }
             }
         }
     });
-    Net { price, trade: start_trade(hwnd) }
+    Net { price, trade: start_trade(hwnd, pack) }
 }
 
 /// Поток trade2. Поиск игрока всегда впереди, рынок изучается в промежутках и только при запасе лимита.
-pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
+pub fn start_trade(hwnd: HWND, pack: &'static Pack) -> mpsc::Sender<TradeJob> {
     let target = hwnd.0 as isize;
     let (tx, rx) = mpsc::channel::<TradeJob>();
     let _ = std::thread::Builder::new().name("trade2".into()).stack_size(1 << 20).spawn(move || {
@@ -297,8 +316,9 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
         let http = super::demo::Demo(WinHttp::new());
         let mut desk = Desk::default();
         let mut study = Study::default();
+        let mut errand: Option<Errand> = None;
         loop {
-            let first = if study.len() == 0 {
+            let first = if study.len() == 0 && errand.is_none() {
                 match rx.recv() {
                     Ok(j) => Some(j),
                     Err(_) => return,
@@ -316,7 +336,11 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
             for j in first.into_iter().chain(rx.try_iter()) {
                 match j {
                     TradeJob::Learn { league, class, game, urgent } => study.add(&league, &class, game, urgent),
-                    TradeJob::Only(league) => study.only(&league),
+                    TradeJob::Only(league) => {
+                        study.only(&league);
+                        errand = errand.filter(|e| e.league == league);
+                    }
+                    TradeJob::Uniques { league, names, market } => errand = (!names.is_empty()).then(|| Errand::new(league, names, market)),
                     j => work = Some(j),
                 }
             }
@@ -343,6 +367,29 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 Some(TradeJob::More { gen, found }) => {
                     let r = desk.more(&http, found);
                     post(target, Reply::Search(gen, r));
+                }
+                _ if errand.is_some() => {
+                    // список наград ждёт игрок, поэтому он важнее изучения рынка, но пятую часть лимита не трогает
+                    if desk.held() || !desk.client.room(Instant::now()) {
+                        continue;
+                    }
+                    let Some(e) = &mut errand else { continue };
+                    match e.step(&mut desk.client, &http, pack, now()) {
+                        Ok(Some((name, q, last))) => {
+                            log(&format!("уникальная вещь {name}: {} – {} ex{}", q.low, q.high, if last { "" } else { ", ищу удачные" }));
+                            post(target, Reply::Quote(e.league.clone(), name, q, last));
+                        }
+                        Ok(None) => {}
+                        Err(why) => {
+                            log(&format!("уникальные вещи: {why}"));
+                            post(target, Reply::NoQuotes(why));
+                            errand = None;
+                            continue;
+                        }
+                    }
+                    if e.done() {
+                        errand = None;
+                    }
                 }
                 _ => {
                     // сразу после новой задачи ждём: следом обычно приходит поиск игрока, он важнее
