@@ -1,31 +1,50 @@
-# Метка вида v0.4.1 собирает WraeScope.exe и создаёт выпуск. Отсюда его берёт кнопка обновления.
+# Собирает WraeScope.exe и показывает выпуск только вместе с готовым файлом. Отсюда его берут кнопка обновления и мини-сайт.
+# Обычный путь: Actions -> release -> Run workflow, номер берётся из Cargo.toml.
+# Выпуск, созданный на сайте GitHub вручную, на время сборки прячется в предварительные: последним остаётся прежний.
 name: release
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 permissions:
   contents: write
+concurrency: release
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
+      - name: Спрятать выпуск без файла
+        if: github.event_name == 'push'
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --prerelease
+          fi
       - uses: actions/checkout@v5
-      - name: Номер метки совпадает с Cargo.toml
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Номер версии
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            [ "$tag" = "$GITHUB_REF_NAME" ] || { echo "::error::Метка $GITHUB_REF_NAME, а в Cargo.toml $tag"; exit 1; }
+          else
+            [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Выпуск делается только из main"; exit 1; }
+            if gh release view "$tag" >/dev/null 2>&1; then echo "::error::Выпуск $tag уже есть, подними версию"; exit 1; fi
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
       - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - run: cargo test --locked
       - run: cargo build --release --locked --target x86_64-pc-windows-gnu
       - name: Выпуск
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # выпуск могли создать на сайте GitHub вместе с меткой: тогда добавляем в него файлы
+        # create с файлами сначала делает черновик, загружает файлы и только потом публикует
         run: |
           files="target/x86_64-pc-windows-gnu/release/WraeScope.exe NOTICE.md"
-          title="WraeScope ${GITHUB_REF_NAME#v}"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file RELEASE.md
-            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          title="WraeScope ${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $files --clobber
+            gh release edit "$TAG" --title "$title" --notes-file RELEASE.md --prerelease=false --latest
           else
-            gh release create "$GITHUB_REF_NAME" $files --title "$title" --notes-file RELEASE.md
+            gh release create "$TAG" $files --target "$GITHUB_SHA" --title "$title" --notes-file RELEASE.md --latest
           fi

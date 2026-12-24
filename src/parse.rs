@@ -448,12 +448,14 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         }
     }
     let first_name = names.first().copied().ok_or("У предмета нет имени")?;
-    let base_line = strip_name(names.get(1).copied().unwrap_or(first_name));
+    // у валюты качества не бывает, «Exceptional» в её имени настоящее
+    let strip = if rarity == Rarity::Currency { str::trim } else { strip_name };
+    let base_line = strip(names.get(1).copied().unwrap_or(first_name));
 
     let mut it = Item {
         russian,
         rarity,
-        name: strip_name(first_name).to_string(),
+        name: strip(first_name).to_string(),
         base: base_line.to_string(),
         base_en: String::new(),
         unique_en: None,

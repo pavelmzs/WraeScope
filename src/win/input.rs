@@ -70,47 +70,60 @@ fn set_clipboard(hwnd: HWND, s: &str) {
     }
 }
 
-/// Просит игру скопировать предмет под курсором. Старый текст буфера возвращается на место.
-pub fn copy_item(hwnd: HWND, patience: u64) -> Result<String, String> {
-    let old = clipboard(hwnd);
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    let alt = down(VK_MENU);
-    let ctrl = down(VK_CONTROL);
-    let mut k = vec![];
-    if !alt {
-        k.push(key(VK_MENU, 0x38, false))
-    }
-    if !ctrl {
-        k.push(key(VK_CONTROL, 0x1D, false))
-    }
+/// Нажимает C вместе с `with` и ждёт, что игра положит предмет в буфер. Уже нажатое игроком не трогает.
+fn press_copy(hwnd: HWND, with: &[(VIRTUAL_KEY, u16)], seq: u32, wait: u64) -> Option<String> {
+    let send = |k: &[INPUT]| unsafe { SendInput(k, std::mem::size_of::<INPUT>() as i32) };
+    let ours: Vec<_> = with.iter().filter(|k| !down(k.0)).collect();
+    let mut k: Vec<INPUT> = ours.iter().map(|k| key(k.0, k.1, false)).collect();
     k.push(key(VK_C, 0x2E, false));
     k.push(key(VK_C, 0x2E, true));
-    unsafe { SendInput(&k, std::mem::size_of::<INPUT>() as i32) };
+    send(&k);
     // Ctrl и Alt держим чуть дольше самой C: игра проверяет их раз в кадр и при низком FPS могла не заметить
-    let mut up = vec![];
-    if !ctrl {
-        up.push(key(VK_CONTROL, 0x1D, true))
-    }
-    if !alt {
-        up.push(key(VK_MENU, 0x38, true))
-    }
+    let mut up: Vec<INPUT> = ours.iter().rev().map(|k| key(k.0, k.1, true)).collect();
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(patience) {
+    let mut found = None;
+    while found.is_none() && t.elapsed() < Duration::from_millis(wait) {
         std::thread::sleep(Duration::from_millis(8));
-        if !up.is_empty() && (t.elapsed() > Duration::from_millis(50) || unsafe { GetClipboardSequenceNumber() } != seq) {
-            unsafe { SendInput(&up, std::mem::size_of::<INPUT>() as i32) };
+        let changed = unsafe { GetClipboardSequenceNumber() } != seq;
+        if !up.is_empty() && (changed || t.elapsed() > Duration::from_millis(50)) {
+            send(&up);
             up.clear();
         }
-        if unsafe { GetClipboardSequenceNumber() } != seq {
-            if let Some(s) = clipboard(hwnd).filter(|s| crate::parse::looks_like_item(s)) {
-                if let Some(o) = old.filter(|o| !o.is_empty() && !crate::parse::looks_like_item(o)) {
-                    set_clipboard(hwnd, &o);
-                }
-                return Ok(s);
-            }
+        if changed {
+            found = clipboard(hwnd).filter(|s| crate::parse::looks_like_item(s));
         }
     }
-    super::net::log(&format!("предмет не скопирован за {patience} мс, буфер {}", if unsafe { GetClipboardSequenceNumber() } == seq { "не менялся" } else { "изменился, но это не предмет" }));
+    if !up.is_empty() {
+        send(&up);
+    }
+    found
+}
+
+/// Просит игру скопировать предмет под курсором. Старый текст буфера возвращается на место.
+pub fn copy_item(hwnd: HWND) -> Result<String, String> {
+    const CTRL: (VIRTUAL_KEY, u16) = (VK_CONTROL, 0x1D);
+    const ALT: (VIRTUAL_KEY, u16) = (VK_MENU, 0x38);
+    let old = clipboard(hwnd);
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    // с Alt игра пишет тиры и границы свойств, но на стопки (осколки, валюту) не отвечает вовсе: им нужен простой Ctrl+C
+    let found = press_copy(hwnd, &[CTRL, ALT], seq, 250).or_else(|| {
+        if down(VK_MENU) {
+            unsafe { SendInput(&[key(VK_MENU, 0x38, true)], std::mem::size_of::<INPUT>() as i32) };
+        }
+        std::thread::sleep(Duration::from_millis(50)); // кадр-другой, чтобы игра заметила, что Alt отпущен
+        let s = press_copy(hwnd, &[CTRL], seq, 350);
+        if s.is_some() {
+            super::net::log("предмет отдан со второго раза, по Ctrl+C");
+        }
+        s
+    });
+    if let Some(s) = found {
+        if let Some(o) = old.filter(|o| !o.is_empty() && !crate::parse::looks_like_item(o)) {
+            set_clipboard(hwnd, &o);
+        }
+        return Ok(s);
+    }
+    super::net::log(&format!("предмет не скопирован, буфер {}", if unsafe { GetClipboardSequenceNumber() } == seq { "не менялся" } else { "изменился, но это не предмет" }));
     Err("Игра не отдала предмет. Наведи курсор на вещь и нажми ещё раз. Если не помогает, а игра запущена от имени администратора, запусти так же и оверлей.".into())
 }
 

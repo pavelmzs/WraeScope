@@ -651,6 +651,8 @@ impl Panel {
             State::Done(f, None) => {
                 let (a, b) = if self.lonely() && f.total == 0 {
                     (t("Точно таких вещей на продаже нет", "Nothing exactly like this for sale"), t("Сними пару строк, уменьши числа или нажми «Показать похожие»", "Untick a few lines, lower the numbers or press Show similar"))
+                } else if f.total == 0 && self.item.as_ref().is_some_and(crate::eval::on_exchange) {
+                    (t("На бирже этой вещи нет", "Not on the exchange"), t("За последние сутки цены на неё нет, отдельных лотов тоже не нашлось.", "No price for the last day and no listings either."))
                 } else if f.total == 0 {
                     (t("Похожих вещей нет", "No similar items"), t("Сними пару строк или уменьши числа. Возможно, вещь редкая и дорогая.", "Untick a few lines or lower the numbers."))
                 } else if m.len() == 0 {
@@ -1088,7 +1090,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
         .iter()
         .map(|p| {
             let name = if ru { crate::lot::label(&p.name) } else { &p.name };
-            plain(if p.value.is_empty() { name.into() } else { format!("{name}:") }, l.value(p, ru), if p.up { MOD } else { TEXT })
+            plain(if p.value.is_empty() { name.into() } else { format!("{name}:") }, l.value(p), if p.up { MOD } else { TEXT })
         })
         .collect();
     if let Some((name, v)) = l.power(ru) {

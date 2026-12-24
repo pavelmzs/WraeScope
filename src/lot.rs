@@ -233,29 +233,28 @@ impl Lot {
         out
     }
 
-    /// Поиск идёт по числу при качестве 20%. Если на вещи написано другое, говорим оба: «982 (1178 при качестве 20%)».
-    fn both(own: String, now: f32, full: f32, ru: bool) -> String {
-        if full <= now + 1.0 {
-            own
-        } else if ru {
-            format!("{own} ({full:.0} при качестве 20%)")
-        } else {
-            format!("{own} ({full:.0} at 20% quality)")
-        }
-    }
-
-    /// Значение свойства, у защиты вместе с тем, по которому лот нашёлся.
-    pub fn value(&self, p: &Prop, ru: bool) -> String {
+    /// Значение свойства. Броня и урон всегда такие, какими будут при качестве 20%: по этим числам лот и нашёлся.
+    /// Осквернённые вещи и вещи с качеством выше trade2 не пересчитывает, у них остаётся своё число.
+    pub fn value(&self, p: &Prop) -> String {
         let k = match p.name.as_str() {
             "Armour" => 0,
             "Evasion Rating" | "Evasion" => 1,
             "Energy Shield" => 2,
+            "Physical Damage" => return self.phys_range(&p.value).unwrap_or_else(|| p.value.clone()),
             _ => return p.value.clone(),
         };
         match p.value.parse::<f32>() {
-            Ok(v) => Self::both(p.value.clone(), v, self.full[k], ru),
-            Err(_) => p.value.clone(),
+            Ok(v) if self.full[k] > v + 1.0 => format!("{:.0}", self.full[k]),
+            _ => p.value.clone(),
         }
+    }
+
+    /// «198-375» с качеством 20%. Скорость атаки на вещи округлена, поэтому разницу меньше процента не считаем.
+    fn phys_range(&self, own: &str) -> Option<String> {
+        let up = self.dps[1] / self.phys_now().filter(|p| *p > 0.0)?;
+        let (a, b) = own.split_once('-')?;
+        let (a, b) = (a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?);
+        (up > 1.01).then(|| format!("{:.0}-{:.0}", a * up, b * up))
     }
 
     /// Физический УВС с настоящим качеством вещи: средний урон на скорость атаки.
@@ -265,18 +264,15 @@ impl Lot {
         Some((a.trim().parse::<f32>().ok()? + b.trim().parse::<f32>().ok()?) / 2.0 * get("Attacks per Second")?.parse::<f32>().ok()?)
     }
 
-    /// «УВС: 651» и из чего он состоит.
+    /// «УВС: 651» и из чего он состоит, с качеством 20%.
     pub fn power(&self, ru: bool) -> Option<(String, String)> {
-        let [full, full_phys, ele] = self.dps;
-        if full <= 0.0 {
+        let [all, phys, ele] = self.dps;
+        if all <= 0.0 {
             return None;
         }
-        // скорость атаки на вещи округлена, поэтому разницу меньше процента не показываем
-        let phys = self.phys_now().filter(|p| *p < full_phys * 0.99).unwrap_or(full_phys);
-        let all = full - full_phys + phys;
         let part = |v: f32, r: &str, e: &str| (v > 0.0 && v < all).then(|| format!("{} {v:.0}", if ru { r } else { e }));
         let parts: Vec<String> = [part(phys, "физ.", "phys"), part(ele, "стихии", "elemental")].into_iter().flatten().collect();
-        let total = Self::both(format!("{all:.0}"), all, full, ru);
+        let total = format!("{all:.0}");
         Some((if ru { "УВС" } else { "DPS" }.into(), if parts.is_empty() { total } else { format!("{total}  ·  {}", parts.join(", ")) }))
     }
 }

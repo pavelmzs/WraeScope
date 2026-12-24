@@ -1285,7 +1285,8 @@ mod updating {
         assert!(newer(&src(), &body("v0.10.0", url, &format!("sha256:{}", "я".repeat(32))), [0, 1, 0]).is_err());
         assert!(newer(&src(), &body("свежая", url, &sum), [0, 1, 0]).is_err());
         assert!(newer(&src(), b"<html>", [0, 1, 0]).is_err());
-        assert!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [0, 1, 0]).is_err());
+        assert!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [0, 1, 0]) == Err(SOON.into()));
+        assert_eq!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [9, 0, 0]), Ok(None));
         for bad in ["", "http://github.com/a/b", "https://github.com/a", "https://github.com/a/b/c", "https://evil.com/a/b"] {
             assert!(Source::github(bad).is_none(), "{bad}");
         }
@@ -1413,38 +1414,43 @@ fn book_skips_undiscovered() {
     }
 }
 
-/// Лот нашёлся по броне с качеством 20%, а на нём самом написано меньше: карточка показывает оба числа.
+/// Лот нашёлся по броне с качеством 20%, а на нём самом написано меньше: карточка показывает только число с качеством.
 #[test]
 fn lot_shows_numbers_at_full_quality() {
     let shield = |own: &str, ar: f32| Lot::read(&serde_json::json!({"properties": [{"name": "[Armour]", "values": [[own, 1]]}], "extended": {"ar": ar}}));
-    let say = |l: Lot, ru| l.value(&l.props[0], ru);
-    assert_eq!(say(shield("982", 1178.0), true), "982 (1178 при качестве 20%)");
-    assert_eq!(say(shield("982", 1178.0), false), "982 (1178 at 20% quality)");
-    assert_eq!(say(shield("1247", 1247.0), true), "1247");
+    let say = |l: Lot| l.value(&l.props[0]);
+    assert_eq!(say(shield("982", 1178.0)), "1178");
+    // осквернённую вещь и вещь с качеством от 20% trade2 не пересчитывает
+    assert_eq!(say(shield("1247", 1247.0)), "1247");
+    assert_eq!(say(shield("1300", 0.0)), "1300");
     // настоящий меч с trade2: качество 2%, физический УВС 358, а в поиске 421
     let sword = |dmg: &str, dps: [f32; 3]| {
         let v = serde_json::json!({"properties": [{"name": "[Physical] Damage", "values": [[dmg, 1]]}, {"name": "Attacks per Second", "values": [["1.25", 0]]}], "extended": {"dps": dps[0], "pdps": dps[1], "edps": dps[2]}});
-        Lot::read(&v).power(true).unwrap().1
+        let l = Lot::read(&v);
+        (l.value(&l.props[0]), l.power(true).unwrap().1)
     };
-    assert_eq!(sword("198-375", [479.38, 421.25, 58.13]), "416 (479 при качестве 20%)  ·  физ. 358, стихии 58");
-    assert_eq!(sword("226-460", [428.75, 428.75, 0.0]), "429");
+    assert_eq!(sword("198-375", [479.38, 421.25, 58.13]), ("233-441".into(), "479  ·  физ. 421, стихии 58".into()));
+    assert_eq!(sword("226-460", [428.75, 428.75, 0.0]), ("226-460".into(), "429".into()));
 }
 
-/// У своей вещи без полного качества число тоже пересчитано, и строка об этом говорит.
+/// У своей вещи одно число, сразу с качеством 20%. Осквернённую и вещь с качеством выше 20% не пересчитываем.
 #[test]
-fn own_item_says_it_counts_quality() {
+fn own_item_counts_quality() {
     let p = Pack::load();
-    let name = |t: &str| {
+    let armour = |t: &str| {
         let it = parse(&p, t).unwrap();
         let pl = plan(&p, &it, 0.1, None);
         let r = pl.rows.iter().find(|r| r.target == Target::Num("equipment_filters", "ar")).unwrap();
-        (r.text.clone(), r.value.unwrap().round())
+        assert_eq!(r.text, "Armour:");
+        (it.armour, r.value.unwrap())
     };
     let raw = SHIELD.replace("Corrupted", "");
-    assert_eq!(name(&raw).0, "Armour:");
-    let low = raw.replace("+20%", "+0%");
-    let (text, v) = name(&low);
-    assert!(text == "Armour at 20% quality:" && v > 1300.0, "{text} {v}");
+    let near = |(own, v): (f32, f32), k: f32| assert!((v / own - k).abs() < 0.002, "{own} {v} {k}");
+    near(armour(&raw), 1.0);
+    near(armour(&raw.replace("+20%", "+0%")), 1.2);
+    near(armour(&raw.replace("+20%", "+10%")), 1.2 / 1.1);
+    near(armour(&raw.replace("+20%", "+27%")), 1.0);
+    near(armour(&SHIELD.replace("+20%", "+0%")), 1.0);
 }
 
 /// Без сети и рынка криты и здоровье отмечаются сразу, а радиус обзора нет. Случайный перекос выборки криты не прячет.
@@ -1823,4 +1829,34 @@ fn uniques_start_exact() {
     pl.range(Preset::Quick);
     assert_eq!((pl.strict(), picked(&pl)), (false, vec![(279.0, Some(263.0), None)]));
     assert_eq!(plan(&p, &parse(&p, SWORD).unwrap(), 0.1, None).preset, Preset::Quick);
+}
+
+/// Всё, что продаётся на бирже: игра отдаёт русский текст, программа узнаёт вещь и берёт цену с биржи.
+#[test]
+fn every_exchange_item_is_recognised() {
+    let p = Pack::load();
+    let (mut bad, mut unknown) = (vec![], 0);
+    for l in include_str!("samples_exchange.txt").lines() {
+        let (cat, en) = l.split_once('\t').unwrap();
+        let Some(e) = p.item(Ns::Item, en).or_else(|| p.item(Ns::Gem, en)) else {
+            unknown += 1; // новые вещи, для которых биржа GGG даёт только служебное имя
+            continue;
+        };
+        for name in [e.ru, e.en] {
+            let gem = e.ns == Ns::Gem;
+            let text = if gem { format!("Класс предмета: Камни поддержки\nРедкость: Камень\n{name}\n--------\nПоддержка\n") } else { format!("Класс предмета: Валюта\nРедкость: Валюта\n{name}\n--------\nРазмер стопки: 1\u{a0}210/5000\n--------\nОписание\n") };
+            match parse(&p, &text) {
+                Ok(it) if it.base_en != en => bad.push(format!("{cat} {en}: {name} -> {}", it.base_en)),
+                Ok(it) if !gem && it.stack != 1210 => bad.push(format!("{cat} {en}: стопка {}", it.stack)),
+                Ok(it) if !crate::eval::on_exchange(&it) => bad.push(format!("{cat} {en}: не биржа, {}", it.category)),
+                Ok(_) => {}
+                Err(e) => bad.push(format!("{cat} {en}: {e}")),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} {bad:#?}", bad.len());
+    assert!(unknown <= 3, "{unknown}");
+    // так игра отдаёт осколок по простому Ctrl+C
+    let it = parse(&p, "Класс предмета: Валюта\r\nРедкость: Валюта\r\nОсколок Разлома\r\n--------\r\nРазмер стопки: 10/300\r\n--------\r\nОбъедините 300 осколков, чтобы создать откровенный дар утробы.\r\n").unwrap();
+    assert_eq!((it.base_en.as_str(), it.stack), ("Breach Splinter", 10));
 }

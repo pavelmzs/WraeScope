@@ -158,11 +158,6 @@ fn is_game(h: HWND) -> bool {
     title(h) == "Path of Exile 2"
 }
 
-/// Такие вещи продают на бирже, а не лотами.
-fn on_exchange(it: &parse::Item) -> bool {
-    it.unique_en.is_none() && (!it.is_gem || it.category.contains("Support")) && eval::trade_category(&it.category).is_none()
-}
-
 impl App {
     fn scale(&self) -> f32 {
         self.dpi / 96.0
@@ -217,7 +212,7 @@ impl App {
         if self.exchange() {
             return;
         }
-        if self.market.len() == 0 && self.panel.item.as_ref().is_some_and(on_exchange) {
+        if self.market.len() == 0 && self.panel.item.as_ref().is_some_and(eval::on_exchange) {
             self.panel.state = State::Fail("Загружаю курсы этой лиги…".into());
         } else {
             self.search();
@@ -232,7 +227,7 @@ impl App {
             let mut at = POINT::default();
             let _ = unsafe { GetCursorPos(&mut at) };
             let book = self.over_book();
-            let t = input::copy_item(self.hwnd, if book { 250 } else { 600 });
+            let t = input::copy_item(self.hwnd);
             match t {
                 Err(why) => return self.list(book, at, why),
                 t => t,
@@ -542,7 +537,7 @@ impl App {
     /// Биржевой товар: цена уже есть, на trade2 идти не нужно.
     fn exchange(&mut self) -> bool {
         let Some(it) = &self.panel.item else { return false };
-        if on_exchange(it) {
+        if eval::on_exchange(it) {
             if let Some(p) = self.market.get(&it.base_en) {
                 self.panel.state = State::Exchange(p);
                 return true;
@@ -1045,7 +1040,7 @@ impl App {
                 if self.visible {
                     if matches!(self.panel.state, State::Idle | State::Limit | State::Ask | State::Fail(_) | State::Exchange(_)) && self.panel.item.is_some() {
                         // товара нет в курсах этой лиги: как и при проверке, искать лотами
-                        if !self.panel.dirty && !self.exchange() && self.panel.item.as_ref().is_some_and(on_exchange) {
+                        if !self.panel.dirty && !self.exchange() && self.panel.item.as_ref().is_some_and(eval::on_exchange) {
                             self.search();
                         }
                     } else if let State::Done(f, _) = self.panel.state.clone() {
@@ -1058,7 +1053,7 @@ impl App {
                 if asked != self.cfg.league {
                     return; // просили для лиги, которая уже не выбрана
                 }
-                let waiting = matches!(self.panel.state, State::Idle) || matches!(self.panel.state, State::Fail(_)) && self.panel.item.as_ref().is_some_and(on_exchange);
+                let waiting = matches!(self.panel.state, State::Idle) || matches!(self.panel.state, State::Fail(_)) && self.panel.item.as_ref().is_some_and(eval::on_exchange);
                 if self.market.len() == 0 && self.visible && self.panel.item.is_some() && waiting {
                     self.panel.state = State::Fail(format!("Не удалось загрузить цены биржи: {e}"));
                 }

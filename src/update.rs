@@ -76,6 +76,9 @@ fn sha(s: &str) -> Option<[u8; 32]> {
     Some(o)
 }
 
+/// Выпуск уже виден, а файл к нему ещё собирается: это не ошибка, надо зайти позже.
+pub const SOON: &str = "Новая версия ещё собирается, загляни через несколько минут.";
+
 /// Разобрать ответ GitHub. None — новее ничего нет.
 pub fn newer(src: &Source, body: &[u8], mine: Version) -> Result<Option<Release>, String> {
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| "GitHub прислал непонятный ответ".to_string())?;
@@ -84,7 +87,7 @@ pub fn newer(src: &Source, body: &[u8], mine: Version) -> Result<Option<Release>
     if version <= mine || v["draft"] == true || v["prerelease"] == true {
         return Ok(None);
     }
-    let a = v["assets"].as_array().and_then(|a| a.iter().find(|a| a["name"] == ASSET)).ok_or_else(|| format!("в выпуске {tag} нет файла {ASSET}"))?;
+    let a = v["assets"].as_array().and_then(|a| a.iter().find(|a| a["name"] == ASSET)).ok_or(SOON)?;
     let url = a["browser_download_url"].as_str().filter(|u| u.starts_with(&src.files)).ok_or("адрес файла ведёт не в наш репозиторий")?;
     let size = a["size"].as_u64().filter(|s| (1..=MAX).contains(s)).ok_or("неверный размер файла в выпуске")?;
     let sha = a["digest"].as_str().and_then(sha).ok_or("в выпуске нет контрольной суммы SHA-256")?;
