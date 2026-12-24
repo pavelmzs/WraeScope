@@ -562,8 +562,14 @@ impl Panel {
                 c.stroke(b, 4.0, 1.0, if typing.is_some() { GOLD } else if hot { FAINT } else if r.on && v.is_some() { Color(0xE0AE4F, 0.45) } else { Color(LINE.0, 0.7 * k) });
                 if let Some(e) = &typing {
                     // курсор рисуем отдельно, чтобы число под ним не сдвигалось
-                    let x = (field_left(c, &e.text, b) + field_width(c, &e.text[..e.caret])).round();
-                    c.fill(Rect::new(x, b.y + 3.0, 1.0, b.h - 6.0), 0.0, GOLD);
+                    let left = field_left(c, &e.text, b);
+                    let mut at = |n: usize| (left + field_width(c, &e.text[..n])).round();
+                    let (x, from, to) = (at(e.caret), at(e.picked().start), at(e.picked().end));
+                    if to > from {
+                        c.fill(Rect::new(from, b.y + 2.0, to - from, b.h - 4.0), 0.0, Color(GOLD.0, 0.45));
+                    } else {
+                        c.fill(Rect::new(x, b.y + 3.0, 1.0, b.h - 6.0), 0.0, GOLD);
+                    }
                 }
                 let (s, col) = match (typing, v) {
                     (Some(e), _) => (if ru { e.text.replace('.', ",") } else { e.text }, TEXT),

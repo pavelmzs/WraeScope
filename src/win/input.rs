@@ -53,7 +53,7 @@ pub fn clipboard(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn set_clipboard(hwnd: HWND, s: &str) {
+pub fn set_clipboard(hwnd: HWND, s: &str) {
     let w: Vec<u16> = s.encode_utf16().chain([0]).collect();
     if !open(hwnd) {
         return;

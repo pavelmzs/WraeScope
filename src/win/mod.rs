@@ -26,6 +26,7 @@ use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use ui::{Act, Fresh, Hunt, Panel, State, LISTED, MARGIN};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -44,12 +45,15 @@ const WM_FOREGROUND: u32 = WM_APP + 3;
 const HOT_CHECK: i32 = 1;
 const HOT_ESC: i32 = 2;
 const HOT_EDIT: i32 = 100;
-/// Клавиши ввода числа: верхний ряд, цифровой блок, точка, запятая, минус и правка.
-const EDIT_KEYS: [(u16, Key); 32] = [
-    (0x30, Key::Char('0')), (0x31, Key::Char('1')), (0x32, Key::Char('2')), (0x33, Key::Char('3')), (0x34, Key::Char('4')), (0x35, Key::Char('5')), (0x36, Key::Char('6')), (0x37, Key::Char('7')), (0x38, Key::Char('8')), (0x39, Key::Char('9')),
-    (0x60, Key::Char('0')), (0x61, Key::Char('1')), (0x62, Key::Char('2')), (0x63, Key::Char('3')), (0x64, Key::Char('4')), (0x65, Key::Char('5')), (0x66, Key::Char('6')), (0x67, Key::Char('7')), (0x68, Key::Char('8')), (0x69, Key::Char('9')),
-    (0xBE, Key::Char('.')), (0xBC, Key::Char('.')), (0x6E, Key::Char('.')), (0xBD, Key::Char('-')), (0x6D, Key::Char('-')),
-    (0x08, Key::Back), (0x2E, Key::Delete), (0x25, Key::Left), (0x27, Key::Right), (0x24, Key::Home), (0x23, Key::End), (0x0D, Key::Enter),
+const PLAIN: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0);
+/// Клавиши ввода числа: верхний ряд, цифровой блок, точка, запятая, минус, правка, выделение и буфер.
+const EDIT_KEYS: [(u16, HOT_KEY_MODIFIERS, Key); 41] = [
+    (0x30, PLAIN, Key::Char('0')), (0x31, PLAIN, Key::Char('1')), (0x32, PLAIN, Key::Char('2')), (0x33, PLAIN, Key::Char('3')), (0x34, PLAIN, Key::Char('4')), (0x35, PLAIN, Key::Char('5')), (0x36, PLAIN, Key::Char('6')), (0x37, PLAIN, Key::Char('7')), (0x38, PLAIN, Key::Char('8')), (0x39, PLAIN, Key::Char('9')),
+    (0x60, PLAIN, Key::Char('0')), (0x61, PLAIN, Key::Char('1')), (0x62, PLAIN, Key::Char('2')), (0x63, PLAIN, Key::Char('3')), (0x64, PLAIN, Key::Char('4')), (0x65, PLAIN, Key::Char('5')), (0x66, PLAIN, Key::Char('6')), (0x67, PLAIN, Key::Char('7')), (0x68, PLAIN, Key::Char('8')), (0x69, PLAIN, Key::Char('9')),
+    (0xBE, PLAIN, Key::Char('.')), (0xBC, PLAIN, Key::Char('.')), (0x6E, PLAIN, Key::Char('.')), (0xBD, PLAIN, Key::Char('-')), (0x6D, PLAIN, Key::Char('-')),
+    (0x08, PLAIN, Key::Back), (0x2E, PLAIN, Key::Delete), (0x25, PLAIN, Key::Left), (0x27, PLAIN, Key::Right), (0x24, PLAIN, Key::Home), (0x23, PLAIN, Key::End), (0x0D, PLAIN, Key::Enter),
+    (0x08, MOD_SHIFT, Key::Back), (0x25, MOD_SHIFT, Key::Left), (0x27, MOD_SHIFT, Key::Right), (0x24, MOD_SHIFT, Key::Home), (0x23, MOD_SHIFT, Key::End),
+    (0x41, MOD_CONTROL, Key::All), (0x43, MOD_CONTROL, Key::Copy), (0x58, MOD_CONTROL, Key::Cut), (0x56, MOD_CONTROL, Key::Paste),
 ];
 /// Класс главного окна.
 const CLASS: PCWSTR = w!("WraeScopePanel");
@@ -70,6 +74,10 @@ const PATIENCE: u64 = 30;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
 struct App {
+    /// Поле, по которому сейчас тянут мышью: выделяют число.
+    drag: Option<Act>,
+    /// Последний щелчок по полю: второй подряд выделяет всё.
+    clicked: Option<(Instant, Act)>,
     hwnd: HWND,
     pack: &'static Pack,
     cfg: Config,
@@ -224,6 +232,8 @@ impl App {
 
     // ------------------------------------------------------------------ проверка предмета
     fn check(&mut self, from_clipboard: bool) {
+        // пока правят число, Ctrl+C наш, и копия предмета до игры не дойдёт
+        self.commit(false);
         let text = if from_clipboard {
             input::clipboard(self.hwnd).ok_or_else(|| "Буфер обмена пуст".to_string())
         } else {
@@ -238,7 +248,6 @@ impl App {
         };
         #[cfg(feature = "demo")]
         let text = std::env::var("DEMO_ITEM").ok().and_then(|f| std::fs::read_to_string(f).ok()).ok_or(String::from("нет файла")).or(text);
-        self.commit(false);
         self.from_game = !from_clipboard && is_game(unsafe { GetForegroundWindow() });
         self.front |= self.from_game;
         let item = text.and_then(|t| parse::parse(self.pack, &t));
@@ -917,12 +926,13 @@ impl App {
                 if self.panel.edit.as_ref().is_some_and(|e| (e.row, e.max) != (i, max)) {
                     self.commit(true)
                 }
-                if self.panel.edit.is_none() {
+                let fresh = self.panel.edit.is_none();
+                if fresh {
                     let Some(r) = self.panel.plan.as_ref().and_then(|p| p.rows.get(i)) else { return };
                     self.panel.edit = Some(Edit::new(i, max, if max { r.max } else { r.min }));
                     self.digits(true);
                 }
-                self.caret(a);
+                self.grab(a, fresh);
             }
             Act::Preset(p) => {
                 if let Some(plan) = &mut self.panel.plan {
@@ -967,20 +977,41 @@ impl App {
 
     /// На время ввода числа цифры идут сюда, а не в игру. Фокус при этом остаётся у игры.
     fn digits(&self, on: bool) {
-        for (i, (vk, _)) in EDIT_KEYS.iter().enumerate() {
+        for (i, (vk, with, _)) in EDIT_KEYS.iter().enumerate() {
             unsafe {
-                let _ = if on { RegisterHotKey(Some(self.hwnd), HOT_EDIT + i as i32, HOT_KEY_MODIFIERS(0), *vk as u32) } else { UnregisterHotKey(Some(self.hwnd), HOT_EDIT + i as i32) };
+                let _ = if on { RegisterHotKey(Some(self.hwnd), HOT_EDIT + i as i32, *with, *vk as u32) } else { UnregisterHotKey(Some(self.hwnd), HOT_EDIT + i as i32) };
             }
         }
     }
 
-    /// Курсор встаёт туда, куда щёлкнули.
-    fn caret(&mut self, a: Act) {
+    /// Щелчок по полю: курсор встаёт туда, куда щёлкнули, двойной щелчок выделяет число целиком.
+    fn grab(&mut self, a: Act, fresh: bool) {
+        let quick = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
+        let twice = self.clicked.take().is_some_and(|(t, b)| a == b && t.elapsed() < quick);
+        if twice {
+            if let Some(e) = &mut self.panel.edit {
+                e.all();
+            }
+            return;
+        }
+        self.clicked = Some((Instant::now(), a));
+        self.caret(a, !fresh && input::down(VK_SHIFT));
+        self.drag = Some(a);
+        unsafe {
+            SetCapture(self.hwnd);
+            // нажатие уже учтено: если мышь быстро уведут за край окна, это не щелчок мимо
+            let _ = GetAsyncKeyState(VK_LBUTTON.0 as i32);
+        }
+        self.press = true;
+    }
+
+    /// Поставить курсор под мышь; `extend` — выделить всё от прежнего места.
+    fn caret(&mut self, a: Act, extend: bool) {
         let Some(b) = self.panel.hits.iter().rev().find(|h| h.1 == a).map(|h| h.0) else { return };
         let x = self.panel.hover.0;
         if let (Some(c), Some(e)) = (&mut self.canvas, &mut self.panel.edit) {
             let left = ui::field_left(c, &e.text, b);
-            e.point(x - left, |s| ui::field_width(c, s));
+            e.point(x - left, extend, |s| ui::field_width(c, s));
         }
     }
 
@@ -988,6 +1019,7 @@ impl App {
     fn commit(&mut self, keep: bool) {
         if let Some(e) = self.panel.edit.take() {
             self.digits(false);
+            self.drag = None;
             if let (true, Some(r)) = (keep, self.panel.plan.as_mut().and_then(|p| p.rows.get_mut(e.row))) {
                 // нетронутое число ничего не меняет, стёртое убирает границу
                 if let Some(v) = e.result() {
@@ -1059,15 +1091,27 @@ impl App {
         self.redraw();
     }
 
-    fn on_key(&mut self, k: Key) {
+    fn on_key(&mut self, k: Key, shift: bool) {
         let Some(e) = &mut self.panel.edit else { return };
         if k == Key::Enter {
             self.commit(true);
             if self.panel.dirty {
                 self.press();
             }
+        } else if k == Key::Paste {
+            if let Some(s) = input::clipboard(self.hwnd) {
+                e.paste(&s);
+            }
+        } else if matches!(k, Key::Copy | Key::Cut) {
+            let s = &e.text[e.picked()];
+            if !s.is_empty() {
+                input::set_clipboard(self.hwnd, s);
+                if k == Key::Cut {
+                    e.press(Key::Delete, false);
+                }
+            }
         } else {
-            e.press(k);
+            e.press(k, shift);
         }
         self.redraw();
     }
@@ -1554,7 +1598,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_HOTKEY => {
             if let Some(k) = EDIT_KEYS.get((wp.0 as i32 - HOT_EDIT) as usize) {
-                app.on_key(k.1)
+                app.on_key(k.2, k.1 == MOD_SHIFT)
             }
         }
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
@@ -1600,7 +1644,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let p = at(lp);
             let (a, b) = (app.panel.at(app.panel.hover.0, app.panel.hover.1), app.panel.at(p.0, p.1));
             app.panel.hover = p;
-            if a != b {
+            if let Some(field) = app.drag {
+                app.caret(field, true);
+                app.redraw()
+            } else if a != b {
                 app.redraw()
             }
         }
@@ -1635,6 +1682,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 app.act(a);
             }
         }
+        WM_LBUTTONUP if app.drag.take().is_some() => {
+            let _ = ReleaseCapture();
+        }
+        WM_CAPTURECHANGED => app.drag = None,
         WM_RBUTTONDOWN => {
             // правый щелчок по числу убирает границу
             let p = at(lp);
@@ -1753,6 +1804,8 @@ pub fn run() {
             hot: false,
             esc: false,
             press: false,
+            drag: None,
+            clicked: None,
             tracking: false,
             warned: false,
             from_game: false,

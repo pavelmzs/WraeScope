@@ -2077,7 +2077,7 @@ fn unique_skill_level_is_searched() {
 #[test]
 fn field_keeps_number() {
     use crate::field::{Edit, Key};
-    let press = |e: &mut Edit, keys: &[Key]| keys.iter().for_each(|k| e.press(*k));
+    let press = |e: &mut Edit, keys: &[Key]| keys.iter().for_each(|k| e.press(*k, false));
     // щёлкнули и ушли: число на месте, ничего не изменилось, даже если на экране оно округлено
     let e = Edit::new(3, false, Some(22.54));
     assert_eq!((e.text.as_str(), e.caret, e.result()), ("22.5", 4, None));
@@ -2101,7 +2101,7 @@ fn field_keeps_number() {
     // щелчок ставит курсор к ближайшему краю цифры
     let mut e = Edit::new(0, false, Some(100.0));
     for (x, at) in [(-5.0, 0), (6.0, 1), (11.0, 2), (90.0, 3)] {
-        e.point(x, |s| s.len() as f32 * 6.0);
+        e.point(x, false, |s| s.len() as f32 * 6.0);
         assert_eq!(e.caret, at);
     }
 }
@@ -2173,4 +2173,60 @@ fn corrupted_unique_widens_every_number() {
     assert_eq!(mins(&bad, Preset::Wide), [15.0, -64.0, 25.0, 19.0, 54.0, 27.0, 26.0]);
     assert_eq!(mins(text, Preset::Exact), own);
     assert_eq!(mins(text, Preset::Wide), [15.0, -58.0, 28.0, 20.5, 61.0, 27.0, 29.0]);
+}
+
+#[test]
+fn field_selects_like_windows() {
+    use crate::field::{Edit, Key};
+    let new = |v| Edit::new(0, false, Some(v));
+    // двойной щелчок или Ctrl+A, и новые цифры вместо старых
+    let mut e = new(181.0);
+    e.press(Key::All, false);
+    assert_eq!(e.picked(), 0..3);
+    "25".chars().for_each(|c| e.press(Key::Char(c), false));
+    assert_eq!((e.text.as_str(), e.caret, e.picked().is_empty()), ("25", 2, true));
+    // Shift со стрелкой и с Home, замена куска
+    let mut e = new(181.0);
+    e.press(Key::Left, true);
+    e.press(Key::Left, true);
+    e.press(Key::Char('5'), false);
+    assert_eq!(e.text, "15");
+    e.press(Key::Home, true);
+    e.press(Key::Back, false);
+    assert_eq!((e.text.as_str(), e.result()), ("", Some(None)));
+    // стрелка без Shift снимает выделение у края
+    let mut e = new(181.0);
+    e.press(Key::All, false);
+    e.press(Key::Left, false);
+    assert_eq!((e.caret, e.picked()), (0, 0..0));
+    // мышью: нажали слева, протянули вправо и обратно
+    let w = |s: &str| s.len() as f32 * 6.0;
+    e.point(6.0, false, w);
+    e.point(90.0, true, w);
+    assert_eq!(e.picked(), 1..3);
+    e.point(-9.0, true, w);
+    assert_eq!(e.picked(), 0..1);
+    // выделенное вместе с минусом и с точкой тоже заменяется
+    let mut e = new(-22.5);
+    e.press(Key::All, false);
+    e.press(Key::Char('.'), false);
+    e.press(Key::Char('7'), false);
+    assert_eq!(e.result(), Some(Some(0.7)));
+    let mut e = new(23.0);
+    e.press(Key::All, false);
+    e.press(Key::Char('-'), false);
+    e.press(Key::Char('4'), false);
+    assert_eq!(e.text, "-4");
+    // полное поле: выделенное заменить можно, лишнюю точку нельзя, и выделение цело
+    let mut e = new(22.5);
+    e.press(Key::Home, false);
+    e.press(Key::Right, true);
+    e.press(Key::Char('.'), false);
+    assert_eq!((e.text.as_str(), e.picked()), ("22.5", 0..1));
+    // вставка только числом
+    e.press(Key::All, false);
+    e.paste("меч");
+    assert_eq!(e.text, "22.5");
+    e.paste(" 17,5\r\n");
+    assert_eq!(e.text, "17.5");
 }
