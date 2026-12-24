@@ -287,6 +287,7 @@ pub fn attribute(en: &str) -> f32 {
 fn inside(en: &str, it: &Item, attack: bool) -> Option<&'static str> {
     match en {
         "#% increased Block chance" if it.block > 0.0 => Some("block"),
+        "#% increased Runic Ward" if it.ward > 0.0 => Some("ward"),
         "#% to Critical Hit Chance" if attack && it.crit > 0.0 => Some("crit"),
         "#% increased Spirit" | "# to Spirit" if it.spirit > 0.0 => Some("spirit"),
         _ => None,
@@ -466,6 +467,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             let gain = if base > 0.0 { v * q20 / (base * 1.2) } else { 1.0 };
             prop(name, key, v * q20, "", false, rank.unwrap_or((30.0 + (gain - 1.0) * 32.0).clamp(18.0, 88.0)));
         }
+        // барьер даёт сама основа, поэтому виден, но сам не отмечается; сайт тоже пересчитывает его на качество 20%
+        prop(t("Рунический барьер:", "Runic ward:"), "ward", it.ward * q20, "", false, -1.0);
         prop(t("Шанс блока:", "Block chance:"), "block", it.block, "%", false, -1.0);
     }
     prop(t("Дух:", "Spirit:"), "spirit", it.spirit, "", false, -1.0);

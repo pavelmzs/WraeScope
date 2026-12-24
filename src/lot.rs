@@ -54,7 +54,7 @@ pub struct Lot {
     /// УВС: всего, физический, стихии.
     pub dps: [f32; 3],
     /// Броня, уклонение и щит, как их сравнивает trade2: у неосквернённых вещей пересчитаны на качество 20%.
-    pub full: [f32; 3],
+    pub full: [f32; 4],
     pub corrupted: bool,
     pub mirrored: bool,
     pub sanctified: bool,
@@ -135,7 +135,7 @@ impl Lot {
             skills: list(&i["grantedSkills"]).map(|s| pair(s).value).filter(|s| !s.is_empty()).collect(),
             mods,
             dps: [e("dps"), e("pdps"), e("edps")],
-            full: [e("ar"), e("ev"), e("es")],
+            full: [e("ar"), e("ev"), e("es"), e("ward")],
             corrupted: flag("corrupted"),
             mirrored: flag("mirrored") || flag("duplicated"),
             sanctified: flag("sanctified"),
@@ -240,6 +240,7 @@ impl Lot {
             "Armour" => 0,
             "Evasion Rating" | "Evasion" => 1,
             "Energy Shield" => 2,
+            "Runic Ward" => 3,
             "Physical Damage" => return self.phys_range(&p.value).unwrap_or_else(|| p.value.clone()),
             _ => return p.value.clone(),
         };
@@ -282,12 +283,13 @@ pub fn label(name: &str) -> &str {
     PROPS.iter().find(|x| x.0.eq_ignore_ascii_case(name)).map_or(name, |x| x.1)
 }
 
-const PROPS: [(&str, &str); 27] = [
+const PROPS: [(&str, &str); 28] = [
     ("Quality", "Качество"),
     ("Armour", "Броня"),
     ("Evasion Rating", "Уклонение"),
     ("Evasion", "Уклонение"),
     ("Energy Shield", "Энергетический щит"),
+    ("Runic Ward", "Рунический барьер"),
     ("Block chance", "Шанс блока"),
     ("Chance to Block", "Шанс блока"),
     ("Spirit", "Дух"),

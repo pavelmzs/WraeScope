@@ -101,6 +101,8 @@ pub struct Item {
     pub armour: f32,
     pub evasion: f32,
     pub es: f32,
+    /// Рунический барьер: есть у основ «Руннокованый» и «Рунномастерский».
+    pub ward: f32,
     pub block: f32,
     pub spirit: f32,
     pub map_tier: u32,
@@ -511,6 +513,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         armour: 0.0,
         evasion: 0.0,
         es: 0.0,
+        ward: 0.0,
         block: 0.0,
         spirit: 0.0,
         map_tier: 0,
@@ -630,6 +633,7 @@ fn property(it: &mut Item, l: &str) -> bool {
         || set(&mut it.armour, after(l, &["Armour", "Броня"]), first)
         || set(&mut it.evasion, after(l, &["Evasion Rating", "Уклонение"]), first)
         || set(&mut it.es, after(l, &["Energy Shield", "Энергетический щит", "Энерг. щит"]), first)
+        || set(&mut it.ward, after(l, &["Runic Ward", "Рунический барьер"]), first)
         || set(&mut it.block, after(l, &["Block chance", "Шанс блока"]), first)
         || set(&mut it.spirit, after(l, &["Spirit", "Дух"]), first)
     {
@@ -649,7 +653,7 @@ fn property(it: &mut Item, l: &str) -> bool {
         "sanctified" | "освящено" => it.sanctified = true,
         "fractured item" | "расколотый предмет" => {}
         s if s.starts_with("unidentified") || s.starts_with("неопознано") => it.unidentified = true,
-        s if ["requires", "требуется", "требования", "requirements", "note:", "примечание:", "reload time", "время перезарядки", "runic ward", "рунический барьер", "charm slots:", "ячейки оберегов:", "monster level", "уровень монстров"]
+        s if ["requires", "требуется", "требования", "requirements", "note:", "примечание:", "reload time", "время перезарядки", "charm slots:", "ячейки оберегов:", "monster level", "уровень монстров"]
             .iter()
             .any(|p| s.starts_with(p)) => {}
         _ => return false,

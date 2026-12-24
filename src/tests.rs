@@ -2514,3 +2514,58 @@ fn book_with_one_row() {
     assert_eq!(f.iter().map(|f| (f.en.as_str(), f.count)).collect::<Vec<_>>(), [("Farrul's Rune of the Chase", 1)]);
     assert!((200.0..280.0).contains(&f[0].y), "{}", f[0].y);
 }
+
+/// Дополнение базы (tools/base_extra.json): каждая вещь находится по обоим именам и коду, каждое свойство по всем словам.
+#[test]
+fn extra_base_is_complete() {
+    let p = Pack::load();
+    let extra: serde_json::Value = serde_json::from_str(include_str!("../tools/base_extra.json")).unwrap();
+    let list = |k: &str| extra[k].as_array().unwrap().clone();
+    let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("").replace('\n', " ");
+    for i in list("items") {
+        let (en, ru, tag) = (s(&i, "en"), s(&i, "ru"), s(&i, "tag"));
+        for n in [&en, &ru] {
+            let e = p.item(Ns::Item, n).or(p.item(Ns::Gem, n)).unwrap_or_else(|| panic!("{n}"));
+            assert_eq!((e.en, e.ru), (en.as_str(), ru.as_str()));
+        }
+        assert!(tag.is_empty() || p.item(Ns::Item, &format!("tag:{tag}")).is_some_and(|e| e.en == en && e.tag == tag), "{en}");
+    }
+    for x in list("stats") {
+        let also = x["also"].as_array().cloned().unwrap_or_default();
+        for t in [s(&x, "en"), s(&x, "ru")].into_iter().chain(also.iter().map(|a| s(a, "text"))) {
+            assert!(p.stats(&crate::pack::norm(&t)).any(|m| m.stat.ids == s(&x, "ids")), "{t}");
+        }
+    }
+    for x in list("phrases") {
+        let (a, b): (Vec<_>, Vec<_>) = (p.stats(&crate::pack::norm(&s(&x, "text"))).collect(), p.stats(&crate::pack::norm(&s(&x, "as"))).collect());
+        assert!(!a.is_empty() && a.iter().all(|m| b.iter().any(|n| m.off == n.off)), "{}", s(&x, "text"));
+    }
+    // прежнее имя товара и прежний код биржи по-прежнему ведут к нему
+    assert_eq!(p.item(Ns::Item, "Алая медь").unwrap().tag, "sanguar-resin");
+    assert_eq!(p.item(Ns::Item, "tag:crimson-copper").unwrap().en, "Sanguar Resin");
+}
+
+/// Рунический барьер на вещи: строка с числом как у trade2 (качество 20%). Отмечена, только если барьер усилен свойством,
+/// как и «Шанс блока», а свойства про барьер не теряются.
+#[test]
+fn runic_ward_is_a_row() {
+    let p = Pack::load();
+    let text = |label: &str, line: &str, name: &str| format!("Класс предмета: Нательные доспехи\nРедкость: Редкий\nDragon Coat\n{name}\n--------\nБроня: 195\nУклонение: 176\n{label}: 85\n--------\nУровень предмета: 80\n--------\n{line}\n");
+    for (label, line, on) in [
+        ("Рунический барьер", "24% увеличение рунического барьера", true),
+        ("Runic Ward", "24% increased Runic Ward", true),
+        ("Рунический барьер", "+24 к максимуму здоровья", false),
+    ] {
+        let it = parse(&p, &text(label, line, "Рунномастерское одеяние аскета")).unwrap();
+        assert_eq!((it.ward, it.base_en.as_str(), it.lines.len()), (85.0, "Runemastered Ascetic Garb", 1));
+        assert!(it.lines[0].found.is_some());
+        let mut pl = plan(&p, &it, 0.0, None);
+        let r = pl.rows.iter_mut().find(|r| r.target == Target::Num("equipment_filters", "ward")).unwrap();
+        assert_eq!((r.val.as_str(), r.on), ("102", on));
+        r.on = true;
+        assert!(pl.query(&it, &Shop::default(), 0).to_string().contains(r#""ward":{"min":1"#));
+    }
+    // строка свойства, которая начинается с названия барьера, это не число барьера
+    let it = parse(&p, &text("Броня", "Рунический барьер не восстанавливается", "Наряд аскета")).unwrap();
+    assert_eq!((it.ward, it.lines.len()), (0.0, 0));
+}

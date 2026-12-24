@@ -23,12 +23,29 @@ def norm(s):  # как в build_data.py и src/pack.rs
     return re.sub(r"\+(?=[#\d])", "", s)
 
 
-def run():
+def read():
+    """Части pack.bin: текст, шаблоны, имена, хвост (тиры и metadata) и четыре числа из заголовка."""
     raw = zlib.decompress(PACK.read_bytes()[4:], -15)
     size, n_match, n_item, n_tier, n_meta, conds = struct.unpack_from("<6I", raw, 4)
     text, at = bytearray(raw[28:28 + size]), 28 + size
-    match, at = raw[at:at + n_match * 20], at + n_match * 20
+    match, at = [struct.unpack_from("<QIiBBH", raw, at + i * 20) for i in range(n_match)], at + n_match * 20
     rows, tail = [struct.unpack_from("<QII", raw, at + i * 16) for i in range(n_item)], raw[at + n_item * 16:]
+    return text, match, rows, tail, (n_tier, n_meta, conds)
+
+
+def write(text, match, rows, tail, counts):
+    n_tier, n_meta, conds = counts
+    out = b"P2O2" + struct.pack("<6I", len(text), len(match), len(rows), n_tier, n_meta, conds) + bytes(text)
+    out += b"".join(struct.pack("<QIiBBH", *m) for m in sorted(match))
+    out += b"".join(struct.pack("<QII", *r) for r in sorted(rows)) + tail
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    tmp = PACK.with_name("pack.tmp")
+    tmp.write_bytes(struct.pack("<I", len(out)) + c.compress(out) + c.flush())
+    os.replace(tmp, PACK)
+
+
+def run():
+    text, match, rows, tail, counts = read()
     line = lambda off: text[off:text.index(b"\n", off)].decode("utf8").split("\t")
     find = lambda ns, name: next((off for h, off, k in rows if (h, k) == (fnv(norm(name)), ns)), None)
     done = 0
@@ -51,13 +68,7 @@ def run():
         rows += [(h, off, UNIQUE) for h in {fnv(norm(n)) for n in (cols[0], cols[1], u.get("was", cols[0]))}]
         done += 1
     if done:
-        rows.sort()
-        out = raw[:4] + struct.pack("<6I", len(text), n_match, len(rows), n_tier, n_meta, conds) + bytes(text) + match
-        out += b"".join(struct.pack("<QII", *r) for r in rows) + tail
-        c = zlib.compressobj(9, zlib.DEFLATED, -15)
-        tmp = PACK.with_name("pack.tmp")
-        tmp.write_bytes(struct.pack("<I", len(out)) + c.compress(out) + c.flush())
-        os.replace(tmp, PACK)
+        write(text, match, rows, tail, counts)
     print(f"уникальных вещей дописано или исправлено: {done}")
 
 
