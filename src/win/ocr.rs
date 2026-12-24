@@ -16,7 +16,7 @@ use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 
 pub struct Shot {
     w: usize,
@@ -91,9 +91,14 @@ impl Shot {
 }
 
 fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
+    // Среду WinRT держим до конца работы программы. Если включать её только для этого потока, Windows после него
+    // выгружает распознавание текста, а сохранённые ссылки на него остаются, и следующее чтение роняет программу.
+    static WINRT: std::sync::Once = std::sync::Once::new();
+    WINRT.call_once(|| {
+        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
+            log(&format!("WinRT: {e}"));
+        }
+    });
     let t = Instant::now();
     let have: Vec<usize> = (0..LANGS.len()).filter(|&i| Language::CreateLanguage(&HSTRING::from(LANGS[i])).and_then(|l| OcrEngine::IsLanguageSupported(&l)).unwrap_or(false)).collect();
     if have.is_empty() {

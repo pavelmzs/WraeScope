@@ -3,6 +3,7 @@
 mod art;
 mod coin;
 mod config;
+mod crash;
 #[cfg(feature = "demo")]
 mod demo;
 mod input;
@@ -1593,8 +1594,9 @@ pub fn run() {
             return;
         }
         let was = upgrade::close_former();
-        std::panic::set_hook(Box::new(|e| log(&format!("СБОЙ: {e}"))));
+        crash::watch();
         log(concat!("запуск ", env!("CARGO_PKG_VERSION")));
+        input::release_leftover();
         if !was {
             log("PoE2 Overlay не закрылся, клавиша может быть занята");
         }
@@ -1695,5 +1697,7 @@ pub fn run() {
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        input::release();
+        log("выход"); // нет этой строки перед следующим запуском — программу оборвали
     }
 }
