@@ -717,17 +717,24 @@ impl Panel {
             }
             State::Idle => line(c, 20.0, 38.0, t("Выбери строки, по которым искать", "Pick the lines to search by"), F_BOLD, DIM),
             State::Exchange(ex) => {
-                line(c, 5.0, 16.0, t("Цена на бирже", "Exchange price"), F_LABEL, DIM);
+                let thin = self.item.as_ref().is_some_and(|i| m.thin(&i.base_en));
+                if thin {
+                    line(c, 5.0, 16.0, t("Цена на бирже: мало сделок, ненадёжна", "Exchange price: few trades, unreliable"), F_LABEL, BAD);
+                } else {
+                    line(c, 5.0, 16.0, t("Цена на бирже", "Exchange price"), F_LABEL, DIM);
+                }
                 let n = self.item.as_ref().map_or(1, |i| i.stack.max(1));
                 self.big(c, r, ex * n as f32, m, false);
-                let when = format!("{} {}", t("данные за", "as of"), clock(m.epoch));
+                let aged = m.old(self.now);
+                let when = format!("{} {}", if aged { t("старые данные от", "old data from") } else { t("данные за", "as of") }, clock(m.epoch, self.now));
+                let ink = if aged { BAD } else { DIM };
                 let (v, u) = pretty(ex, m.divine);
                 let each = format!(" {} × {n}   ·   ", t("за штуку", "each"));
                 let row = Rect::new(r.x, r.y + 56.0, r.w, 16.0);
                 if n > 1 {
-                    flow(c, row, &[Bit::Text(&v, F_SMALL, DIM), Bit::Coin(u, 18.0), Bit::Text(&each, F_SMALL, DIM), Bit::Text(&when, F_SMALL, DIM)]);
+                    flow(c, row, &[Bit::Text(&v, F_SMALL, DIM), Bit::Coin(u, 18.0), Bit::Text(&each, F_SMALL, DIM), Bit::Text(&when, F_SMALL, ink)]);
                 } else {
-                    flow(c, row, &[Bit::Text(&when, F_SMALL, DIM)]);
+                    flow(c, row, &[Bit::Text(&when, F_SMALL, ink)]);
                 }
             }
             State::Done(f, None) => {
@@ -751,8 +758,14 @@ impl Panel {
             State::Done(f, Some(e)) => {
                 let some;
                 let head = if e.few {
-                    let n = f.list.len().min(BASIS);
-                    some = if ru { format!("Мало лотов: {n}. Точной цены нет, просят") } else { format!("Few listings: {n}. No exact price, asking") };
+                    // один продавец с десятью лотами цену не доказывает
+                    let (n, lots) = (e.sellers, f.list.len().min(BASIS));
+                    some = match (ru, lots > n) {
+                        (true, true) => format!("Мало продавцов: {n}. Точной цены нет, просят"),
+                        (true, _) => format!("Мало лотов: {n}. Точной цены нет, просят"),
+                        (_, true) => format!("Few sellers: {n}. No exact price, asking"),
+                        _ => format!("Few listings: {n}. No exact price, asking"),
+                    };
                     some.as_str()
                 } else if f.relaxed > 0 { t("Цена похожих вещей, не точно такой", "Price of similar items, not exact") } else { t("Оценочная стоимость", "Estimated value") };
                 let aged = f.at.and_then(|t| old(t, ru)).map(|a| format!("{head}  ·  {a}"));
@@ -1000,8 +1013,13 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
         }
         y += h + 4.0;
     }
-    let when = if m.len() == 0 { "Цены биржи ещё не загружены".to_string() } else { format!("Цены биржи за {}. Прокрутил книгу — нажми клавишу ещё раз", clock(m.epoch)) };
-    c.text(&when, F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, FAINT);
+    let now = super::net::now();
+    let when = match (m.len(), m.old(now)) {
+        (0, _) => "Цены биржи ещё не загружены".to_string(),
+        (_, true) => format!("Цены биржи старые, от {}: сайт не отвечает", clock(m.epoch, now)),
+        _ => format!("Цены биржи за {}. Прокрутил книгу — нажми клавишу ещё раз", clock(m.epoch, now)),
+    };
+    c.text(&when, F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, if m.old(now) { BAD } else { FAINT });
     if list.iter().any(|p| p.lots) {
         y += 16.0;
         c.text("Умения и уникальные вещи: цена по самым дешёвым лотам trade2", F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, FAINT);
@@ -1094,6 +1112,10 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
     let mut foot = vec![];
     if !strange.is_empty() {
         foot.push(format!("Не узнал: {}. Наведи курсор на вещь и нажми клавишу", strange.join(", ")));
+    }
+    let now = super::net::now();
+    if m.len() > 0 && m.old(now) {
+        foot.push(format!("Цены биржи старые, от {}: сайт не отвечает", clock(m.epoch, now)));
     }
     foot.push("Цена от обычного экземпляра до удачного".into());
     if list.iter().any(|r| r.draft) {
@@ -1301,8 +1323,8 @@ fn age(min: u64, ru: bool) -> String {
     }
 }
 
-/// Время по часам компьютера.
-fn clock(epoch: u64) -> String {
+/// Время по часам компьютера, а если это было больше шести часов назад, то с датой.
+fn clock(epoch: u64, now: u64) -> String {
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     let ft = (epoch + 11644473600) * 10_000_000;
@@ -1311,7 +1333,8 @@ fn clock(epoch: u64) -> String {
         let _ = FileTimeToSystemTime(&FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 }, &mut u);
         let _ = SystemTimeToTzSpecificLocalTime(None, &u, &mut l);
     }
-    format!("{:02}:{:02}", l.wHour, l.wMinute)
+    let time = format!("{:02}:{:02}", l.wHour, l.wMinute);
+    if now.saturating_sub(epoch) > 6 * 3600 { format!("{:02}.{:02} {time}", l.wDay, l.wMonth) } else { time }
 }
 
 fn rarity_color(i: &Item) -> Color {

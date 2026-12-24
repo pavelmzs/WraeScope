@@ -2193,6 +2193,42 @@ fn uniques_mark_every_line() {
     assert_eq!((on(Kind::Enchant), on(Kind::Rune), on(Kind::Explicit)), (true, false, true));
 }
 
+/// Основной адрес trade2 закрыт (VPN, обслуживание), а запасной работает: игрок этого не замечает.
+#[test]
+fn closed_address_is_replaced() {
+    struct Closed(u32, bool, Fake);
+    impl Http for Closed {
+        fn send(&self, m: &str, h: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
+            let shut = self.1 || h == "www.pathofexile.com";
+            let r = self.2.send(m, h, path, body);
+            if shut { Ok(Resp { status: self.0, headers: vec![], body: b"<html>".to_vec() }) } else { r }
+        }
+    }
+    let fake = || Fake { log: Default::default(), dead: None, empty: 0 };
+    let body = r#"{"query":{}}"#;
+    for status in [403, 503] {
+        let (mut c, http) = (Client::default(), Closed(status, false, fake()));
+        assert_eq!(c.find(&http, "L", body).map(|b| b.total).ok(), Some(141));
+        // дальше сразу по рабочему адресу
+        assert!(c.find(&http, "L", body).is_ok());
+        assert_eq!(http.2.log.borrow().len(), 3);
+        // закрыты оба: один заход на каждый и понятная причина
+        let (mut c, http) = (Client::default(), Closed(status, true, fake()));
+        let e = c.find(&http, "L", body).err().unwrap();
+        assert!(e.contains(if status == 403 { "не пускает" } else { "не отвечает" }), "{e}");
+        assert_eq!((http.2.log.borrow().len(), c.status), (2, status));
+    }
+}
+
+#[test]
+fn old_rates_and_few_sellers_are_seen() {
+    let m = Market::from_site(br#"{"league":"L","latest_epoch":1000000,"items":[{"name":"Divine Orb","price_ex":300}]}"#).unwrap();
+    assert!(!m.old(1000000 + 3 * 3600) && m.old(1000000 + 7 * 3600) && !Market::default().old(1000000));
+    let list: Vec<_> = (0..20).map(|n| crate::price::Listing { ex: Some(10.0 + n as f32), seller: ["a", "b"][n % 2].into(), ..Default::default() }).collect();
+    let e = estimate(&list, 20, 0).unwrap();
+    assert_eq!((e.sellers, e.few), (2, true));
+}
+
 /// Руну вставит любой: собственные числа уникальной вещи ищутся без неё.
 #[test]
 fn rune_stays_out_of_unique_totals() {
@@ -2214,12 +2250,12 @@ fn rune_stays_out_of_unique_totals() {
     assert_eq!(stats(strong)[0]["value"]["min"], 20);
 }
 
-/// Осквернённую вещь сравниваем с осквернёнными, обычную с обычными; камню карты это не важно.
+/// Осквернённая вещь ищется среди всех, обычная только среди тех, которые можно изменить (решение пользователя).
 #[test]
-fn corrupted_is_marked_at_once() {
+fn corrupted_searches_among_all() {
     let pack = Pack::load();
     let ring = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Virile\" (Tier: 1) }\n+119(100-119) to maximum Life\n";
-    for (text, want) in [(ring.to_string(), "false"), (format!("{ring}--------\nCorrupted\n"), "true")] {
+    for (text, want) in [(ring.to_string(), serde_json::json!("false")), (format!("{ring}--------\nCorrupted\n"), serde_json::Value::Null)] {
         let it = parse(&pack, &text).unwrap();
         let p = plan(&pack, &it, 0.1, None);
         assert!((0..3).all(|l| p.query(&it, &Shop::default(), l)["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"] == want));
@@ -2390,6 +2426,21 @@ fn corrupted_unique_widens_every_number() {
     assert_eq!(mins(&bad, Preset::Wide), [15.0, -64.0, 25.0, 19.0, 54.0, 27.0, 26.0]);
     assert_eq!(mins(text, Preset::Exact), own);
     assert_eq!(mins(text, Preset::Wide), [15.0, -58.0, 28.0, 20.5, 61.0, 27.0, 29.0]);
+}
+
+/// Минус из буфера ставит знак, а не переключает его.
+#[test]
+fn pasted_minus_stays_minus() {
+    use crate::field::Edit;
+    let mut e = Edit::new(0, false, Some(-12.0));
+    e.all();
+    e.paste("-5");
+    assert_eq!(e.text, "-5");
+    e.paste("-5");
+    assert_eq!(e.text, "-55");
+    let mut e = Edit::new(0, false, None);
+    e.paste(" -7,5 ");
+    assert_eq!(e.result(), Some(Some(-7.5)));
 }
 
 #[test]
