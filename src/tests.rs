@@ -2250,12 +2250,12 @@ fn rune_stays_out_of_unique_totals() {
     assert_eq!(stats(strong)[0]["value"]["min"], 20);
 }
 
-/// Осквернённую вещь сравниваем с осквернёнными, обычную с обычными; камню карты это не важно.
+/// Осквернённая вещь ищется среди всех, обычная только среди тех, которые можно изменить (решение пользователя).
 #[test]
-fn corrupted_is_marked_at_once() {
+fn corrupted_searches_among_all() {
     let pack = Pack::load();
     let ring = "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"Virile\" (Tier: 1) }\n+119(100-119) to maximum Life\n";
-    for (text, want) in [(ring.to_string(), "false"), (format!("{ring}--------\nCorrupted\n"), "true")] {
+    for (text, want) in [(ring.to_string(), serde_json::json!("false")), (format!("{ring}--------\nCorrupted\n"), serde_json::Value::Null)] {
         let it = parse(&pack, &text).unwrap();
         let p = plan(&pack, &it, 0.1, None);
         assert!((0..3).all(|l| p.query(&it, &Shop::default(), l)["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"] == want));

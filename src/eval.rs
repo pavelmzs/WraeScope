@@ -722,7 +722,8 @@ impl Plan {
                 Target::Unknown => false,
                 Target::Base => narrow,
                 Target::Rarity => !unique,
-                Target::Corrupted => it.category != "Map", // и у осквернённой: с неосквернёнными её не сравнить
+                // осквернённую вещь ищем среди всех: одних осквернённых бывает слишком мало (решение пользователя)
+                Target::Corrupted => !it.corrupted && it.category != "Map",
                 Target::Num(_, "ilvl") => it.rarity == Rarity::Normal && it.ilvl >= 80,
                 Target::Num(_, "rune_sockets") => it.sockets > 2,
                 Target::Num(_, "gem_sockets") => it.sockets >= 4,
