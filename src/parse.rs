@@ -91,6 +91,8 @@ pub struct Item {
     pub mirrored: bool,
     pub sanctified: bool,
     pub unidentified: bool,
+    /// Игра показала разброс и тиры (Ctrl+Alt+C). Иначе не понять, какое число постоянное, а какое выпало.
+    pub detailed: bool,
     pub phys: f32,
     pub ele: f32,
     pub chaos: f32,
@@ -261,12 +263,36 @@ fn cond_rank(cond: &str, kind: Kind, item: &Item) -> i32 {
     if ok { 2 } else { 0 }
 }
 
+/// Уникальные вещи, у которых из двух статов с одинаковым текстом стоит не тот, что положен виду вещи:
+/// общий вместо местного или стат жезла на посохе. Проверено поиском на trade2.
+const ODD: &[(&str, &str)] = &[
+    ("Dusk Vigil", "explicit.stat_586295982"),
+    ("Quecholli", "explicit.stat_1379411836"),
+    ("The Celestial Brace", "explicit.stat_4147897060"),
+    ("The Flesh Poppet", "explicit.stat_1379411836"),
+];
+
+fn odd(item: &Item, ids: &str) -> bool {
+    let name = item.unique_en.as_deref();
+    name.is_some() && ODD.iter().any(|(n, id)| name == Some(*n) && ids.split(' ').any(|i| i == *id))
+}
+
 /// Ищет строку в базе, подставляя # вместо чисел (часть чисел бывает частью самого текста).
 fn match_line(pack: &Pack, text: &str, kind: Kind, item: &Item) -> Option<Found> {
     let nums = scan(text);
     let n = nums.len().min(6);
     let mut masks: Vec<u32> = (0..1u32 << n).collect();
     masks.sort_by_key(|m| m.count_ones());
+    // Строка целиком есть в базе как она есть, вместе с числами («раз в 4 секунды восстанавливает 4 здоровья»):
+    // это другой стат, чем похожий шаблон с решётками, и на сайте у него свой код.
+    if !nums.is_empty() && nums.iter().all(|x| x.lo.is_none()) {
+        if let Some(i) = masks.iter().position(|m| m.count_ones() as usize == n) {
+            let whole = pack.stats(&norm(text)).any(|m| !m.stat.en.contains('#') && m.option == 0 && m.stat.id(kind.id()).is_some());
+            if whole {
+                masks.swap(0, i);
+            }
+        }
+    }
     let mut second = None;
     for mask in masks {
         let mut s = String::with_capacity(text.len());
@@ -287,7 +313,7 @@ fn match_line(pack: &Pack, text: &str, kind: Kind, item: &Item) -> Option<Found>
         for m in pack.stats(&s) {
             let own = m.stat.id(kind.id()).is_some();
             // текст бывает общим у двух статов: тот, у которого есть код для этого вида свойства, важнее условия
-            let c = cond_rank(m.cond, kind, item) * 10;
+            let c = if own && odd(item, m.stat.ids) { 30 } else { cond_rank(m.cond, kind, item) * 10 };
             let r = if own && c > 0 { c + 105 } else if own { 5 } else { c };
             if r >= 5 && best.as_ref().map_or(true, |b| r > b.0) {
                 best = Some((r, m));
@@ -474,6 +500,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         mirrored: false,
         sanctified: false,
         unidentified: false,
+        detailed: false,
         phys: 0.0,
         ele: 0.0,
         chaos: 0.0,
@@ -542,6 +569,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
 
     // ---- аффиксы
     let advanced = rest.iter().flatten().any(|l| l.starts_with('{'));
+    it.detailed = advanced;
     let moddable = !matches!(rarity, Rarity::Currency | Rarity::Gem) && !it.is_gem;
     if moddable {
         for s in &rest {

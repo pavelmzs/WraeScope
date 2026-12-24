@@ -129,12 +129,13 @@ pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found) -> Option<Sight
     if rolled {
         // Верхняя цена в базе — у вещей, где почти все числа в верхней четверти. Слабая вещь почти ничего не отсекает,
         // её цена обычная. Середина не говорит ни о той, ни о другой, а случайные свойства у каждой вещи свои.
-        let on: Vec<_> = plan.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).collect();
+        // Постоянные свойства есть у всех, они цену не меняют.
+        let on: Vec<_> = plan.rows.iter().filter(|r| r.on && !r.fixed && matches!(r.target, Target::Stat(_))).collect();
         let luck: Vec<f32> = on.iter().filter_map(|r| r.luck()).collect();
         let good = luck.iter().filter(|l| **l >= LUCKY).count();
         if on.iter().any(|r| r.random) || luck.len() < on.len() {
             return None;
-        } else if luck.iter().all(|l| *l <= 1.0 - LUCKY) && !plan.chosen {
+        } else if luck.iter().all(|l| *l <= 1.0 - LUCKY) && (!plan.chosen || luck.is_empty()) {
             rolled = false;
         } else if good * 4 < luck.len() * 3 {
             return None;

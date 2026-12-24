@@ -478,8 +478,9 @@ fn unique_plan(p: &Pack, t: &str) -> (Item, Plan) {
     pl.range(Preset::Quick);
     (it, pl)
 }
+/// Отмеченные свойства без постоянных: те отмечены всегда.
 fn picked(pl: &Plan) -> Vec<(f32, Option<f32>, Option<f32>)> {
-    pl.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).map(|r| (r.value.unwrap_or(0.0), r.min, r.max)).collect()
+    pl.rows.iter().filter(|r| r.on && !r.fixed && matches!(r.target, Target::Stat(_))).map(|r| (r.value.unwrap_or(0.0), r.min, r.max)).collect()
 }
 
 /// Уникальная вещь ищется по всем числам, у которых есть разброс, какими бы они ни выпали.
@@ -494,19 +495,22 @@ fn unique_rolls_change_the_query() {
     assert_eq!(picked(&pl), [(69.0, Some(67.0), None), (30.0, Some(29.0), None)]);
     let q = pl.query(&it, &Shop::default(), 0);
     assert_eq!(q["query"]["name"], "The Eternal Spark");
-    assert_eq!(q["query"]["stats"][0]["filters"].as_array().unwrap().len(), 2);
+    assert_eq!(q["query"]["stats"][0]["filters"].as_array().unwrap().len(), 5);
     assert_eq!(pl.query(&it, &Shop::default(), 2)["query"]["stats"][0]["filters"], serde_json::json!([])); // запасной вариант — имя
-    // постоянные числа (+5%, 40%) не выбираются и оценки не имеют
-    assert!(pl.rows.iter().filter(|r| r.is_mod() && r.roll.is_none()).all(|r| !r.on && r.score < 0.0));
+    // постоянные числа (+5%, 40%) тоже отмечены, без запаса, а оценки не имеют
+    let fixed: Vec<_> = pl.rows.iter().filter(|r| r.is_mod() && r.fixed).map(|r| (r.on, r.min, r.score)).collect();
+    assert_eq!(fixed, [(true, Some(40.0), -1.0), (true, Some(5.0), -1.0), (true, Some(40.0), -1.0)]);
 
     pl.range(Preset::Wide);
     assert_eq!(picked(&pl), [(69.0, Some(65.0), None), (30.0, Some(28.0), None)]);
     pl.range(Preset::Exact);
     assert_eq!(picked(&pl), [(69.0, Some(69.0), None), (30.0, Some(30.0), None)]);
 
-    // обычное Ctrl+C разброса не показывает: остаётся цена по имени
-    let plain = spark(69, 30).replace("(50-70)", "").replace("(20-30)", "");
-    assert!(picked(&unique_plan(&p, &plain).1).is_empty());
+    // обычное Ctrl+C разброса не показывает, но отмечено всё равно всё
+    let plain: String = spark(69, 30).replace("(50-70)", "").replace("(20-30)", "").lines().filter(|l| !l.starts_with('{')).map(|l| format!("{l}\n")).collect();
+    let (it, pl) = unique_plan(&p, &plain);
+    assert!(!it.detailed && pl.rows.iter().filter(|r| r.is_mod()).all(|r| r.on && !r.fixed));
+    assert_eq!(picked(&pl).len(), 5);
 }
 
 /// Границы: свойства, где меньше — лучше; маленькие целые; число за пределами разброса после осквернения.
@@ -519,7 +523,7 @@ fn unique_bounds() {
     assert_eq!(one("+1(1-3) to Level of all Attack Skills"), [(1.0, Some(1.0), None)]);
     assert_eq!(one("+35(20-30)% to Lightning Resistance"), [(35.0, Some(34.0), None)]);
     assert_eq!(one("+99(95-100) to maximum Life"), [(99.0, Some(99.0), None)]);
-    assert_eq!(one("+100 to maximum Life"), []); // число постоянное
+    assert_eq!(one("+100 to maximum Life"), []); // число постоянное: отмечено, но picked его не считает
     // меньше требований — лучше: на сайте это отрицательное число и граница «макс»
     assert_eq!(one("29(10-30)% reduced Attribute Requirements"), [(-29.0, None, Some(-27.0))]);
     assert_eq!(one("11(10-30)% reduced Attribute Requirements"), [(-11.0, None, Some(-10.0))]);
@@ -611,7 +615,7 @@ fn unique_implicit_and_variants() {
     assert_eq!(slots.luck(), Some(1.0));
     let on: Vec<&Row> = pl.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).collect();
     assert_eq!(on.iter().filter(|r| r.random && r.text.contains("Legacy of")).count(), 4);
-    assert_eq!(on.len(), 6); // ещё ячейки оберегов и усиление за дубликат
+    assert_eq!(on.len(), 7); // ещё ячейки оберегов, мгновенное восстановление и усиление за дубликат
     println!("{}", pl.query(&it, &Shop::default(), 0));
 }
 
@@ -1852,7 +1856,8 @@ fn unique_attributes_are_one_sum() {
     assert!(pl.rows.iter().filter(|r| r.text.contains("to all Attributes")).all(|r| r.merged && !r.on));
     pl.range(Preset::Exact);
     let f = |l| pl.query(&it, &Shop::default(), l)["query"]["stats"][0]["filters"].clone();
-    assert_eq!(f(0), serde_json::json!([{"id": "pseudo.pseudo_total_attributes", "value": {"min": 279}}]));
+    assert_eq!(f(0)[0]["id"], "explicit.stat_3441651621"); // постоянное «−4 урона»
+    assert_eq!(f(0)[1], serde_json::json!({"id": "pseudo.pseudo_total_attributes", "value": {"min": 279}}));
     assert_eq!(f(1)[0]["value"]["min"], 240); // мягче: четверть разброса
     assert_eq!(f(2), serde_json::json!([]));
 
@@ -1985,4 +1990,40 @@ fn every_exchange_item_is_recognised() {
     // так игра отдаёт осколок по простому Ctrl+C
     let it = parse(&p, "Класс предмета: Валюта\r\nРедкость: Валюта\r\nОсколок Разлома\r\n--------\r\nРазмер стопки: 10/300\r\n--------\r\nОбъедините 300 осколков, чтобы создать откровенный дар утробы.\r\n").unwrap();
     assert_eq!((it.base_en.as_str(), it.stack), ("Breach Splinter", 10));
+}
+
+/// Просьба игрока: у уникальных отмечены все свойства. Проверка на вещах с trade2 нашла ещё три случая.
+#[test]
+fn uniques_mark_every_line() {
+    let p = Pack::load();
+    let item = |name: &str, base: &str, lines: &str| parse(&p, &format!("Item Class: Rings\nRarity: Unique\n{name}\n{base}\n--------\nItem Level: 80\n--------\n{lines}")).unwrap();
+    // строка с числами целиком в базе: у похожего шаблона с решётками другой код
+    let it = item("Igniferis", "Ruby Ring", "{ Unique Modifier }\nEvery 4 seconds, Recover 4 Life for every 0.5 Life Recovery per second from Regeneration\n");
+    let pl = plan(&p, &it, 0.1, None);
+    assert!(pl.rows.iter().any(|r| r.on && r.fixed && r.target == Target::Stat(vec!["explicit.stat_2262081212".into()])));
+    // имени нет в базе: база, свойства и пометка «уникальная»
+    let it = item("Совсем новое кольцо", "Ruby Ring", "{ Unique Modifier }\n+15(10-20) to Strength\n");
+    let q = plan(&p, &it, 0.1, None).query(&it, &Shop::default(), 0)["query"].clone();
+    assert_eq!((q["type"].as_str(), q["filters"]["type_filters"]["filters"]["rarity"]["option"].as_str()), (Some("Ruby Ring"), Some("unique")));
+    // осквернение добавило своё свойство; руну вставит любой, её не отмечаем
+    let it = item("Igniferis", "Ruby Ring", "+9% to Fire Resistance (enchant)\n--------\n+12% to Cold Resistance (rune)\n--------\n{ Unique Modifier }\n+15(10-20) to Strength\n--------\nCorrupted\n");
+    let pl = plan(&p, &it, 0.1, None);
+    let on = |k: Kind| pl.rows.iter().find(|r| r.kind == k).unwrap().on;
+    assert_eq!((on(Kind::Enchant), on(Kind::Rune), on(Kind::Explicit)), (true, false, true));
+}
+
+#[test]
+fn odd_uniques_use_their_own_stat() {
+    let pack = Pack::load();
+    for (name, base, line, id) in [
+        ("Quecholli", "Crumbling Maul", "+14(10-15) to all Attributes", "explicit.stat_1379411836"),
+        ("The Flesh Poppet", "Vicious Talisman", "+12(7-13) to all Attributes", "explicit.stat_1379411836"),
+        ("Dusk Vigil", "Ashen Staff", "52(52-59)% more Spell Damage", "explicit.stat_586295982"),
+        ("The Celestial Brace", "Destroyer Mitts", "20(15-25)% increased Block chance", "explicit.stat_4147897060"),
+    ] {
+        let text = format!("Item Class: X\nRarity: Unique\n{name}\n{base}\n--------\nItem Level: 80\n--------\n{{ Unique Modifier }}\n{line}\n");
+        let it = parse(&pack, &text).unwrap();
+        let f = it.lines.iter().find_map(|l| l.found.as_ref()).unwrap();
+        assert_eq!(pack.stat_at(f.off).id("explicit"), Some(id), "{name}");
+    }
 }
