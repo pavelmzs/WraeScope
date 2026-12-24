@@ -117,7 +117,17 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
                 continue;
             }
         };
-        let f = scan::items(&names, &lines, EDGE.start * g.w as f32..EDGE.end * g.w as f32);
+        let mut f = scan::items(&names, &lines, EDGE.start * g.w as f32..EDGE.end * g.w as f32);
+        // у товара пропало «(3)»: прочитать одну эту строку ещё раз, крупнее
+        for x in f.iter_mut().filter(|x| x.lost(market)) {
+            let again = recognize(LANGS[i], &scan::zoom(&g, x, EDGE.end * g.w as f32)).unwrap_or_default();
+            let text = again.iter().flatten().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            log(&format!("количество не прочитано: {}, второй раз: {text}", x.name));
+            if let Some(n) = scan::items(&names, &again, 0.0..0.0).into_iter().find(|n| n.en == x.en && n.counted) {
+                (x.count, x.counted, x.unsure) = (n.count, true, false);
+            }
+        }
+        scan::doubt(&mut f, market);
         log(&format!("чтение экрана {}: снимок {}x{}, строк {}, узнано {}, {:.1} с", LANGS[i], g.w, g.h, lines.len(), f.len(), t.elapsed().as_secs_f32()));
         // незнакомые строки есть на любом языке, поэтому сравниваем по узнанным
         let known = |v: &[Found]| v.iter().filter(|f| f.clear()).count();

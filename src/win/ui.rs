@@ -871,23 +871,15 @@ impl Panel {
 /// Список с экрана: сколько, что, цена всей строки. Самое дорогое сверху и выделено.
 fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, mut y: f32, width: f32) -> f32 {
     let (left, right) = (x0 + 14.0, x0 + width - 14.0);
-    let mut lonely = false;
+    let best = crate::scan::best(list);
     for (i, p) in list.iter().enumerate() {
-        if p.each.is_none() && !lonely {
-            lonely = true;
-            c.text(if m.len() == 0 { "Жду цены биржи" } else { "Без цены: на бирже не нашёл" }, F_SMALL, Rect::new(left, y + 2.0, right - left, 18.0), Align::Left, false, FAINT);
-            y += 22.0;
-        }
-        let top = i == 0 && p.each.is_some();
+        let top = best == Some(i);
         let f = &p.found;
         // под названием — только то, что меняет доверие к цене
         let mut notes: Vec<String> = vec![];
         if let (Some(e), true) = (p.each, f.count > 1) {
             let (v, u) = pretty(e, m.divine);
             notes.push(format!("{v} {u} за штуку"));
-        }
-        if f.seen > 1 {
-            notes.push(format!("таких строк: {}", f.seen));
         }
         if p.thin {
             notes.push("мало сделок, цена ненадёжна".into());
@@ -912,6 +904,8 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
             } else {
                 c.text(coin::short(u), F_SMALL, Rect::new(right - 30.0, y, 28.0, 26.0), Align::Left, false, GOLD);
             }
+        } else {
+            c.text(if m.len() == 0 { "жду цены" } else { "нет цены" }, F_SMALL, Rect::new(right - 84.0, y, 80.0, 26.0), Align::Right, false, FAINT);
         }
         y += h + 4.0;
     }

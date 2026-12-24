@@ -681,7 +681,7 @@ fn rates() -> Market {
 }
 
 #[test]
-fn screen_list_is_sorted() {
+fn screen_list_keeps_the_order() {
     let (p, m) = (Pack::load(), rates());
     let names = Names::new(&p, &m);
     let lines = vec![
@@ -695,8 +695,9 @@ fn screen_list_is_sorted() {
     ];
     let v = scan::price(&m, &scan::items(&names, &lines, 480.0..520.0));
     let got: Vec<(&str, u32)> = v.iter().map(|x| (x.found.en.as_str(), x.found.count)).collect();
-    assert_eq!(got, [("Perfect Flux", 1), ("Divine Orb", 2), ("Warding Rune of Courage", 1), ("Verisium", 1250), ("Chaos Orb", 3), ("Mageblood", 1)]);
-    assert!(v[2].thin && !v[0].thin && v[5].each.is_none());
+    assert_eq!(got, [("Chaos Orb", 3), ("Divine Orb", 2), ("Perfect Flux", 1), ("Verisium", 1250), ("Warding Rune of Courage", 1), ("Mageblood", 1)]);
+    assert_eq!((scan::best(&v), scan::best(&v[5..])), (Some(2), None));
+    assert!(v[4].thin && !v[0].thin && v[5].each.is_none());
     // и после записи в файл цена остаётся ценой, а пометка пометкой
     let c = Market::from_bytes(&m.to_bytes()).unwrap();
     assert!(c.thin("Warding Rune of Courage") && c.get("Warding Rune of Courage") == Some(300.0));
@@ -734,8 +735,8 @@ fn screen_columns_and_wrapping() {
     // название перенесено на вторую строку
     let l = vec![two, line("Warding Rune of", 0.0, 100.0), line("Courage", 30.0, 124.0), line("Chaos Orb", 0.0, 300.0)];
     let v = scan::items(&names, &l, 480.0..520.0);
-    let got: Vec<(&str, u32)> = v.iter().map(|x| (x.en.as_str(), x.seen)).collect();
-    assert_eq!(got, [("Chaos Orb", 2), ("Divine Orb", 1), ("Warding Rune of Courage", 1)]);
+    let got: Vec<&str> = v.iter().map(|x| x.en.as_str()).collect();
+    assert_eq!(got, ["Chaos Orb", "Divine Orb", "Warding Rune of Courage", "Chaos Orb"]);
 }
 
 /// Каждое название базы находит само себя, а с ошибкой чтения не превращается в чужое.
@@ -786,8 +787,44 @@ fn book_rows_without_price() {
     let b = page(&[line("Сфера хаоса (1)", 350.0, 50.0), line("Divine Orb (1)", 360.0, 100.0)]);
     let v = scan::price(&m, &scan::merge(a, b));
     let got: Vec<&str> = v.iter().map(|x| x.found.name.as_str()).collect();
-    assert_eq!(got, ["Divine Orb", "Сфера хаоса", "Уникальный шлем"]);
-    assert!(v[2].each.is_none() && v.iter().all(|x| x.found.seen == 1));
+    assert_eq!(got, ["Уникальный шлем", "Сфера хаоса", "Divine Orb"]);
+    assert!(v[0].each.is_none() && scan::best(&v) == Some(2));
+}
+
+/// Прокрутка в обе стороны не ломает порядок книги и не плодит строк.
+#[test]
+fn book_scrolls_in_order() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let page = |rows: &[&str]| scan::items(&names, &rows.iter().enumerate().map(|(i, s)| line(s, 0.0, i as f32 * 50.0)).collect::<Vec<_>>(), 480.0..520.0);
+    let show = |v: Vec<scan::Found>| v.iter().map(|f| format!("{}{}", f.count, &f.en[..1])).collect::<Vec<_>>().join(" ");
+    let (chaos, divine, flux, iron) = ("Chaos Orb (3)", "Divine Orb (1)", "Perfect Flux (2)", "Iron Rune (1)");
+    assert_eq!(show(scan::merge(page(&[chaos, divine, flux]), page(&[flux, iron]))), "3C 1D 2P 1I");
+    assert_eq!(show(scan::merge(page(&[flux, iron]), page(&[chaos, divine, flux]))), "3C 1D 2P 1I");
+    assert_eq!(show(scan::merge(page(&[chaos, flux, chaos]), page(&[chaos, flux, chaos]))), "3C 2P 3C");
+    assert_eq!(show(scan::merge(page(&[chaos, divine]), page(&[flux, iron]))), "3C 1D 2P 1I");
+    // то же название с другим количеством — другая строка, а неразобранное количество уточняется
+    assert_eq!(show(scan::merge(page(&[chaos, divine]), page(&[divine, "Chaos Orb (2)"]))), "3C 1D 2C");
+    let mut bad = page(&["Chaos Orb", divine]);
+    scan::doubt(&mut bad, &m);
+    assert!(bad[0].unsure && !bad[1].unsure);
+    assert_eq!(show(scan::merge(bad, page(&[chaos, divine]))), "3C 1D");
+}
+
+/// «(3)» отдельно от названия: в другой строке, далеко справа или с буквой вместо цифры.
+#[test]
+fn book_count_is_not_lost() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let got = |l: &[Vec<Word>]| scan::items(&names, l, 480.0..520.0).iter().map(|f| (f.count, f.counted)).collect::<Vec<_>>();
+    let mut far = line("Chaos Orb", 0.0, 0.0);
+    far.extend(line("(3)", 140.0, 2.0));
+    assert_eq!(got(&[far]), [(3, true)]);
+    assert_eq!(got(&[line("Chaos Orb", 0.0, 0.0), line("Divine Orb (2)", 0.0, 50.0), line("(3)", 110.0, 3.0)]), [(3, true), (2, true)]);
+    for s in ["Сфера хаоса (Э)", "Сфера хаоса (З)", "Сфера хаоса (з)", "Сфера хаоса З)", "Большая руна железа (З)"] {
+        assert_eq!(got(&[line(s, 0.0, 0.0)]), [(3, true)], "{s}");
+    }
+    assert_eq!(got(&[line("Сфера хаоса (ж)", 0.0, 0.0)]), [(1, false)]);
 }
 
 /// trade2, который считает запросы, может отвечать 429 и находить лоты не с первого раза.
