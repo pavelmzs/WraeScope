@@ -3,7 +3,7 @@
 //! Снимок остаётся в памяти программы, на диск и в сеть не попадает.
 
 use super::net::{log, post, Reply};
-use crate::icons::{Frame, Icons, COLS, ROWS};
+use crate::icons::{under, Frame, Icons, Under, COLS, ROWS};
 use crate::pack::Pack;
 use crate::price::Market;
 use crate::scan::{self, Found, Gray, Names, Word};
@@ -118,7 +118,13 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
                 continue;
             }
         };
-        let mut f = scan::items(&names, &lines, EDGE.start * g.w as f32..EDGE.end * g.w as f32);
+        let edge = EDGE.start * g.w as f32..EDGE.end * g.w as f32;
+        let mut f = scan::items(&names, &lines, edge.clone());
+        // строки книги прижаты к правому краю; если таких нет, это не книга
+        if !lines.iter().any(|l| l.last().is_some_and(|w| edge.contains(&(w.x + w.w)))) || !f.iter().any(|x| x.clear()) {
+            log(&format!("чтение экрана {}: на книгу не похоже, строк {}", LANGS[i], lines.len()));
+            f.clear();
+        }
         // у товара пропало «(3)»: прочитать одну эту строку ещё раз, крупнее
         for x in f.iter_mut().filter(|x| x.lost(market)) {
             let again = recognize(LANGS[i], &scan::zoom(&g, x, EDGE.end * g.w as f32)).unwrap_or_default();
@@ -148,13 +154,20 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
 }
 
 /// Разобрать снимок игры в отдельном потоке, ответ придёт окну сообщением.
-/// Сначала ищем окно ритуала, потом читаем книгу, если курсор был над ней. `book` — её место на снимке.
-pub fn start(hwnd: HWND, gen: u32, shot: Shot, book: Option<RECT>, nothing: String, pack: &'static Pack, market: Market) {
+/// Список открываем, только если курсор на самом окне ритуала или книге и не на вещи. `at` — место курсора
+/// на снимке, `book` — место книги, если курсор был над ней, `nothing` — что сказать в остальных случаях.
+#[allow(clippy::too_many_arguments)]
+pub fn start(hwnd: HWND, gen: u32, shot: Shot, at: (f32, f32), book: Option<RECT>, nothing: String, pack: &'static Pack, market: Market) {
     let target = hwnd.0 as isize;
     let started = std::thread::Builder::new().name("ocr".into()).stack_size(1 << 20).spawn(move || {
         let t = Instant::now();
-        let found = Icons::load().read(&Frame { w: shot.w, h: shot.h, px: &shot.px });
-        match (found, book) {
+        let frame = Frame { w: shot.w, h: shot.h, px: &shot.px };
+        let found = Icons::load().read(&frame);
+        let place = found.as_ref().map(|f| under(&frame, &f.0, at.0, at.1));
+        if let Some(p) = place {
+            log(&format!("окно ритуала видно, курсор: {p:?}"));
+        }
+        match (found.filter(|_| place == Some(Under::Window)), book.filter(|_| place != Some(Under::Item))) {
             (Some((g, seen)), _) => {
                 let known = seen.iter().filter(|s| !s.names.is_empty()).count();
                 log(&format!("ритуал: снимок {}x{}, вещей {}, узнано {known}, {:.2} с", shot.w, shot.h, seen.len(), t.elapsed().as_secs_f32()));
@@ -165,7 +178,10 @@ pub fn start(hwnd: HWND, gen: u32, shot: Shot, book: Option<RECT>, nothing: Stri
             (None, Some(b)) => {
                 let part = shot.cut(b);
                 drop(shot);
-                post(target, Reply::Scan(gen, part.ok_or_else(|| "Окно игры слишком маленькое.".to_string()).and_then(|s| work(s, pack, &market))));
+                let r = part.ok_or_else(|| "Окно игры слишком маленькое.".to_string()).and_then(|s| work(s, pack, &market));
+                // книги нет: в этом месте мог быть тайник или описание вещи
+                let empty = matches!(&r, Ok(f) if f.is_empty());
+                post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r) });
             }
             (None, None) => post(target, Reply::Nothing(gen, nothing)),
         }

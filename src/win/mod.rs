@@ -229,10 +229,12 @@ impl App {
         let text = if from_clipboard {
             input::clipboard(self.hwnd).ok_or_else(|| "Буфер обмена пуст".to_string())
         } else {
+            let mut at = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut at) };
             let book = self.over_book();
-            let t = input::copy_item(self.hwnd, if book { 250 } else { 450 });
+            let t = input::copy_item(self.hwnd, if book { 250 } else { 600 });
             match t {
-                Err(why) => return self.list(book, why),
+                Err(why) => return self.list(book, at, why),
                 t => t,
             }
         };
@@ -289,7 +291,7 @@ impl App {
     }
 
     /// Под курсором нет предмета: посмотреть, не открыт ли ритуал или книга. Одно нажатие — один снимок.
-    fn list(&mut self, book: bool, nothing: String) {
+    fn list(&mut self, book: bool, at: POINT, nothing: String) {
         self.commit(false);
         self.refresh_prices(false);
         // панель уже показывает книгу: её прокрутили, новые строки добавятся к старым
@@ -314,7 +316,7 @@ impl App {
             let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         }
         match shot {
-            Some(s) => ocr::start(self.hwnd, self.panel.gen, s, b, nothing, self.pack, self.market.clone()),
+            Some(s) => ocr::start(self.hwnd, self.panel.gen, s, ((at.x - a.left) as f32, (at.y - a.top) as f32), b, nothing, self.pack, self.market.clone()),
             None => self.listed(Err("Не удалось сделать снимок экрана.".into())),
         }
     }
@@ -1681,7 +1683,9 @@ pub fn run() {
         #[cfg(feature = "demo")]
         if let Ok(l) = std::env::var("DEMO_LIST") {
             if l == "1" {
-                a.list(true, String::new());
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                a.list(true, at, "Под курсором ничего нет.".into());
             } else {
                 a.listed(Ok(demo::rewards(pack, &a.market, &l)));
             }

@@ -187,9 +187,13 @@ fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
         .filter(|x| *x >= 1.0 && x + cell * COLS as f32 <= f.w as f32)
         .filter_map(place)
         .max_by_key(|v| v.2 + v.3 + 3 * filled(v.0, v.1))?;
+    // Сумка персонажа — такая же сетка в 12 столбцов, только рядов пять, и на высоких экранах она попадает
+    // ровно в нижнюю половину. У даров линии есть и сверху, и снизу.
+    let half = |from: usize| (from..from + ROWS / 2).map(|r| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r as f32 * cell)).count()).sum::<usize>();
+    let whole = half(0).min(half(ROWS / 2 + 1)) * 5 >= COLS * ROWS / 2;
     // Часть линий закрыта вещами. Ниже и выше даров клеток нет, а в тайнике они продолжаются.
     let enough = columns * 4 >= (COLS + 1) * ROWS && rows * 4 >= (ROWS + 1) * COLS;
-    (enough && outside < COLS / 2).then_some(Grid { x, y, cell })
+    (enough && whole && outside < COLS / 2).then_some(Grid { x, y, cell })
 }
 
 /// Кусок снимка, приведённый к размеру образца.
@@ -247,6 +251,28 @@ fn covers(w: usize, h: usize, n: usize) -> Vec<Vec<f32>> {
         at.iter().all(|c| x * x + (y - c) * (y - c) > SOCKET * SOCKET)
     };
     kinds.iter().map(|at| (0..w * n * h * n).map(|i| open(i, at) as u8 as f32).collect()).collect()
+}
+
+/// Что под курсором в окне даров.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Under {
+    /// Вещь: показывать надо только её.
+    Item,
+    /// Пустая клетка или рамка окна.
+    Window,
+    /// Курсор вообще не на этом окне.
+    Away,
+}
+
+/// `x`, `y` — место курсора на снимке.
+pub fn under(f: &Frame, g: &Grid, x: f32, y: f32) -> Under {
+    let (c, r) = ((x - g.x) / g.cell, (y - g.y) / g.cell);
+    let (cols, rows) = (COLS as f32, ROWS as f32);
+    if (0.0..cols).contains(&c) && (0.0..rows).contains(&r) {
+        return if taken(f, g, c as usize, r as usize) { Under::Item } else { Under::Window };
+    }
+    // сверху заголовок и дань, снизу кнопка
+    if (-1.0..cols + 1.0).contains(&c) && (-4.0..rows + 3.0).contains(&r) { Under::Window } else { Under::Away }
 }
 
 impl Icons {

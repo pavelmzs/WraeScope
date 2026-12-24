@@ -1567,6 +1567,27 @@ mod ritual {
         assert!(icons.read(&Frame { w: 100, h: 100, px: &[0; 40000] }).is_none());
     }
 
+    /// Сумка персонажа: пять нижних рядов той же сетки, сверху гладкая стена.
+    #[test]
+    fn bag_is_not_ritual() {
+        let icons = Icons::load();
+        let mut px = screen(&icons, &[("Omen of Corruption", 10, 5), ("Redbeak", 2, 6)], false, 0.0);
+        let top = (H as f32 * (0.2468 + 5.0 * 0.048813)) as usize - 2;
+        px[..top * W * 4].fill(30);
+        assert!(read(&icons, &px).is_none());
+    }
+
+    #[test]
+    fn list_opens_only_over_an_empty_place() {
+        use crate::icons::{under, Under};
+        let icons = Icons::load();
+        let px = screen(&icons, &[("Omen of Corruption", 10, 5)], false, 0.0);
+        let f = Frame { w: W, h: H, px: &px };
+        let (g, _) = icons.read(&f).unwrap();
+        let at = |c: f32, r: f32| under(&f, &g, g.x + c * g.cell, g.y + r * g.cell);
+        assert_eq!([at(10.5, 5.5), at(3.5, 5.5), at(6.0, -2.0), at(6.0, 11.0), at(20.0, 5.0), at(-3.0, 5.0)], [Under::Item, Under::Window, Under::Window, Under::Window, Under::Away, Under::Away]);
+    }
+
     /// Список для сайта (data/uniques.json в Wraeclast-Market): UNIQUES_OUT=файл cargo test uniques_for_site -- --ignored
     #[test]
     #[ignore]
@@ -1776,9 +1797,15 @@ fn price_follows_the_most_traded_pair() {
     let id = |s: &str| format!("Metadata/Items/Currency/{s}");
     let pair = |a: &str, x: u32, b: &str, y: u32| serde_json::json!({"league": "L", "market_id": format!("{}|{}", id(a), id(b)), "market_pair": [id(a), id(b)], "volume_traded": {id(a): x, id(b): y}});
     let (ex, div, chaos, omen) = ("CurrencyAddModToRare", "CurrencyModValues", "CurrencyRerollRare", "OmenGambleNoGoldCost");
-    let body = serde_json::json!({"markets": [pair(ex, 290000, div, 1000), pair(ex, 13000, chaos, 1000), pair(chaos, 78, omen, 409), pair(omen, 1154, ex, 778)]}).to_string();
-    let m = Market::from_ggg(&Pack::load(), body.as_bytes(), "L", 1).unwrap();
-    assert!((m.get("Omen of Gambling").unwrap() - 0.674).abs() < 0.01, "{:?}", m.get("Omen of Gambling"));
+    let price = |mut pairs: Vec<serde_json::Value>| {
+        pairs.extend([pair(ex, 290000, div, 1000), pair(ex, 13000, chaos, 1000)]);
+        Market::from_ggg(&Pack::load(), serde_json::json!({"markets": pairs}).to_string().as_bytes(), "L", 1).unwrap().get("Omen of Gambling").unwrap()
+    };
+    assert!((price(vec![pair(chaos, 78, omen, 409), pair(omen, 1154, ex, 778)]) - 0.674).abs() < 0.01);
+    // почти поровну: случайный перевес ничего не меняет
+    assert!((price(vec![pair(chaos, 222, omen, 1318), pair(omen, 1302, ex, 1029)]) - 0.79).abs() < 0.01);
+    // дорогая вещь: одна дешёвая продажа не считается
+    assert!(price(vec![pair(div, 60, omen, 4), pair(omen, 1, ex, 700)]) > 4000.0);
 }
 
 /// Решение игрока: уникальная вещь сначала ищется точно и сама не ослабляется, остальные — в «Быстрой цене».

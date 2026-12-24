@@ -18,6 +18,10 @@ pub struct Market {
 /// Меньше стольких проданных штук — сделок мало.
 const THIN_SITE: f32 = 20.0;
 const THIN_HOUR: f64 = 5.0;
+/// Дешевле стольких сфер товар в этой валюте оценивается слишком грубо.
+const COARSE: f64 = 5.0;
+/// Какой доли от самой ходовой пары хватает валюте помельче.
+const FAIR: f64 = 0.2;
 
 #[derive(Deserialize)]
 struct SiteItem<'a> {
@@ -96,22 +100,26 @@ impl Market {
         let chaos = rate(CHAOS, EX).or_else(|| rate(CHAOS, DIV).map(|r| r * div)).unwrap_or(0.0);
         let core = [(EX, 1.0), (DIV, div), (CHAOS, chaos)];
         let worth = |x: &str| core.iter().find(|c| c.0 == x).map(|c| c.1).filter(|v| *v > 0.0);
-        let mut best: std::collections::HashMap<&str, (f64, f64)> = Default::default();
+        // товар -> (продано штук, курс валюты, цена штуки)
+        let mut offers: std::collections::HashMap<&str, Vec<(f64, f64, f64)>> = Default::default();
         for &(a, va, b, vb) in &pairs {
             for (what, n, by, paid) in [(a, va, b, vb), (b, vb, a, va)] {
                 if let (None, Some(w)) = (worth(what), worth(by)) {
-                    // верим паре, где продано больше штук. По сумме выигрывала бы самая дорогая валюта,
-                    // а дешёвую вещь за целую сферу хаоса продают только с переплатой
-                    let each = paid * w / n;
-                    let e = best.entry(what).or_insert((0.0, 0.0));
-                    if n > e.0 {
-                        *e = (n, if n < THIN_HOUR { -each } else { each });
-                    }
+                    offers.entry(what).or_default().push((n, w, paid * w / n));
                 }
             }
         }
+        // Верим паре, где продано больше штук. Но вещь дешевле нескольких сфер продают за них с переплатой:
+        // сферу не разделить. Тогда решает валюта помельче, если и за неё продают заметно.
+        let best = offers.iter().map(|(what, all)| {
+            let mut top = *all.iter().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            if top.2 < top.1 * COARSE {
+                top = all.iter().filter(|o| o.1 < top.1 && o.0 >= THIN_HOUR && o.0 >= top.0 * FAIR).min_by(|a, b| a.1.total_cmp(&b.1)).copied().unwrap_or(top);
+            }
+            (*what, if top.0 < THIN_HOUR { -top.2 } else { top.2 })
+        });
         let mut m = Market { league: league.into(), epoch, ..Default::default() };
-        m.items = core.iter().map(|c| (c.0, c.1)).chain(best.iter().map(|(k, v)| (*k, v.1))).filter_map(|(k, p)| Some((fnv(&norm(pack.meta_name(k)?)), p as f32))).collect();
+        m.items = core.iter().map(|c| (c.0, c.1)).chain(best).filter_map(|(k, p)| Some((fnv(&norm(pack.meta_name(k)?)), p as f32))).collect();
         m.finish()
     }
 
