@@ -343,6 +343,8 @@ if OUT.exists():
 tmp = OUT.with_name("pack.tmp")
 tmp.write_bytes(packed)
 os.replace(tmp, OUT)  # pack.bin меняется целиком, наполовину записанным он не бывает
+import add_uniques  # уники, которых в Exiled Exchange 2 нет или имя с ошибкой
+add_uniques.run()
 print(f"шаблонов {len(M)} (+{extra} из базы сайта), имён {len(I)}, тиров {len(T)}, наборов тегов {len(tagsets)}, conds {len(CONDS)}")
 print(f"исправлен знак у {len(set(fixed_sign))} строк")
 print(f"текст {len(text)>>10} КБ, всего {len(raw)>>10} КБ, сжато {OUT.stat().st_size>>10} КБ")

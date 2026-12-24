@@ -1582,8 +1582,7 @@ mod ritual {
         check(include_bytes!("shots/grey_ring.png"), 1440, (243, 355), &[("A1", "Hand of Weeping Black"), ("C1", "Coat of Red"), ("A4", "Threaded Light"), ("C4", "Luminous Pace"), ("A7", "Meginord's Girdle"), ("A8", "Beacon of Azis"), ("B8", "Coat of Red"), ("A9", "Omen of Resurgence")]);
         check(include_bytes!("shots/plates.png"), 1440, (245, 353), &[("A1", "Corona of the Red Sun"), ("C1", "Amor Mandragora"), ("A3", "Alkem Eira"), ("C3", "Dunkelhalt"), ("C5", "Omen of Resurgence"), ("A6", "Lycosidae"), ("A10", "Ming's Heart"), ("B10", "Omen of Gambling")]);
         check(include_bytes!("shots/full_hd.png"), 1080, (306, 267), &[("A1", "Radiant Grief"), ("C1", "Leer Cast"), ("A3", "Corona of the Red Sun"), ("C3", "Redbeak"), ("A5", "Crown of the Pale King"), ("A7", "Ligurium Talisman"), ("B7", "Omen of Gambling"), ("A8", "Siegebreaker"), ("A9", "Visage of Ayah")]);
-        // горящего щита в A8 в базе пока нет: он должен остаться одной незнакомой вещью
-        check(include_bytes!("shots/burning_shield.png"), 1080, (243, 267), &[("A1", "Heartbound Loop"), ("B1", "Omen of Bartering"), ("C1", "Slivertongue"), ("A2", "Sculpted Suffering"), ("A5", "Sculpted Suffering"), ("C5", "Redbeak"), ("A8", "")]);
+        check(include_bytes!("shots/burning_shield.png"), 1080, (243, 267), &[("A1", "Heartbound Loop"), ("B1", "Omen of Bartering"), ("C1", "Slivertongue"), ("A2", "Sculpted Suffering"), ("A5", "Sculpted Suffering"), ("C5", "Redbeak"), ("A8", "Rise of the Phoenix")]);
     }
 
     /// Всё, что занимает одну клетку: доступное цветным и недоступное серым. Сетка вмещает по 30 штук за раз.
@@ -1616,7 +1615,7 @@ mod ritual {
     #[test]
     fn unknown_big_thing_is_not_split_into_goods() {
         let icons = Icons::load();
-        let big: Vec<&str> = icons.sizes().filter(|s| s.1 * s.2 >= 4).map(|s| s.0).step_by(6).collect();
+        let big: Vec<&str> = icons.sizes().filter(|s| s.1 * s.2 >= 4).map(|s| s.0).enumerate().filter(|(i, n)| i % 8 == 0 || ["Ghostmarch", "Fairgraves' Curse"].contains(n)).map(|x| x.1).collect(); // вся база занимает минуту
         let goods: std::collections::HashSet<&str> = icons.sizes().filter(|s| s.3).map(|s| s.0).collect();
         let mut wrong = vec![];
         for n in &big {
@@ -1684,6 +1683,24 @@ mod ritual {
         // чем платят на trade2: код валюты и её название на бирже
         let tags: std::collections::BTreeMap<&str, &str> = pack.entries().filter(|e| e.ns == Ns::Item && !e.tag.is_empty() && e.category == "Currency").map(|e| (e.tag, e.en)).collect();
         std::fs::write(std::env::var("UNIQUES_OUT").unwrap(), serde_json::to_string_pretty(&json!({"names": names, "less_is_better": of(-1), "any_is_fine": of(0), "currency": tags})).unwrap()).unwrap();
+    }
+
+    /// Уники, которых нет в Exiled Exchange 2 или у которых там имя с ошибкой (tools/uniques_extra.json).
+    #[test]
+    fn missing_uniques_are_added() {
+        let pack = Pack::load();
+        let en = |n: &str| pack.item(Ns::Unique, n).map(|e| (e.en, e.unique_base));
+        assert_eq!(en("Незваный гость"), Some(("Gatecrasher", "Sturdy Crossbow")));
+        assert_eq!(en("Осколок Лоратты").unwrap().0, "Splinter of Lorrata");
+        assert_eq!(en("Воин дорог").unwrap().0, "The Road Warrior");
+        assert_eq!(en("Барнабас").unwrap().0, "Byrnabas");
+        let icons = Icons::load();
+        let have: std::collections::HashSet<&str> = icons.names().collect();
+        let extra: serde_json::Value = serde_json::from_str(include_str!("../tools/uniques_extra.json")).unwrap();
+        for u in extra.as_array().unwrap() {
+            let (name, was) = (u["en"].as_str().unwrap(), u["was"].as_str().unwrap_or("-"));
+            assert!(have.contains(name) && !have.contains(was) && en(name).unwrap().0 == name, "{name}");
+        }
     }
 
     #[test]

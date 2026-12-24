@@ -35,6 +35,8 @@ const GREY: f32 = 0.2;
 /// Товары биржи, кроме предзнаменований, узнаём строже: их сотни, и кусок незнакомой большой вещи
 /// легко принять за один из них.
 const SURE_GOODS: f32 = 0.8;
+/// Товар рядом с незнакомой вещью должен быть похож ещё сильнее.
+const SURE_ALONE: f32 = 0.9;
 /// По одной верхней части узнаём строже.
 const SURE_TOP: f32 = 0.8;
 /// Доля высоты значка, которую не закрывает чужая цена.
@@ -367,12 +369,16 @@ impl Icons {
         }
         hits.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut out = vec![];
-        for (_, c, r, w, h, who) in hits {
+        let mut shaky = vec![];
+        for (score, c, r, w, h, who) in hits {
             if !fits(&free, c, r, w, h) {
                 continue;
             }
             (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
             let mut who = if w * h == 1 { self.by_sparks(f, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
+            if w * h == 1 && score < SURE_ALONE && who.iter().any(|&i| self.list[i].goods) {
+                shaky.push((c, r));
+            }
             if who.len() > MANY {
                 who.clear();
             }
@@ -386,6 +392,13 @@ impl Icons {
             if let Some((_, who)) = self.best(&lum, &g, c, r, 1, 1, true).filter(|x| x.1.len() == 1) {
                 free[c][r] = false;
                 out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![self.list[who[0]].en.clone()] });
+            }
+        }
+        // «товар» вплотную к незнакомой вещи скорее её кусок: возвращаем клетку ей
+        for (c, r) in shaky {
+            if (c > 0 && free[c - 1][r]) || (c + 1 < COLS && free[c + 1][r]) || (r > 0 && free[c][r - 1]) || (r + 1 < ROWS && free[c][r + 1]) {
+                free[c][r] = true;
+                out.retain(|s| (s.col, s.row) != (c, r));
             }
         }
         // занятые клетки, которые остались: соседние считаем одной незнакомой вещью

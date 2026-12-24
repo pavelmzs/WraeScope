@@ -7,6 +7,8 @@
 
 Картинки берутся с сервера игры (web.poecdn.com) по адресам из items.ndjson Exiled Exchange 2.
 У части вещей адреса там нет; их можно дать отдельным файлом: [["Siegebreaker", "https://…", 2, 1], …].
+У части уников в этих данных картинка чужая, имя с ошибкой или вещи нет совсем. Верные лежат в
+tools/uniques_extra.json и всегда важнее; картинки туда взяты из лотов trade2, русские имена из repoe-fork/poe2.
 Вещи, которые уже есть в data/ritual.bin, а здесь не нашлись, переносятся из него как есть.
 
 Формат, запись за записью: u8 w, u8 h, u8 N (точек на клетку, старший бит: товар биржи), 3 байта оттенка, u8 длина, имя,
@@ -44,6 +46,14 @@ for url, names in goods.items():
         for name in names - known:
             items.setdefault((name, url), (1, 1))
             trade.add(name)
+fixes = json.loads((ROOT / "tools/uniques_extra.json").read_text("utf8"))
+renamed = {f["was"]: f["en"] for f in fixes if "was" in f}
+items = {(renamed.get(n, n), u): s for (n, u), s in items.items()}
+for f in fixes:
+    if "icons" in f:
+        items = {k: s for k, s in items.items() if k[0] != f["en"]}
+        items.update({(f["en"], u): (f["w"], f["h"]) for u in f["icons"]})
+known = {k[0] for k in items}
 for name, url, w, h in json.loads(a.extra.read_text("utf8")) if a.extra else []:
     if name not in known:
         items.setdefault((name, url), (w, h))
@@ -88,7 +98,11 @@ def packed(path):
     while p + 7 < len(raw):
         w, h, n, name = raw[p], raw[p + 1], raw[p + 2] & 127, raw[p + 7:p + 7 + raw[p + 6]].decode("utf8")
         end = p + 7 + raw[p + 6] + w * h * n * n * (2 if w * h == 1 else 1)
-        yield name, raw[p:end]
+        if name in renamed:
+            new = renamed[name].encode("utf8")
+            yield renamed[name], raw[p:p + 6] + bytes([len(new)]) + new + raw[p + 7 + raw[p + 6]:end]
+        else:
+            yield name, raw[p:end]
         p = end
 
 
