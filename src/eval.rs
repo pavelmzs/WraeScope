@@ -848,8 +848,15 @@ impl Plan {
             _ => {}
         }
         if self.category.is_some() && !unique && !it.is_gem {
-            // обычные, волшебные и редкие вещи сравнимы между собой, но не с уникальными
-            let r = if self.on(Target::Rarity) && it.rarity == Rarity::Rare { "rare" } else { "nonunique" };
+            // Отмеченная редкость строгая на всех ступенях мягкости: белая и синяя вещь это база для крафта, у неё своя цена.
+            // Если игрок снял отметку, подходит любая редкость, кроме уникальной.
+            let r = match it.rarity {
+                _ if !self.on(Target::Rarity) => "nonunique",
+                Rarity::Normal => "normal",
+                Rarity::Magic => "magic",
+                Rarity::Rare => "rare",
+                _ => "nonunique",
+            };
             put("type_filters", "rarity", json!({"option": r}));
             if !it.mirrored {
                 put("misc_filters", "mirrored", json!({"option": "false"}));
