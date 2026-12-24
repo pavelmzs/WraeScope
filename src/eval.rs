@@ -73,6 +73,8 @@ pub struct Row {
     pub own: bool,
     /// Из них постоянное: есть у каждого экземпляра, поэтому в точном поиске безвредно, а в мягком ничего не значит.
     pub fixed: bool,
+    /// Вещь осквернена: любое её число, даже постоянное, могло измениться и выйти за обычный разброс.
+    pub shaken: bool,
     pub decimal: bool,
     /// Уже учтён в DPS, защите или сумме сопротивлений.
     pub merged: bool,
@@ -87,7 +89,7 @@ pub const LUCKY: f32 = 0.75;
 
 impl Row {
     fn new(sect: Sect, text: String, target: Target) -> Row {
-        Row { sect, text, val: String::new(), target, kind: Kind::Explicit, tier: None, suffix: None, value: None, score: -1.0, lift: None, on: false, min: None, max: None, upper: false, roll: None, random: false, own: false, fixed: false, decimal: false, merged: false, hidden: false }
+        Row { sect, text, val: String::new(), target, kind: Kind::Explicit, tier: None, suffix: None, value: None, score: -1.0, lift: None, on: false, min: None, max: None, upper: false, roll: None, random: false, own: false, fixed: false, shaken: false, decimal: false, merged: false, hidden: false }
     }
 
     /// Сумма по всей вещи: сопротивления или характеристики.
@@ -121,20 +123,29 @@ impl Row {
             return None;
         }
         let gap = (r.hi - r.lo) * 0.25;
+        let (lo, hi) = self.limits(r);
         let near = |x: f32| if self.decimal { (x * 100.0).round() / 100.0 } else { x.round() };
-        Some((self.min.map(|m| near((m - gap).max(r.lo)).min(m)), self.max.map(|m| near((m + gap).min(r.hi)).max(m))))
+        Some((self.min.map(|m| near((m - gap).max(lo)).min(m)), self.max.map(|m| near((m + gap).min(hi)).max(m))))
+    }
+
+    /// Худшее и лучшее, что бывает у этого числа. Осквернение меняет числа до 22% в обе стороны.
+    fn limits(&self, r: Roll) -> (f32, f32) {
+        let k = if self.shaken { 0.22 } else { 0.0 };
+        (r.lo - r.lo.abs() * k, r.hi + r.hi.abs() * k)
     }
 
     /// Поставить границу от значения предмета с запасом: 0.1 — от 90%.
     /// У уникальных запас двойной и считается от разброса: 90% от «56(50-70)» пропустило бы почти любую вещь.
     fn bound(&mut self, slack: f32) {
         let Some(v) = self.value else { return };
-        let slack = if self.fixed { 0.0 } else { slack }; // постоянное число у всех одинаковое
+        // постоянное число у всех одинаковое, пока вещь не осквернена
+        let slack = if self.fixed && !self.shaken { 0.0 } else { slack };
         if let Some(r) = self.roll {
             let gap = (r.hi - r.lo) * slack * 2.0;
+            let (lo, hi) = self.limits(r);
             let near = |x: f32| if self.decimal { (x * 100.0).round() / 100.0 } else { x.round() };
             // граница не выходит за разброс и не отсекает сам предмет
-            (self.min, self.max) = if self.upper { (None, Some(near((v + gap).min(r.hi)).max(v))) } else { (Some(near((v - gap).max(r.lo)).min(v)), None) };
+            (self.min, self.max) = if self.upper { (None, Some(near((v + gap).min(hi)).max(v))) } else { (Some(near((v - gap).max(lo)).min(v)), None) };
             return;
         }
         if self.upper {
@@ -635,6 +646,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     rows.sort_by_key(|r| r.sect); // порядок внутри части остаётся как в игре
 
+    if unique && it.corrupted {
+        rows.iter_mut().for_each(|r| r.shaken = r.own);
+    }
     let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
     p.pick(it);
@@ -737,7 +751,8 @@ impl Plan {
             match r.target {
                 // эти числа без запаса: гнёзда, уровни и качество либо есть, либо нет
                 Target::Num(_, "ilvl" | "rune_sockets" | "gem_sockets" | "gem_level" | "quality" | "lvl" | "map_tier") => {}
-                _ if r.sect == Sect::Skill => r.bound(0.0),
+                // у уникальной вещи умение своё, а уровень у экземпляров разный: он расширяется, как другие числа
+                _ if r.sect == Sect::Skill && !r.own => r.bound(0.0),
                 _ => r.bound(slack),
             }
         }

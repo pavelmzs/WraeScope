@@ -2064,12 +2064,12 @@ fn unique_skill_level_is_searched() {
 { Unique Modifier }\n7(-13-13)% increased Skill Effect Duration\n{ Unique Modifier }\nGrants effect of Dreaming Gloom Shrine\n--------\nCorrupted\n";
     let it = parse(&pack, text).unwrap();
     let mut p = plan(&pack, &it, 0.1, None);
-    for preset in [Preset::Exact, Preset::Quick, Preset::Wide] {
+    for (preset, level) in [(Preset::Exact, 18), (Preset::Quick, 17), (Preset::Wide, 16)] {
         p.range(preset);
         let q = p.query(&it, &Shop::default(), 0);
         let f = q["query"]["stats"][0]["filters"].as_array().unwrap().clone();
         assert_eq!(f.len(), 8, "{f:#?}");
-        assert!(f.contains(&serde_json::json!({"id": "skill.impurity", "value": {"min": 18}})), "{f:#?}");
+        assert!(f.contains(&serde_json::json!({"id": "skill.impurity", "value": {"min": level}})), "{f:#?}");
         assert!(f.iter().any(|x| x["id"] == "explicit.stat_1379411836"), "{f:#?}");
     }
 }
@@ -2150,4 +2150,29 @@ fn waystone_totals() {
         pl.range(Preset::Wide);
         assert_eq!(pl.query(&it, &Shop::default(), 0)["query"]["filters"]["map_filters"]["filters"]["map_rare_monsters"]["min"], 36);
     }
+}
+
+/// Осквернение меняет и постоянные числа, поэтому у осквернённой вещи расширяются все, а у обычной только разброс и уровень умения.
+#[test]
+fn corrupted_unique_widens_every_number() {
+    let pack = Pack::load();
+    let text = "Item Class: Sceptres\nRarity: Unique\nGuiding Palm of the Eye\nShrine Sceptre\n--------\nItem Level: 79\n--------\nGrants Skill: Level 17 Purity of Ice\n--------\n\
+{ Unique Modifier }\n58% reduced Spirit\n{ Unique Modifier }\nGain 28% of Damage as Extra Cold Damage\n\
+{ Unique Modifier }\nAllies in your Presence deal 15(15-23) to 26(28-35) added Attack Cold Damage\n\
+{ Unique Modifier }\n61% of your Base Life Regeneration is granted to Allies in your Presence\n\
+{ Unique Modifier }\n+29(20-30) to Intelligence\n{ Unique Modifier }\n29% increased Light Radius\n\
+{ Unique Modifier }\nGrants effect of Guided Freezing Shrine\n";
+    let mins = |text: &str, preset| {
+        let it = parse(&pack, text).unwrap();
+        let mut p = plan(&pack, &it, 0.1, None);
+        p.range(preset);
+        p.rows.iter().filter(|r| r.own).filter_map(|r| r.min).collect::<Vec<_>>()
+    };
+    let bad = format!("{text}--------\nCorrupted\n");
+    let own = [17.0, -58.0, 28.0, 20.5, 61.0, 29.0, 29.0];
+    assert_eq!(mins(&bad, Preset::Exact), own);
+    assert_eq!(mins(&bad, Preset::Quick), [16.0, -61.0, 26.0, 20.0, 57.0, 28.0, 27.0]);
+    assert_eq!(mins(&bad, Preset::Wide), [15.0, -64.0, 25.0, 19.0, 54.0, 27.0, 26.0]);
+    assert_eq!(mins(text, Preset::Exact), own);
+    assert_eq!(mins(text, Preset::Wide), [15.0, -58.0, 28.0, 20.5, 61.0, 27.0, 29.0]);
 }
