@@ -1285,7 +1285,8 @@ mod updating {
         assert!(newer(&src(), &body("v0.10.0", url, &format!("sha256:{}", "я".repeat(32))), [0, 1, 0]).is_err());
         assert!(newer(&src(), &body("свежая", url, &sum), [0, 1, 0]).is_err());
         assert!(newer(&src(), b"<html>", [0, 1, 0]).is_err());
-        assert!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [0, 1, 0]).is_err());
+        assert!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [0, 1, 0]) == Err(SOON.into()));
+        assert_eq!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [9, 0, 0]), Ok(None));
         for bad in ["", "http://github.com/a/b", "https://github.com/a", "https://github.com/a/b/c", "https://evil.com/a/b"] {
             assert!(Source::github(bad).is_none(), "{bad}");
         }

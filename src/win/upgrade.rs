@@ -73,10 +73,11 @@ impl App {
                 self.release = Some(r);
             }
             News::Checked(Err(e), asked) => {
-                again(30);
+                let soon = e == update::SOON;
+                again(if soon { 5 } else { 30 });
                 log(&format!("проверка обновлений: {e}"));
                 if asked {
-                    self.balloon("Не удалось проверить обновления", &e);
+                    self.balloon(if soon { "Обновление скоро выйдет" } else { "Не удалось проверить обновления" }, &e);
                 }
             }
             News::Installed(s) => {
