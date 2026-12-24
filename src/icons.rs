@@ -25,22 +25,30 @@ const MANY: usize = 6;
 const TWIN: f32 = 0.84;
 /// Во сколько раз второй из таких близнецов должен расходиться со снимком сильнее первого.
 const CLEAR: f32 = 1.25;
+/// То же для товаров биржи: у сущностей и рун отличается только маленький знак посередине.
+const CLEAR_GOODS: f32 = 1.6;
 /// Гнездо для рун рисуется поверх вещи: радиус круга в клетках.
 const SOCKET: f32 = 0.42;
 /// Оттенок слабее этого — значок серый.
 const GREY: f32 = 0.2;
 
+/// Товары биржи, кроме предзнаменований, узнаём строже: их сотни, и кусок незнакомой большой вещи
+/// легко принять за один из них.
+const SURE_GOODS: f32 = 0.8;
 /// По одной верхней части узнаём строже.
 const SURE_TOP: f32 = 0.8;
 /// Доля высоты значка, которую не закрывает чужая цена.
 const PLATE: f32 = 0.62;
 
+#[cfg_attr(test, derive(Clone))]
 struct Icon {
     en: String,
     w: usize,
     h: usize,
     /// Точек на клетку: у мелких вещей больше.
     n: usize,
+    /// Товар биржи: не уникальная вещь и не предзнаменование.
+    goods: bool,
     /// Яркость и непрозрачность, 0..1.
     lum: Vec<f32>,
     mask: Vec<f32>,
@@ -281,7 +289,8 @@ impl Icons {
         let mut p = &raw[..];
         let mut list = vec![];
         while p.len() > 7 {
-            let (w, h, n) = (p[0] as usize, p[1] as usize, p[2] as usize);
+            let (w, h, n) = (p[0] as usize, p[1] as usize, (p[2] & 127) as usize);
+            let goods = p[2] > 127;
             let tint = [3, 4, 5].map(|i| (p[i] as f32 - 128.0) / 64.0);
             let len = p[6] as usize;
             let en = String::from_utf8_lossy(&p[7..7 + len]).into_owned();
@@ -293,7 +302,7 @@ impl Icons {
                 hue = p[..size].iter().map(|b| [(b >> 4) as f32, (b & 15) as f32].map(|v| (v - 8.0) / 10.0)).collect();
                 p = &p[size..];
             }
-            list.push(Icon { en, w, h, n, hue, lum: body.iter().map(|b| (b >> 3) as f32 / 31.0).collect(), mask: body.iter().map(|b| (b & 7) as f32 / 7.0).collect(), tint });
+            list.push(Icon { en, w, h, n, goods, hue, lum: body.iter().map(|b| (b >> 3) as f32 / 31.0).collect(), mask: body.iter().map(|b| (b & 7) as f32 / 7.0).collect(), tint });
         }
         Icons { list }
     }
@@ -302,6 +311,21 @@ impl Icons {
     #[cfg(test)]
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.list.iter().map(|i| i.en.as_str())
+    }
+
+    /// Без одной вещи, как будто её нет в базе; картинки, похожие на неё, тоже убираются.
+    #[cfg(test)]
+    pub fn without(&self, name: &str) -> Icons {
+        let gone = self.list.iter().find(|i| i.en == name).unwrap();
+        let all = vec![1.0; gone.lum.len()];
+        let drawn: Vec<f32> = gone.lum.iter().zip(&gone.mask).map(|(l, m)| l * m).collect();
+        let list = self.list.iter().filter(|i| (i.w, i.h) != (gone.w, gone.h) || i.score(&drawn, &all) < SURE).cloned().collect();
+        Icons { list }
+    }
+
+    #[cfg(test)]
+    pub fn sizes(&self) -> impl Iterator<Item = (&str, usize, usize, bool)> {
+        self.list.iter().map(|i| (i.en.as_str(), i.w, i.h, i.goods))
     }
 
     /// Образец для рисования проверочной картинки: размер и точка (яркость, непрозрачность, оттенок) по долям 0..1.
@@ -391,7 +415,7 @@ impl Icons {
         let p = patch(lum, g, c, r, w, h, n, (0.0, 0.0));
         let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (score(i, &p), k)).collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        v.truncate(12);
+        v.truncate(48);
         if v.first().is_none_or(|x| x.0 < SURE - 0.3) {
             return None;
         }
@@ -400,8 +424,9 @@ impl Icons {
             let p = patch(lum, g, c, r, w, h, n, (dx, dy));
             v.iter_mut().for_each(|x| x.0 = x.0.max(score(&self.list[x.1], &p)));
         }
+        v.retain(|x| x.0 >= SURE_GOODS || !self.list[x.1].goods);
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let top = v[0].0;
+        let top = v.first()?.0;
         let first = &self.list[v[0].1];
         let drawn: Vec<f32> = first.lum.iter().zip(&first.mask).map(|(l, m)| l * m).collect();
         let twin = |i: &Icon| w * h == 1 && i.score(&drawn, &covers[0]) > TWIN;
@@ -451,8 +476,9 @@ impl Icons {
                 }
             }
         }
+        let clear = if who.iter().any(|&k| self.list[k].goods) { CLEAR_GOODS } else { CLEAR };
         let best = miss.iter().copied().fold(f32::MAX, f32::min);
-        let mut out: Vec<(f32, usize)> = miss.into_iter().zip(who).filter(|x| x.0 <= best * CLEAR).collect();
+        let mut out: Vec<(f32, usize)> = miss.into_iter().zip(who).filter(|x| x.0 <= best * clear).collect();
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         out.into_iter().map(|x| x.1).collect()
     }

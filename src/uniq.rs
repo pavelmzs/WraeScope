@@ -182,6 +182,8 @@ pub struct Reward {
     pub varied: bool,
     /// Цена удачных экземпляров ещё не собрана.
     pub draft: bool,
+    /// Товар биржи, который бывает стопкой: цена за одну штуку, число в углу значка мы не читаем.
+    pub each: bool,
     /// Сделок на бирже почти не было.
     pub thin: bool,
     /// Сколько дней цене, если она старая.
@@ -201,7 +203,7 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
         .iter()
         .filter(|s| !s.names.is_empty())
         .map(|s| {
-            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, thin: false, days: 0 };
+            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, each: false, thin: false, days: 0 };
             for n in &s.names {
                 let unique = pack.item(Ns::Unique, n);
                 let name = unique.or_else(|| pack.item(Ns::Item, n)).map_or(n.as_str(), |e| e.ru).to_string();
@@ -215,6 +217,7 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                     }
                     q.filter(|q| q.low > 0.0).map(|q| (q.low, q.high.max(q.low)))
                 } else {
+                    r.each |= !n.starts_with("Omen of");
                     r.thin |= market.thin(n);
                     market.get(n).map(|p| (p, p))
                 };

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Собирает data/ritual.bin: образцы значков уникальных вещей и предзнаменований для окна ритуала.
+"""Собирает data/ritual.bin: образцы значков для окна ритуала. Это уникальные вещи, предзнаменования и всё
+остальное в одну клетку, что продаётся на бирже: приглашения, валюта, руны, ядра душ и прочее.
 
   pip install pillow
   python tools/build_icons.py --ee <папка Exiled-Exchange-2> [--extra extra.json] [--cache icons]
 
 Картинки берутся с сервера игры (web.poecdn.com) по адресам из items.ndjson Exiled Exchange 2.
 У части вещей адреса там нет; их можно дать отдельным файлом: [["Siegebreaker", "https://…", 2, 1], …].
+Вещи, которые уже есть в data/ritual.bin, а здесь не нашлись, переносятся из него как есть.
 
-Формат, запись за записью: u8 w, u8 h, u8 N (точек на клетку), 3 байта оттенка, u8 длина, имя,
+Формат, запись за записью: u8 w, u8 h, u8 N (точек на клетку, старший бит: товар биржи), 3 байта оттенка, u8 длина, имя,
 w*N * h*N байт, в каждом 5 бит яркости и 3 бита непрозрачности. У вещей в одну клетку следом ещё N*N байт
 цвета: по 4 бита на красный и синий минус яркость. Всё сжато deflate.
 Читает src/icons.rs, менять только вместе.
@@ -24,14 +26,24 @@ a.add_argument("--extra", type=Path)
 a.add_argument("--cache", type=Path, default=ROOT / "icons-cache")
 a = a.parse_args()
 
-items = {}  # (адрес картинки) -> имя, размер
+MANY = 6  # как в src/icons.rs: больше стольких вещей с одной картинкой различить нельзя, образец бесполезен
+items = {}  # (имя, адрес картинки) -> размер
 known = set()
+trade = set()
+goods = {}  # адрес картинки -> имена товаров биржи
 for line in open(Path(a.ee) / "renderer/public/data/en/items.ndjson", encoding="utf8"):
     i = json.loads(line) if line.strip() else {}
     omen = (i.get("craftable") or {}).get("category") == "Omen" and i.get("refName", "").startswith("Omen of")
     if "refName" in i and (i["namespace"] == "UNIQUE" or omen) and i.get("icon", "").startswith("http") and i["refName"] != "INCOMPLETE":
         items.setdefault((i["refName"], i["icon"]), (i["w"], i["h"]))
         known.add(i["refName"])
+    elif i.get("namespace") == "ITEM" and i.get("tradeTag") and (i["w"], i["h"]) == (1, 1) and i["icon"].startswith("http"):
+        goods.setdefault(i["icon"], set()).add(i["refName"])
+for url, names in goods.items():
+    if len(names) <= MANY:
+        for name in names - known:
+            items.setdefault((name, url), (1, 1))
+            trade.add(name)
 for name, url, w, h in json.loads(a.extra.read_text("utf8")) if a.extra else []:
     if name not in known:
         items.setdefault((name, url), (w, h))
@@ -67,12 +79,25 @@ def sample(job):
     light = max(0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2], 1e-3)
     tint = bytes(max(0, min(255, round((c / light - 1) * 64 + 128))) for c in rgb)
     n = name.encode("utf8")
-    return bytes([w, h, N]) + tint + bytes([len(n)]) + n + bytes(body) + (bytes(hue) if w * h == 1 else b"")
+    return bytes([w, h, N | (128 if name in trade else 0)]) + tint + bytes([len(n)]) + n + bytes(body) + (bytes(hue) if w * h == 1 else b"")
+
+
+def packed(path):
+    """Записи готового файла: имя и байты."""
+    raw, p = zlib.decompress(path.read_bytes(), -15), 0
+    while p + 7 < len(raw):
+        w, h, n, name = raw[p], raw[p + 1], raw[p + 2] & 127, raw[p + 7:p + 7 + raw[p + 6]].decode("utf8")
+        end = p + 7 + raw[p + 6] + w * h * n * n * (2 if w * h == 1 else 1)
+        yield name, raw[p:end]
+        p = end
 
 
 with ThreadPoolExecutor(6) as pool:
     rows = list(pool.map(sample, sorted(items.items())))
+have = {k[0] for k in items}
+kept = [(n, r) for n, r in packed(ROOT / "data/ritual.bin") if n not in have]
+rows += [r for _, r in kept]
 z = zlib.compressobj(9, zlib.DEFLATED, -15)
 out = z.compress(b"".join(rows)) + z.flush()
 (ROOT / "data/ritual.bin").write_bytes(out)
-print(f"значков {len(rows)}, вещей {len({k[0] for k in items})}, {len(out) >> 10} КБ")
+print(f"значков {len(rows)}, вещей {len(have | {n for n, _ in kept})}, перенесено {len(kept)}, {len(out) >> 10} КБ")
