@@ -1,0 +1,695 @@
+currency	Divine Orb
+currency	Chaos Orb
+ritual	Omen of Light
+ritual	Omen of Whittling
+currency	Hinekora's Lock
+currency	Mirror of Kalandra
+currency	Exalted Orb
+currency	Perfect Exalted Orb
+ritual	Omen of Abyssal Echoes
+currency	Orb of Annulment
+lineagesupportgems	Vorana's Siege
+lineagesupportgems	Atziri's Communion
+currency	Perfect Chaos Orb
+runes	Aldur's Legacy
+abyss	Ancient Jawbone
+ritual	Omen of Sinistral Erasure
+ritual	Omen of Sinistral Annulment
+lineagesupportgems	Uul-Netol's Embrace
+lineagesupportgems	Atalui's Bloodletting
+expedition	Perfect Flux
+currency	Fracturing Orb
+ritual	Omen of Dextral Erasure
+ritual	Omen of Dextral Annulment
+currency	Perfect Orb of Augmentation
+lineagesupportgems	Dialla's Desire
+currency	Perfect Jeweller's Orb
+uncutgems	Uncut Skill Gem (Level 20)
+lineagesupportgems	Khatal's Rejuvenation
+fragments	Faded Crisis Fragment
+delirium	Delirium Pinnacle Key
+ritual	Raven-Touched Shard
+fragments	Kulemak's Invitation
+delirium	Concentrated Liquid Isolation
+fragments	Weathered Crisis Fragment
+fragments	Ancient Crisis Fragment
+forgemarks	Conquerors Reforge Jewellery
+currency	Greater Chaos Orb
+fragments	Simulacrum
+lineagesupportgems	Rigwald's Ferocity
+abyss	Ancient Rib
+lineagesupportgems	Support Gem Silas Hunger
+forgemarks	Conquerors Reforge Weapon
+abyss	Ancient Collarbone
+fragments	Breachlord Sac
+ritual	Head of the King
+lineagesupportgems	Her Declaration
+fragments	Maraketh Key
+fragments	Ezomyte Key
+ritual	Omen of Chance
+ritual	Omen of Sinistral Necromancy
+runes	Masterwork Rune
+breach	Reaver Catalyst
+forgemarks	Conquerors Reforge Armour
+fragments	Karui Key
+lineagesupportgems	Rakiata's Flow
+forgemarks	Conquerors Reforge Jewellery High
+ultimatum	Idol Bat
+forgemarks	Conquerors Reforge Weapon High
+lineagesupportgems	Tul's Stillness
+currency	Vaal Orb
+forgemarks	Conquerors Reforge Armour High
+incursion	Architect's Orb
+abyss	Tecrod's Gaze
+uncutgems	Uncut Spirit Gem (Level 20)
+delirium	Concentrated Liquid Suffering
+fragments	An Audience with the King
+vaal	Vaal Blacksmith's Infuser
+abyss	Preserved Collarbone
+verisium	Liquid Verisium
+delirium	Potent Liquid Ferocity
+ritual	Omen of Dextral Necromancy
+lineagesupportgems	Xoph's Pyre
+incursion	Vaal Cultivation Orb
+lineagesupportgems	Esh's Radiance
+fragments	Simulacrum Splinter
+currency	Orb of Chance
+forgemarks	Conquerors Reforge Karui
+lineagesupportgems	Medved's Felling
+lineagesupportgems	Uhtred's Augury
+runes	Astrid's Creativity
+delirium	Concentrated Liquid Fear
+breach	Sibilant Catalyst
+currency	Greater Exalted Orb
+lineagesupportgems	Uhtred's Omen
+currency	Perfect Orb of Transmutation
+vaal	Vaal Catalysing Infuser
+fragments	Breachstone
+ritual	Omen of Amelioration
+incursion	Core Destabiliser
+currency	Armourer's Scrap
+expedition	Uhtred's Saga
+lineagesupportgems	Zerphi's Infamy
+breach	Xoph's Catalyst
+forgemarks	Conquerors Reforge Ezomyte
+fragments	Origin Core
+incursion	Orb of Extraction
+incursion	Guatelitzi's Thesis
+expedition	Expedition Logbook
+runes	Perfect Iron Rune
+fragments	Origin Spark
+incursion	Jiquani's Thesis
+lineagesupportgems	Uhtred's Exodus
+lineagesupportgems	Seraph's Heart
+ritual	Omen of Dextral Crystallisation
+ultimatum	Soul Core of Special 21
+forgemarks	Conquerors Reforge Vampire Jewellery
+incursion	Crystallised Corruption
+ultimatum	Soul Core of Azcapa
+abyss	Amanamu's Gaze
+lineagesupportgems	Mórrigan's Insight
+idol	Idol of Sirrius
+ultimatum	Tzamoto's Soul Core of Ferocity
+ultimatum	Soul Core of Special 23
+breach	Tul's Catalyst
+breach	Esh's Catalyst
+breach	Adaptive Catalyst
+expedition	Emergent Protection
+ritual	Omen of Sinistral Crystallisation
+currency	Orb of Alchemy
+runes	Greater Rune of Alacrity
+currency	Perfect Regal Orb
+verisium	Verisium
+lineagesupportgems	Support Gem Seviras Devotion
+delirium	Liquid Despair
+currency	Cryptic Key
+breach	Flesh Catalyst
+currency	Gemcutter's Prism
+abyss	Preserved Cranium
+uncutgems	Uncut Support Gem (Level 5)
+ultimatum	Soul Core of Tacati
+currency	Blacksmith's Whetstone
+lineagesupportgems	Amanamu's Tithe
+essences	Essence of Horror
+fragments	Origin Cradle
+ritual	Omen of Bartering
+fragments	Breach Splinter
+vaal	Vaal Armourer's Infuser
+expedition	Carved Majesty
+ultimatum	Opiloti's Soul Core of Assault
+ritual	Omen of the Blessed
+ultimatum	Soul Core of Jiquani
+ritual	Omen of Sinistral Exaltation
+vaultkeys	Tangmazu's Reliquary Key
+expedition	Emergent Vigour
+runes	Perfect Robust Rune
+delirium	Ancient Potent Liquid Contempt
+breach	Refined Necrotic Catalyst
+abyss	Ulaman's Gaze
+abyss	Preserved Rib
+essences	Essence of Hysteria
+expedition	Olroth's Saga
+runes	Perfect Body Rune
+expedition	Medved's Saga
+breach	Necrotic Catalyst
+idol	Idol of Ralakesh
+verisium	Celestial Alloy
+lineagesupportgems	Support Gem Lundaras Gale
+ritual	Omen of Catalysing Exaltation
+ritual	Omen of Dextral Exaltation
+breach	Chayula's Catalyst
+idol	Rabbit Idol
+ritual	Omen of Greater Exaltation
+essences	Perfect Essence of Battle
+essences	Greater Essence of Opulence
+breach	Neural Catalyst
+forgemarks	Conquerors Reforge Jewel
+delirium	Liquid Disgust
+ritual	Omen of Sanctification
+ritual	Call of the Shadows
+ultimatum	Soul Core of Special 20
+runes	Kolr's Hunt
+expedition	Emergent Possibility
+runes	Farrul's Rune of the Chase
+runes	Perfect Desert Rune
+fragments	Deadly Fate
+ultimatum	Soul Core of Citaqualotl
+fragments	Victorious Fate
+currency	Regal Orb
+fragments	Cowardly Fate
+uncutgems	Uncut Spirit Gem (Level 19)
+breach	Carapace Catalyst
+expedition	Carved Tenacity
+breach	Refined Tul's Catalyst
+abyss	Altered Collarbone
+ultimatum	Soul Core of Quipolatl
+runes	Perfect Storm Rune
+verisium	Runic Alloy
+runes	Perfect Glacial Rune
+essences	Essence of the Breach
+breach	Uul-Netol's Catalyst
+ultimatum	Quipolatl's Soul Core of Flow
+ritual	Omen of Putrefaction
+uncutgems	Uncut Skill Gem (Level 19)
+currency	Glassblower's Bauble
+ritual	Omen of the Ancients
+breach	Refined Xoph's Catalyst
+ultimatum	Soul Core of Special 17
+vaultkeys	Twilight Reliquary Key
+essences	Perfect Essence of Enhancement
+breach	Refined Reaver Catalyst
+verisium	Exceptional Verisium
+runes	Cadigan's Epiphany
+lineagesupportgems	Support Gem Hyrris Draw
+uncutgems	Uncut Spirit Gem (Level 14)
+vaultkeys	Zarokh's Reliquary Key: Against the Darkness
+currency	Greater Regal Orb
+expedition	Chilling Flux
+expedition	Blazing Flux
+ritual	Omen of Resurgence
+incursion	Ancient Infuser
+lineagesupportgems	Breachlord's Rift
+lineagesupportgems	Esh's Prowess
+abyss	Preserved Jawbone
+expedition	Crackling Flux
+lineagesupportgems	Doedre's Undoing
+breach	Skittering Catalyst
+expedition	Void Flux
+breach	Refined Esh's Catalyst
+verisium	Sovereign Alloy
+verisium	Transcendent Alloy
+currency	Arcanist's Etcher
+runes	Hedgewitch Assandra's Rune of Wisdom
+runes	Serle's Triumph
+runes	Katla's Gloom
+delirium	Potent Liquid Contempt
+currency	Orb of Augmentation
+vaultkeys	The Arbiter's Reliquary Key
+delirium	Liquid Envy
+vaal	Kamasa's Orb of Sacrifice
+runes	Uhtred's Sidereus
+idol	Idol of Eeshta
+ritual	Idol of Greust
+uncutgems	Uncut Spirit Gem (Level 16)
+essences	Essence of the Abyss
+runes	Greater Rune of Leadership
+idol	Idol of Maxarius
+currency	Greater Orb of Augmentation
+runes	Rune of Renown
+runes	Perfect Mind Rune
+runes	Greater Iron Rune
+verisium	Olroth's Crest of the Sun
+currency	Greater Jeweller's Orb
+breach	Refined Chayula's Catalyst
+ultimatum	Soul Core of Topotante
+uncutgems	Uncut Spirit Gem (Level 8)
+lineagesupportgems	Breachlord's Amalgam
+uncutgems	Uncut Spirit Gem (Level 15)
+ultimatum	Soul Core of Opiloti
+expedition	Vorana's Saga
+currency	Artificer's Orb
+expedition	Expedition Pinnacle Key Shard
+runes	Saqawal's Rune of the Sky
+essences	Greater Essence of Haste
+uncutgems	Uncut Spirit Gem (Level 18)
+lineagesupportgems	Sione's Temper
+forgemarks	Conquerors Reforge Maraketh
+breach	Refined Carapace Catalyst
+forgemarks	Conquerors Reforge Jewellery Mod Tier
+incursion	Quipolatl's Thesis
+delirium	Liquid Paranoia
+currency	Greater Orb of Transmutation
+ultimatum	Soul Core of Special 30
+currency	Orb of Transmutation
+runes	Perfect Rebirth Rune
+essences	Perfect Essence of Haste
+runes	Rune of Foundations
+delirium	Potent Liquid Melancholy
+lineagesupportgems	Arbiter's Ignition
+idol	Ox Idol
+runes	Perfect Resolve Rune
+runes	Countess Seske's Rune of Archery
+runes	Vorana's Carnage
+idol	Primate Idol
+ritual	Idol of the Sycophant
+lineagesupportgems	Uhtred's Constellation
+runes	Greater Robust Rune
+runes	Perfect Adept Rune
+lineagesupportgems	Kaom's Madness
+runes	Craiceann's Rune of Warding
+ultimatum	Soul Core of Atmohua
+essences	Perfect Essence of Opulence
+idol	Fox Idol
+ultimatum	Soul Core of Puhuarte
+breach	Refined Sibilant Catalyst
+expedition	Expedition Pinnacle Key
+verisium	Swift Alloy
+ritual	Omen of the Blackblooded
+essences	Essence of Insanity
+runes	Betrayal of Aldur
+lineagesupportgems	Dominus' Grasp
+ultimatum	Soul Core of Ticaba
+abyss	Gnawed Collarbone
+essences	Perfect Essence of Grounding
+ultimatum	Soul Core of Special 29
+lineagesupportgems	Support Gem Greatwolfs Bane
+ultimatum	Soul Core of Zantipi
+runes	Fenumus' Rune of Agony
+idol	Idol of Egrin
+abyss	Kurgal's Gaze
+ritual	Omen of Chaotic Rarity
+ultimatum	Soul Core of Zalatl
+forgemarks	Conquerors Reforge Weapon Mod Tier
+uncutgems	Uncut Spirit Gem (Level 17)
+lineagesupportgems	Garukhan's Resolve
+vaultkeys	Ritualistic Reliquary Key
+ultimatum	Soul Core of Vision
+forgemarks	Conquerors Reforge Jewellery Low
+essences	Essence of Delirium
+verisium	Prismatic Alloy
+ritual	Omen of the Hunt
+runes	Perfect Inspiration Rune
+lineagesupportgems	Uruk's Smelting
+essences	Conquerors Bloodbound Essence
+ultimatum	Soul Core of Special 31
+verisium	The Runefather's Alloy
+essences	Greater Essence of Ruin
+lineagesupportgems	Tecrod's Revenge
+runes	Greater Body Rune
+essences	Perfect Essence of the Infinite
+delirium	Ancient Concentrated Liquid Suffering
+runes	Greater Rune of Nobility
+essences	Greater Essence of Abrasion
+lineagesupportgems	Uhtred's Rite
+delirium	Ancient Concentrated Liquid Isolation
+runes	Iron Rune
+expedition	Carved Cunning
+runes	Farrul's Rune of the Hunt
+verisium	Protective Alloy
+vaultkeys	The Trialmaster's Reliquary Key
+uncutgems	Uncut Support Gem (Level 4)
+uncutgems	Uncut Spirit Gem (Level 9)
+ultimatum	Soul Core of Xopec
+vaultkeys	Xesht's Reliquary Key
+breach	Refined Neural Catalyst
+runes	Perfect Ward Rune
+runes	Courtesan Mannan's Rune of Cruelty
+verisium	Mystic Alloy
+breach	Refined Flesh Catalyst
+verisium	Expansive Alloy
+ultimatum	Soul Core of Tzamoto
+breach	Refined Skittering Catalyst
+uncutgems	Uncut Spirit Gem (Level 4)
+lineagesupportgems	Ixchel's Torment
+verisium	Cyclonic Alloy
+abyss	Gnawed Jawbone
+verisium	Warding Starlit Ore
+ultimatum	Xopec's Soul Core of Power
+runes	The Greatwolf's Rune of Willpower
+runes	Rune of Acrobatics
+ultimatum	Idol Hawk
+ritual	Idol of the Martyr
+essences	Perfect Essence of Abrasion
+lineagesupportgems	Daresso's Passion
+delirium	Diluted Liquid Greed
+runes	Rune of the Hunt
+essences	Perfect Essence of Command
+lineagesupportgems	Support Gem Meginords Pride
+uncutgems	Uncut Skill Gem (Level 7)
+lineagesupportgems	Paquate's Pact
+essences	Perfect Essence of the Mind
+uncutgems	Uncut Support Gem (Level 3)
+runes	Lesser Body Rune
+lineagesupportgems	Arbiter's Reach
+verisium	Uhtred's Crest of the Chalice
+essences	Conquerors Sanguar Essence
+lineagesupportgems	Kalisa's Crescendo
+idol	Bear Idol
+uncutgems	Uncut Skill Gem (Level 1)
+ritual	Omen of Secret Compartments
+runes	Greater Rune of Tithing
+lineagesupportgems	Trickster's Shard
+ultimatum	Soul Core of Special 26
+ultimatum	Soul Core of Cholotl
+abyss	Gnawed Rib
+delirium	Ancient Potent Liquid Melancholy
+essences	Greater Essence of Grounding
+essences	Essence of Abrasion
+forgemarks	Conquerors Reforge Armour Mod Tier
+essences	Greater Essence of Insulation
+vaultkeys	Olroth's Reliquary Key
+delirium	Diluted Liquid Guilt
+essences	Greater Essence of Thawing
+runes	Rune of Reach
+ultimatum	Zalatl's Soul Core of Insulation
+runes	Medved's Tending
+lineagesupportgems	Ahn's Citadel
+vaal	Kopec's Orb of Sacrifice
+runes	Lesser Iron Rune
+currency	Scroll of Wisdom
+lineagesupportgems	Atziri's Allure
+lineagesupportgems	Xibaqua's Rending
+verisium	Adaptive Alloy
+runes	The Greatwolf's Rune of Claws
+forgemarks	Conquerors Reforge Armour Low
+runes	Fenumus' Rune of Spinning
+lineagesupportgems	Styrn's Ferocity
+breach	Refined Adaptive Catalyst
+ritual	Omen of Gambling
+expedition	Thaumaturgic Flux (Level 20)
+ritual	Omen of the Liege
+lineagesupportgems	Zarokh's Refrain
+ultimatum	Atmohua's Soul Core of Retreat
+runes	Perfect Stone Rune
+breach	Refined Uul-Netol's Catalyst
+uncutgems	Uncut Spirit Gem (Level 13)
+ultimatum	Soul Core of Special 27
+idol	Idol of Thruldana
+essences	Essence of Opulence
+delirium	Ancient Concentrated Liquid Fear
+forgemarks	Conquerors Reforge Weapon Low
+runes	Greater Storm Rune
+idol	Boar Idol
+essences	Greater Essence of Command
+lineagesupportgems	Romira's Requital
+runes	Fenumus' Rune of Draining
+ultimatum	Estazunti's Soul Core of Convalescence
+essences	Perfect Essence of Electricity
+runes	Greater Glacial Rune
+uncutgems	Uncut Spirit Gem (Level 12)
+uncutgems	Uncut Spirit Gem (Level 11)
+uncutgems	Uncut Spirit Gem (Level 10)
+verisium	The Runebinder's Alloy
+ultimatum	Topotante's Soul Core of Dampening
+uncutgems	Uncut Skill Gem (Level 11)
+delirium	Diluted Liquid Ire
+delirium	Ancient Liquid Despair
+essences	Lesser Essence of Abrasion
+ultimatum	Guatelitzi's Soul Core of Endurance
+runes	Body Rune
+runes	Greater Desert Rune
+lineagesupportgems	Ailith's Chimes
+runes	Storm Rune
+verisium	Vorana's Crest of the Scythe
+runes	Thrud's Might
+expedition	Carved Mischief
+uncutgems	Uncut Spirit Gem (Level 7)
+runes	Saqawal's Rune of Erosion
+ritual	Omen of Refreshment
+essences	Essence of the Body
+ritual	Snake Idol
+ultimatum	Hayoxi's Soul Core of Heatproofing
+lineagesupportgems	Tangmazu's Thurible
+ritual	Omen of Reinforcements
+ultimatum	Idol Panther
+runes	Lesser Robust Rune
+uncutgems	Uncut Skill Gem (Level 5)
+runes	Rune of the Blossom
+lineagesupportgems	Morgana's Tempest
+runes	Warding Rune of Nourishment
+runes	Glacial Rune
+ultimatum	Citaqualotl's Soul Core of Foulness
+essences	Greater Essence of Enhancement
+runes	Lesser Glacial Rune
+runes	Warding Rune of Heart
+runes	Warding Rune of Reinforcement
+uncutgems	Uncut Skill Gem (Level 8)
+essences	Perfect Essence of Seeking
+ritual	Idol of Kraityn
+uncutgems	Uncut Skill Gem (Level 16)
+uncutgems	Uncut Skill Gem (Level 18)
+essences	Perfect Essence of Flames
+runes	Rune of Accumulation
+runes	Thane Grannell's Rune of Mastery
+lineagesupportgems	Oisín's Oath
+runes	Ancient Rune of Witchcraft
+ultimatum	Xipocado's Soul Core of Dominion
+ultimatum	Uromoti's Soul Core of Attenuation
+ultimatum	Soul Core of Special 32
+uncutgems	Uncut Spirit Gem (Level 5)
+uncutgems	Uncut Support Gem (Level 2)
+ultimatum	Cholotl's Soul Core of War
+runes	Lesser Storm Rune
+lineagesupportgems	Tasalio's Rhythm
+ultimatum	Tacati's Soul Core of Affliction
+runes	Greater Adept Rune
+uncutgems	Uncut Skill Gem (Level 17)
+runes	Saqawal's Rune of Memory
+ultimatum	Soul Core of Special 24
+runes	Passion of Aldur
+lineagesupportgems	Hayoxi's Fulmination
+idol	Owl Idol
+ultimatum	Soul Core of Special 28
+essences	Perfect Essence of Ice
+lineagesupportgems	Atziri's Impatience
+runes	Greater Mind Rune
+currency	Lesser Jeweller's Orb
+uncutgems	Uncut Skill Gem (Level 15)
+essences	Perfect Essence of Sorcery
+verisium	Medved's Crest of the Circle
+lineagesupportgems	Bhatair's Vengeance
+runes	Robust Rune
+runes	Greater Resolve Rune
+ultimatum	Soul Core of Special 22
+currency	Chance Shard
+runes	Desert Rune
+ritual	Idol of Alira
+idol	Idol of Grold
+uncutgems	Uncut Spirit Gem (Level 6)
+vaal	Yaomac's Orb of Sacrifice
+delirium	Ancient Potent Liquid Ferocity
+uncutgems	Uncut Skill Gem (Level 2)
+runes	Rune of the Prism
+ritual	Omen of the Sovereign
+lineagesupportgems	Vilenta's Propulsion
+delirium	Ancient Liquid Envy
+essences	Greater Essence of Seeking
+ritual	Idol of Eramir
+runes	Lesser Resolve Rune
+delirium	Ancient Liquid Paranoia
+uncutgems	Uncut Skill Gem (Level 14)
+essences	Greater Essence of the Body
+lineagesupportgems	Support Gem Eonyrs Thunder
+ritual	Idol of Oak
+runes	Warding Rune of Disintegration
+lineagesupportgems	Tacati's Ire
+verisium	Veridical Starlit Ore
+runes	Resolve Rune
+ultimatum	Soul Core of Special 18
+lineagesupportgems	Ratha's Assault
+runes	Rune of Vitality
+runes	Ancient Rune of Splinters
+runes	Lesser Desert Rune
+expedition	Emergent Instinct
+lineagesupportgems	Support Gem Seviras Malice
+essences	Essence of Haste
+idol	Stag Idol
+lineagesupportgems	Olroth's Hubris
+lineagesupportgems	Support Gem Freezefork
+essences	Greater Essence of Sorcery
+runes	Greater Ward Rune
+ultimatum	Soul Core of Special 16
+vaal	Yugul's Orb of Sacrifice
+runes	Greater Rebirth Rune
+delirium	Ancient Liquid Disgust
+ultimatum	Soul Core of Special 25
+essences	Essence of Enhancement
+uncutgems	Uncut Skill Gem (Level 12)
+lineagesupportgems	Support Gem Solerais Spite
+incursion	Citaqualotl's Thesis
+uncutgems	Uncut Support Gem (Level 1)
+essences	Perfect Essence of Ruin
+uncutgems	Uncut Skill Gem (Level 10)
+lineagesupportgems	Arakaali's Lust
+essences	Greater Essence of the Infinite
+ultimatum	Idol Stoat
+essences	Perfect Essence of the Body
+uncutgems	Uncut Skill Gem (Level 13)
+uncutgems	Uncut Skill Gem (Level 9)
+idol	Cat Idol
+runes	Lady Hestra's Rune of Winter
+essences	Essence of Grounding
+lineagesupportgems	Prototype Seventeen
+lineagesupportgems	Zarokh's Revolt
+runes	Ancient Rune of Retaliation
+lineagesupportgems	Styrn's Mountain
+runes	Adept Rune
+essences	Perfect Essence of Thawing
+runes	Craiceann's Rune of Recovery
+essences	Lesser Essence of the Body
+lineagesupportgems	Support Gem Flamepierce
+uncutgems	Uncut Skill Gem (Level 6)
+uncutgems	Uncut Skill Gem (Level 3)
+essences	Essence of Ruin
+vaal	Vaal Arcanist's Infuser
+runes	Warding Rune of Bodyguards
+ritual	Idol of the Pharisee
+runes	Lesser Adept Rune
+runes	Breath of Aldur
+lineagesupportgems	Einhar's Beastrite
+ultimatum	Soul Core of Special 19
+expedition	Thaumaturgic Flux (Level 19)
+delirium	Ancient Diluted Liquid Ire
+idol	Wolf Idol
+essences	Essence of Thawing
+essences	Greater Essence of Electricity
+runes	Ancient Rune of the Horde
+ritual	Idol of Yeena
+essences	Perfect Essence of Insulation
+runes	Rune of Culmination
+essences	Greater Essence of Alacrity
+essences	Greater Essence of Ice
+lineagesupportgems	Kurgal's Leash
+lineagesupportgems	Olroth's Conviction
+runes	Thane Girt's Rune of Wildness
+lineagesupportgems	Support Gem Darktongues Reproach
+ritual	Idol of Silk
+essences	Essence of Sorcery
+uncutgems	Uncut Skill Gem (Level 4)
+essences	Lesser Essence of Opulence
+delirium	Ancient Diluted Liquid Guilt
+runes	Ancient Rune of Shattering
+essences	Essence of Command
+runes	Greater Inspiration Rune
+currency	Artificer's Shard
+verisium	Revered Starlit Ore
+essences	Essence of Insulation
+essences	Greater Essence of Battle
+runes	Farrul's Rune of Grace
+essences	Greater Essence of Flames
+runes	Ire of Aldur
+runes	Rebirth Rune
+runes	Ancient Rune of Dueling
+runes	Thane Myrk's Rune of Summer
+expedition	Thaumaturgic Flux (Level 18)
+essences	Essence of Battle
+runes	Rune of Consistency
+essences	Essence of Seeking
+runes	Rune Of The Ancients 27
+expedition	Thaumaturgic Flux (Level 15)
+runes	Greater Charging Rune
+essences	Lesser Essence of Electricity
+runes	Thane Leld's Rune of Spring
+essences	Lesser Essence of Haste
+incursion	Vaal Siphoner
+runes	Ancient Rune of Control
+runes	Warding Rune of Annihilation
+delirium	Ancient Diluted Liquid Greed
+runes	Ancient Rune of Discovery
+expedition	Thaumaturgic Flux (Level 13)
+runes	Warding Rune of Equinox
+lineagesupportgems	Support Gem Lineage Viridis Lead
+runes	Greater Stone Rune
+essences	Perfect Essence of Alacrity
+runes	Ancient Rune of the Titan
+verisium	Venerable Starlit Ore
+essences	Lesser Essence of the Infinite
+lineagesupportgems	Support Gem Helbryms Hide
+runes	Ward Rune
+lineagesupportgems	Cirel's Cultivation
+essences	Lesser Essence of Sorcery
+runes	Warding Rune of Armature
+runes	Ancient Rune of Prowess
+essences	Essence of Electricity
+currency	Transmutation Shard
+lineagesupportgems	Tul's Avalanche
+essences	Essence of the Infinite
+lineagesupportgems	Support Gem Ngamahus Fire
+lineagesupportgems	Vruun's Inevitability
+runes	Inspiration Rune
+essences	Lesser Essence of Command
+essences	Lesser Essence of Enhancement
+runes	Mind Rune
+lineagesupportgems	Tawhoa's Tending
+essences	Essence of Ice
+runes	Lesser Mind Rune
+expedition	Thaumaturgic Flux (Level 17)
+runes	Warding Rune of Protection
+lineagesupportgems	Arjun's Medal
+essences	Essence of Flames
+essences	Greater Essence of the Mind
+lineagesupportgems	Guatelitzi's Ablation
+runes	Rune Of The Ancients 29
+expedition	Thaumaturgic Flux (Level 16)
+essences	Lesser Essence of Grounding
+runes	Lesser Rebirth Rune
+lineagesupportgems	Varashta's Blessing
+essences	Lesser Essence of Ruin
+essences	Lesser Essence of Seeking
+runes	Lesser Inspiration Rune
+runes	Rune of Confrontation
+runes	Ancient Rune of Decay
+essences	Essence of Alacrity
+essences	Lesser Essence of Battle
+essences	Lesser Essence of Insulation
+runes	Lesser Ward Rune
+lineagesupportgems	Vruun's Aftermath
+runes	Warding Rune of Hollowing
+lineagesupportgems	Kulemak's Dominion
+essences	Lesser Essence of Thawing
+runes	Warding Rune of Courage
+runes	Warding Rune of Glancing
+runes	Warding Rune of Salvaging
+runes	Ancient Rune of Detonation
+runes	Rune Ward 2 Normal
+runes	Warding Rune of Symbiosis
+essences	Essence of the Mind
+essences	Lesser Essence of Alacrity
+essences	Lesser Essence of Flames
+essences	Lesser Essence of Ice
+runes	Rune Of The Ancients 28
+runes	Rune of Vital Flame
+runes	Ancient Rune of Animosity
+essences	Lesser Essence of the Mind
+currency	Regal Shard
+runes	Warding Rune of Stability
+fragments	Azmeri Reliquary Key
+runes	Lesser Stone Rune
+ritual	Omen Shrine Additional Effect
+ritual	Omen of Chaotic Effectiveness
+ritual	Omen of Chaotic Monsters
+ritual	Omen of Chaotic Quantity
+runes	Perfect Charging Rune
+runes	Stone Rune
+runes	Warding Rune of Desperation
+runes	Warding Rune of Obsession

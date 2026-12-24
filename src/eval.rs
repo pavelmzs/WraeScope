@@ -200,6 +200,11 @@ impl Default for Shop {
     }
 }
 
+/// Такие вещи продают на бирже, а не лотами.
+pub fn on_exchange(it: &Item) -> bool {
+    it.unique_en.is_none() && (!it.is_gem || it.category.contains("Support")) && trade_category(&it.category).is_none()
+}
+
 pub fn trade_category(c: &str) -> Option<&'static str> {
     Some(match c {
         "Amulet" => "accessory.amulet",
