@@ -1,0 +1,22 @@
+# Метка вида v0.4.1 собирает WraeScope.exe и создаёт выпуск. Отсюда его берёт кнопка обновления.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Номер метки совпадает с Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" target/x86_64-pc-windows-gnu/release/WraeScope.exe NOTICE.md --title "WraeScope ${GITHUB_REF_NAME#v}" --generate-notes

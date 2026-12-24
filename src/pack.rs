@@ -1,0 +1,206 @@
+//! Встроенная база: шаблоны строк игры, имена предметов, тиры аффиксов.
+//! Всё лежит одним блоком (~1.5 МБ) и ищется двоичным поиском, отдельных строк в памяти нет.
+
+static PACKED: &[u8] = include_bytes!("../data/pack.bin");
+
+pub struct Pack {
+    raw: Vec<u8>,
+    text: usize,
+    m: (usize, usize),
+    i: (usize, usize),
+    t: (usize, usize),
+    k: (usize, usize),
+    conds: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ns {
+    Item = 0,
+    Unique = 1,
+    Gem = 2,
+}
+
+/// Стат: название на двух языках и ID на trade2.
+#[derive(Clone, Copy, Debug)]
+pub struct Stat<'a> {
+    pub better: i8,
+    pub en: &'a str,
+    pub ru: &'a str,
+    pub ids: &'a str,
+}
+
+impl<'a> Stat<'a> {
+    pub fn id(&self, kind: &str) -> Option<&'a str> {
+        self.ids.split(' ').find(|i| i.split('.').next() == Some(kind))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StatMatch<'a> {
+    pub off: u32,
+    pub stat: Stat<'a>,
+    pub negate: bool,
+    pub option: i32,
+    /// Число, которое в тексте не написано («дополнительный снаряд» = 1).
+    pub fixed: Option<f32>,
+    pub cond: &'a str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Entry<'a> {
+    pub ns: Ns,
+    pub en: &'a str,
+    pub ru: &'a str,
+    pub category: &'a str,
+    pub tag: &'a str,
+    pub unique_base: &'a str,
+    pub tagset: u32,
+    pub armour: [f32; 3],
+}
+
+pub fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xCBF29CE484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001B3))
+}
+
+/// Единый вид строки для сравнения. Парная функция: norm() в tools/build_data.py.
+pub fn norm(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let low = s.to_lowercase();
+    let mut it = low.chars().peekable();
+    let mut space = false;
+    while let Some(c) = it.next() {
+        let c = match c {
+            'ё' => 'е',
+            '−' => '-',
+            '’' => '\'',
+            c if c.is_whitespace() => {
+                space = true;
+                continue;
+            }
+            '+' if matches!(it.peek(), Some(n) if *n == '#' || n.is_ascii_digit()) => continue,
+            c => c,
+        };
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.push(c);
+    }
+    out
+}
+
+impl Pack {
+    pub fn load() -> Pack {
+        let size = u32::from_le_bytes(PACKED[..4].try_into().unwrap()) as usize;
+        let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(&PACKED[4..], size).expect("pack");
+        let u = |p: usize| u32::from_le_bytes(raw[p..p + 4].try_into().unwrap()) as usize;
+        let (tl, nm, ni, nt, nk, conds) = (u(4), u(8), u(12), u(16), u(20), u(24) as u32);
+        let text = 28;
+        let m = text + tl;
+        let i = m + nm * 20;
+        let t = i + ni * 16;
+        let k = t + nt * 16;
+        Pack { raw, text, m: (m, nm), i: (i, ni), t: (t, nt), k: (k, nk), conds }
+    }
+
+    fn u32(&self, p: usize) -> u32 {
+        u32::from_le_bytes(self.raw[p..p + 4].try_into().unwrap())
+    }
+    fn u64(&self, p: usize) -> u64 {
+        u64::from_le_bytes(self.raw[p..p + 8].try_into().unwrap())
+    }
+
+    fn line(&self, off: u32) -> &str {
+        let s = &self.raw[self.text + off as usize..self.m.0];
+        let end = s.iter().position(|b| *b == b'\n').unwrap_or(s.len());
+        std::str::from_utf8(&s[..end]).unwrap_or("")
+    }
+
+    /// Позиции всех записей с данным ключом.
+    fn find(&self, (base, n): (usize, usize), step: usize, key: u64) -> impl Iterator<Item = usize> + '_ {
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.u64(base + mid * step) < key {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        (lo..n).map(move |i| base + i * step).take_while(move |p| self.u64(*p) == key)
+    }
+
+    pub fn stat_at(&self, off: u32) -> Stat<'_> {
+        let mut c = self.line(off).split('\t');
+        let mut n = || c.next().unwrap_or("");
+        Stat { better: n().parse().unwrap_or(1), en: n(), ru: n(), ids: n() }
+    }
+
+    /// `text` уже должен пройти через norm().
+    pub fn stats(&self, text: &str) -> impl Iterator<Item = StatMatch<'_>> + '_ {
+        self.find(self.m, 20, fnv(text)).map(move |p| {
+            let off = self.u32(p + 8);
+            StatMatch {
+                off,
+                stat: self.stat_at(off),
+                option: if self.raw[p + 16] & 2 == 0 { self.u32(p + 12) as i32 } else { 0 },
+                fixed: (self.raw[p + 16] & 2 != 0).then(|| self.u32(p + 12) as i32 as f32),
+                negate: self.raw[p + 16] & 1 == 1,
+                cond: self.line(self.conds).split('\t').nth(1 + self.raw[p + 17] as usize).unwrap_or(""),
+            }
+        })
+    }
+
+    pub fn item(&self, ns: Ns, name: &str) -> Option<Entry<'_>> {
+        let p = self.find(self.i, 16, fnv(&norm(name))).find(|p| self.u32(p + 12) == ns as u32)?;
+        Some(self.entry(p))
+    }
+
+    /// Все предметы базы; одна запись может встретиться дважды, по разу на язык.
+    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> + '_ {
+        (0..self.i.1).map(|n| self.entry(self.i.0 + n * 16))
+    }
+
+    fn entry(&self, p: usize) -> Entry<'_> {
+        let ns = match self.u32(p + 12) {
+            1 => Ns::Unique,
+            2 => Ns::Gem,
+            _ => Ns::Item,
+        };
+        let mut c = self.line(self.u32(p + 8)).split('\t');
+        let mut n = || c.next().unwrap_or("");
+        Entry {
+            ns,
+            en: n(),
+            ru: n(),
+            category: n(),
+            tag: n(),
+            unique_base: n(),
+            tagset: n().parse().unwrap_or(0),
+            armour: [n().parse().unwrap_or(0.0), n().parse().unwrap_or(0.0), n().parse().unwrap_or(0.0)],
+        }
+    }
+
+    /// Диапазоны всех тиров стата на такой базе, лучший первым.
+    pub fn tiers(&self, tagset: u32, stat_id: &str) -> Vec<(f32, f32)> {
+        let num = stat_id.split_once('.').map_or(stat_id, |x| x.1);
+        let Some(p) = self.find(self.t, 16, fnv(&format!("{tagset}|{num}"))).next() else { return vec![] };
+        self.line(self.u32(p + 8))
+            .split(' ')
+            .filter_map(|r| r.split_once(':'))
+            .filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+            .collect()
+    }
+
+    pub fn meta_name(&self, meta: &str) -> Option<&str> {
+        self.find(self.k, 16, fnv(meta)).next().map(|p| self.line(self.u32(p + 8)))
+    }
+
+    #[cfg(test)]
+    pub fn all_stats(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = (0..self.m.1).map(|i| self.u32(self.m.0 + i * 20 + 8)).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}

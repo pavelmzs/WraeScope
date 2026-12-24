@@ -1,0 +1,133 @@
+//! Один снимок книги на одно нажатие клавиши и чтение текста средствами самой Windows.
+//! Снимок остаётся в памяти программы, на диск и в сеть не попадает.
+
+use super::net::{log, post, Reply};
+use crate::pack::Pack;
+use crate::price::Market;
+use crate::scan::{self, Found, Gray, Names, Word};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use windows::core::{Result, HSTRING};
+use windows::Globalization::Language;
+use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Media::Ocr::OcrEngine;
+use windows::Storage::Streams::DataWriter;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+pub struct Shot {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
+
+/// Где открывается книга: у левого края окна игры, размеры зависят только от его высоты.
+pub fn book(game: RECT) -> RECT {
+    let h = (game.bottom - game.top) as f32;
+    let y = |k: f32| game.top + (h * k) as i32;
+    RECT { left: game.left + (h * 0.045) as i32, top: y(0.08), right: game.left + (h * 0.502) as i32, bottom: y(0.68) }
+}
+/// Правый край строк книги в долях ширины снимка.
+const EDGE: std::ops::Range<f32> = 0.96..1.01;
+
+/// Снимок прямоугольника экрана. Память игры не трогаем: это обычная картинка с рабочего стола.
+pub fn capture(r: RECT) -> Option<Shot> {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w < 200 || h < 200 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(dc, bmp.into());
+        let ok = BitBlt(dc, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY).is_ok();
+        SelectObject(dc, old);
+        let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let got = if ok { GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS) } else { 0 };
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        (got == h).then_some(Shot { w: w as usize, h: h as usize, px })
+    }
+}
+
+/// Язык, который подошёл в прошлый раз: второй раз оба языка не читаем.
+static LAST: AtomicUsize = AtomicUsize::new(usize::MAX);
+const LANGS: [&str; 2] = ["ru", "en-US"];
+
+fn recognize(lang: &str, g: &Gray) -> Result<Vec<Vec<Word>>> {
+    let engine = OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(lang))?)?;
+    let w = DataWriter::new()?;
+    w.WriteBytes(&g.px)?;
+    let bmp = SoftwareBitmap::CreateCopyFromBuffer(&w.DetachBuffer()?, BitmapPixelFormat::Gray8, g.w as i32, g.h as i32)?;
+    let mut out = vec![];
+    for l in engine.RecognizeAsync(&bmp)?.get()?.Lines()? {
+        let mut line = vec![];
+        for w in l.Words()? {
+            let r = w.BoundingRect()?;
+            line.push(Word { text: w.Text()?.to_string(), x: r.X, y: r.Y, w: r.Width, h: r.Height });
+        }
+        out.push(line);
+    }
+    Ok(out)
+}
+
+fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let t = Instant::now();
+    let have: Vec<usize> = (0..LANGS.len()).filter(|&i| Language::CreateLanguage(&HSTRING::from(LANGS[i])).and_then(|l| OcrEngine::IsLanguageSupported(&l)).unwrap_or(false)).collect();
+    if have.is_empty() {
+        return Err("В Windows нет распознавания текста для русского и английского. Открой «Параметры» → «Время и язык» → «Язык и регион» и добавь языку игры распознавание текста (OCR).".into());
+    }
+    let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
+    let g = scan::prepare(&shot.px, shot.w, shot.h, max);
+    drop(shot);
+    let names = Names::new(pack, market);
+    let last = LAST.load(Ordering::Relaxed);
+    let mut order = have.clone();
+    order.sort_by_key(|i| *i != last);
+    let mut best: Vec<Found> = vec![];
+    let mut why = None;
+    for i in order {
+        let lines = match recognize(LANGS[i], &g) {
+            Ok(l) => l,
+            Err(e) => {
+                log(&format!("чтение экрана {}: {e}", LANGS[i]));
+                why = Some(e.message());
+                continue;
+            }
+        };
+        let f = scan::items(&names, &lines, EDGE.start * g.w as f32..EDGE.end * g.w as f32);
+        log(&format!("чтение экрана {}: снимок {}x{}, строк {}, узнано {}, {:.1} с", LANGS[i], g.w, g.h, lines.len(), f.len(), t.elapsed().as_secs_f32()));
+        // незнакомые строки есть на любом языке, поэтому сравниваем по узнанным
+        let known = |v: &[Found]| v.iter().filter(|f| f.clear()).count();
+        if (known(&f), f.len()) > (known(&best), best.len()) {
+            best = f;
+            LAST.store(i, Ordering::Relaxed);
+        }
+        if i == last && known(&best) > 0 {
+            break;
+        }
+    }
+    match why {
+        Some(e) if best.is_empty() => Err(format!("Windows не смогла прочитать экран: {e}")),
+        _ => Ok(best),
+    }
+}
+
+/// Прочитать снимок в отдельном потоке, ответ придёт окну сообщением.
+pub fn start(hwnd: HWND, gen: u32, shot: Shot, pack: &'static Pack, market: Market) {
+    let target = hwnd.0 as isize;
+    let started = std::thread::Builder::new().name("ocr".into()).stack_size(1 << 20).spawn(move || {
+        post(target, Reply::Scan(gen, work(shot, pack, &market)));
+        super::trim_memory();
+    });
+    if let Err(e) = started {
+        post(target, Reply::Scan(gen, Err(format!("Не удалось начать чтение экрана: {e}"))));
+    }
+}

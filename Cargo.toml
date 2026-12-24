@@ -1,0 +1,40 @@
+[package]
+name = "wraescope"
+version = "0.4.0"
+edition = "2021"
+# Отсюда программа берёт обновления (раздел Releases). Пусто — обновления выключены.
+repository = "https://github.com/pavelmzs/WraeScope"
+
+build = "build.rs"
+
+[features]
+demo = []
+
+[[bin]]
+name = "WraeScope"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+miniz_oxide = "0.8"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+  "Foundation","Foundation_Collections","Globalization","Graphics_Imaging","Media_Ocr","Storage_Streams","Win32_System_WinRT",
+  "Win32_Foundation","Win32_Graphics_DirectWrite","Win32_Graphics_Gdi",
+  "Win32_Networking_WinHttp","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Ole","Win32_System_LibraryLoader","Win32_System_Threading","Win32_System_Com","Win32_System_ProcessStatus","Win32_System_Registry","Win32_System_Time","Win32_System_SystemInformation","Win32_Security",
+  "Win32_UI_Accessibility","Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
+
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

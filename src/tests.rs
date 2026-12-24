@@ -1,0 +1,964 @@
+use crate::{eval::*, meta::*, pack::*, parse::*, price::*, trade::*};
+use std::time::{Duration, Instant};
+
+fn samples(s: &'static str) -> Vec<(&'static str, &'static str)> {
+    s.split("\n=====\n").map(|b| b.trim().split_once('\n').unwrap()).map(|(n, t)| (n.trim_start_matches('@'), t)).collect()
+}
+const EN: &str = include_str!("samples_en.txt");
+const RU: &str = include_str!("samples_ru.txt");
+
+fn draw(pl: &Plan) {
+    for r in &pl.rows {
+        let t = r.tier.map_or(String::new(), |t| format!("{}{}", match r.suffix { Some(true) => "S", Some(false) => "P", _ => "T" }, t.0));
+        println!("  {} {:<4}{:>5} {:<9} {:>7} {:>7}  {} {}{}", if r.on { "███" } else if r.hidden { " ? " } else { "   " }, t, if r.score >= 0.0 { format!("{:.1}", r.score / 10.0) } else { "".into() }, format!("{:?}", r.sect), r.min.map_or("".into(), num), r.max.map_or("".into(), num), r.text, r.val, if r.merged { "  (учтён)" } else { "" });
+    }
+}
+
+fn show(p: &Pack, n: &str, t: &str) {
+    let it = parse(p, t).unwrap();
+    let pl = plan(p, &it, 0.1, None);
+    println!("\n== {n}: {:?} «{}» / {} [{}]", it.rarity, it.name, it.base_en, it.category);
+    draw(&pl);
+    println!("  {}", pl.query(&it, &Shop::default(), 0));
+}
+
+#[test]
+fn print_all() {
+    let p = Pack::load();
+    for (n, t) in samples(EN) { show(&p, n, t) }
+    for (n, t) in samples(RU) { show(&p, n, t) }
+}
+
+/// Русский и английский текст одного предмета дают одинаковый запрос.
+#[test]
+fn russian_equals_english() {
+    let p = Pack::load();
+    let mut bad = 0;
+    for ((n, e), (_, r)) in samples(EN).into_iter().zip(samples(RU)) {
+        let (a, b) = (parse(&p, e).unwrap(), parse(&p, r).unwrap());
+        if n == "MetaSkillGem" { continue } // умения уже нет в игре, русского имени взять неоткуда
+        let (qa, qb) = (plan(&p, &a, 0.1, None), plan(&p, &b, 0.1, None));
+        if qa.query(&a, &Shop::default(), 0) != qb.query(&b, &Shop::default(), 0) || a.lines.len() != b.lines.len() {
+            println!("{n}\n  en {} {}\n  ru {} {}", a.lines.len(), qa.query(&a, &Shop::default(), 0), b.lines.len(), qb.query(&b, &Shop::default(), 0));
+            bad += 1;
+        }
+    }
+    assert_eq!(bad, 0);
+}
+
+/// Каждая русская строка из базы распознаётся и ведёт на тот же стат.
+#[test]
+fn every_russian_template() {
+    let p = Pack::load();
+    let mut it = parse(&p, samples(RU)[0].1).unwrap();
+    it.lines.clear();
+    let (mut ok, mut miss, mut other) = (0, vec![], vec![]);
+    for off in p.all_stats() {
+        let s = p.stat_at(off);
+        for lang in [s.ru, s.en] {
+            if s.id("explicit").is_none() || lang.contains('\\') { continue }
+            let mut n = 0;
+            let line: String = lang.chars().map(|c| if c == '#' { n += 1; format!("{}(20-90)", 30 + n) } else { c.to_string() }).collect();
+            let text = format!("Класс предмета: Кольца\nРедкость: Редкий\nПроверка\nКольцо с сапфиром\n--------\nУровень предмета: 80\n--------\n{{ Префикс \"Тест\" (Уровень: 2) — Урон }}\n{line}\n");
+            let r = parse(&p, &text).unwrap();
+            match r.lines.first().and_then(|l| l.found.as_ref()) {
+                Some(f) if p.stat_at(f.off).id("explicit").is_some() => { if p.stat_at(f.off).ids == s.ids { ok += 1 } else { other.push(line) } }
+                _ => miss.push(line),
+            }
+        }
+    }
+    miss.retain(|m| !m.starts_with("Grants Skill") && !m.starts_with("Дарует умение")); // это не аффикс, а строка умения
+    println!("ok {ok}, другой вариант {}, мимо {}", other.len(), miss.len());
+    assert!(miss.len() < 40, "не распознано: {miss:#?}");
+    for m in other.iter().take(12) { println!("  другой: {m}") }
+}
+
+fn lots(v: &[(f32, &str)]) -> Vec<Listing> {
+    v.iter().map(|(p, s)| Listing { ex: Some(*p), seller: s.to_string(), ..Default::default() }).collect()
+}
+
+#[test]
+fn estimate_ignores_bait() {
+    // один лот за 1 при рынке около 50: приманка
+    let e = estimate(&lots(&[(1.0, "a"), (45.0, "b"), (50.0, "c"), (50.0, "d"), (60.0, "e"), (70.0, "f")]), 40, 0).unwrap();
+    assert!((e.ex, e.bait) == (50.0, 45.0), "{e:?}");
+    // один продавец не может задать цену сам
+    let e = estimate(&lots(&[(10.0, "a"), (10.0, "a"), (10.0, "a"), (30.0, "b"), (32.0, "c")]), 5, 0).unwrap();
+    assert!(e.ex > 15.0, "{e:?}");
+    assert_eq!(estimate(&lots(&[(5.0, "a")]), 1, 0).unwrap().trust, 1);
+    assert_eq!(estimate(&[], 0, 0), None);
+}
+
+#[test]
+fn money_format() {
+    assert_eq!(money(1234.6), "1235");
+    assert_eq!(money(12.34), "12,3");
+    assert_eq!(money(100.0), "100");
+    assert_eq!(money(0.5), "0,5");
+    assert_eq!(pretty(656.0, 328.0), ("2".into(), "div"));
+    assert_eq!(unix("2026-12-24T00:00:00Z"), Some(1798070400));
+}
+
+#[test]
+fn limiter_never_exceeds() {
+    let t = Instant::now();
+    let mut l = Limiter::new(&[(2, 10)]);
+    l.hit(t);
+    l.hit(t);
+    assert!(l.wait(t) >= Duration::from_secs(10));
+    assert_eq!(l.wait(t + Duration::from_secs(12)), Duration::ZERO);
+    let r = Resp { status: 200, body: vec![], headers: vec![
+        ("X-Rate-Limit-Rules".into(), "Ip".into()),
+        ("X-Rate-Limit-Ip".into(), "5:10:60,15:60:300".into()),
+        ("X-Rate-Limit-Ip-State".into(), "5:10:0,5:60:0".into())] };
+    let mut l = Limiter::new(&[(2, 10)]);
+    l.hit(t);
+    l.learn(&r, t); // сервер считает, что было пять
+    assert!(l.wait(t) >= Duration::from_secs(10));
+    l.learn(&Resp { status: 429, headers: vec![("Retry-After".into(), "120".into())], body: vec![] }, t);
+    assert!(l.wait(t).as_secs() == 120);
+}
+
+#[test]
+fn market_from_site_and_cache() {
+    let p = Pack::load();
+    let m = Market::from_site(r#"{"league":"L","latest_epoch":1798059600,"items":[{"id":"x","name":"Divine Orb","category":"currency","icon":"","price_ex":327.77,"price_div":1.0,"total_vol_ex":1,"max_stock_ex":2},{"id":"y","name":"Chaos Orb","price_ex":13.85}]}"#.as_bytes()).unwrap();
+    assert_eq!(m.to_ex(&p, 2.0, "divine"), Some(655.54));
+    assert_eq!(m.to_ex(&p, 3.0, "exalted"), Some(3.0));
+    let c = Market::from_bytes(&m.to_bytes()).unwrap();
+    assert_eq!((c.league.as_str(), c.epoch, c.len()), ("L", 1798059600, 3));
+    assert_eq!(c.get("Divine Orb"), Some(327.77));
+    assert!(Market::from_bytes(b"junk").is_none());
+    // русская валюта из игры находит цену по английскому имени
+    let it = parse(&p, "Класс предмета: Валюта\nРедкость: Валюта\nБожественная сфера\n--------\nРазмер стопки: 12/20\n--------\nСлучайным образом меняет числовые значения\n").unwrap();
+    assert_eq!((it.base_en.as_str(), it.stack), ("Divine Orb", 12));
+    assert_eq!(m.get(&it.base_en), Some(327.77));
+}
+
+#[test]
+fn ggg_hour() {
+    let Ok(raw) = std::fs::read(std::env::var("GGG_HOUR").unwrap_or_default()) else { return };
+    let p = Pack::load();
+    let m = Market::from_ggg(&p, &raw, "Conquerors of Wraeclast", 1797883200).unwrap();
+    println!("товаров {} див {} хаос {} осквернение {:?}", m.len(), m.divine, m.chaos, m.get("Vaal Orb"));
+    assert!(m.len() > 300 && m.divine > 50.0 && m.divine < 2000.0);
+}
+
+const SWORDS: &str = include_str!("swords.json");
+const SWORD: &str = include_str!("sword.txt");
+
+/// Поддельный trade2: первые `empty` поисков пустые, лоты настоящие, `dead` адрес молчит.
+struct Fake { log: std::cell::RefCell<Vec<(String, String)>>, empty: usize, dead: Option<&'static str> }
+impl Fake {
+    fn new(empty: usize) -> Self { Fake { log: Default::default(), empty, dead: None } }
+}
+impl Http for Fake {
+    fn send(&self, m: &str, h: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
+        self.log.borrow_mut().push((format!("{m} {h}{path}"), body.unwrap_or("").into()));
+        if self.dead == Some(h) { return Err("Сервер молчит".into()) }
+        let n = self.log.borrow().iter().filter(|x| x.0.starts_with("POST")).count();
+        let v: serde_json::Value = serde_json::from_str(SWORDS).unwrap();
+        let q = self.log.borrow().iter().rev().find(|x| x.0.starts_with("POST")).unwrap().1.clone();
+        let b = if m == "POST" && n <= self.empty { r#"{"id":"E","complexity":4,"result":[],"total":0}"#.to_string() }
+            else if m == "POST" { serde_json::json!({"id": "Q=1", "result": (0..50).map(|i| i.to_string()).collect::<Vec<_>>(), "total": 141}).to_string() }
+            else { v[if q.contains("exalted") { "lo" } else if q.contains("1week") { "hi" } else { "exact" }].to_string() };
+        Ok(Resp { status: 200, headers: vec![], body: b.into_bytes() })
+    }
+}
+
+#[test]
+fn search_flow() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let h = Fake::new(1);
+    let f = Client::default().search(&h, "HC Test", &pl, &it, &Shop::default()).unwrap();
+    let log = h.log.borrow();
+    assert_eq!(log.len(), 4); // точный поиск, мягкий поиск, две страницы лотов
+    assert_eq!(log[0].0, "POST www.pathofexile.com/api/trade2/search/poe2/HC%20Test");
+    assert_eq!(log[2].0, "GET www.pathofexile.com/api/trade2/fetch/0,1,2,3,4,5,6,7,8,9?query=Q%3D1");
+    assert_ne!(log[0].1, log[1].1);
+    assert_eq!((f.relaxed, f.list.len(), f.total), (1, 20, 141));
+    let l = &f.list[0];
+    assert_eq!((l.amount, l.currency.as_str(), l.ilvl, l.dps), (3.0, "divine", 79, 692.83));
+    assert!(l.stats.contains(&3035140377) && l.indexed > 1798000000);
+}
+
+/// Первый адрес молчит: поиск сам переходит на второй и дальше помнит его.
+#[test]
+fn second_address() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let h = Fake { dead: Some("www.pathofexile.com"), ..Fake::new(0) };
+    let mut c = Client::default();
+    let f = c.search(&h, "L", &plan(&p, &it, 0.1, None), &it, &Shop::default()).unwrap();
+    assert_eq!(f.list.len(), 20);
+    let log: Vec<String> = h.log.borrow().iter().map(|x| x.0.chars().take(40).collect()).collect();
+    assert_eq!(log, ["POST www.pathofexile.com/api/trade2/sear", "POST pathofexile2.com/api/trade/search/p", "GET pathofexile2.com/api/trade/fetch/0,1", "GET pathofexile2.com/api/trade/fetch/10,"].map(String::from).to_vec());
+}
+
+/// Рынок собирается по шагам, и оценка меча меняется так, как просил игрок.
+#[test]
+fn market_decides_what_is_strong() {
+    let p = Pack::load();
+    let h = Fake::new(0);
+    let (mut l, mut c) = (Learner::new("L", "weapon.twosword", 7), Client::default());
+    let mut steps = 0;
+    let class = loop {
+        steps += 1;
+        c = Client::default(); // лимиты проверены отдельно
+        if let Some(x) = l.step(&mut c, &h, 1000).unwrap() { break x }
+        assert!(steps < 40);
+    };
+    println!("шагов {steps}: дорогих {} дешёвых {} dps {:?}", class.hi, class.lo, class.power);
+    assert!(class.hi >= 50 && class.lo >= 30 && class.power.1 > class.power.0);
+    let mut st = Store::default();
+    st.put(class.clone());
+    assert_eq!(Store::load(&st.save()).get("L", "weapon.twosword"), Some(&class));
+    assert!(class.fresh(1000 + 86400, 7) && !class.fresh(1000 + 86400, 8) && !class.fresh(1000 + 5 * 86400, 7));
+
+    let it = parse(&p, SWORD).unwrap();
+    for (name, cl) in [("без рынка", None), ("с рынком", Some(&class))] {
+        let mut pl = plan(&p, &it, 0.1, cl);
+        println!("== {name}");
+        draw(&pl);
+        let find = |pl: &Plan, t: &str| pl.rows.iter().find(|r| r.text.contains(t)).unwrap().clone();
+        assert!(find(&pl, "становятся вампирскими").on && find(&pl, "срабатывание Лужи крови").on && find(&pl, "уровню всех умений атак").on, "{name}");
+        let stun = find(&pl, "накопление оглушения");
+        assert_eq!((stun.min, stun.on), (Some(60.0), false));
+        // порядок как в игре: префиксы раньше суффиксов
+        let sect: Vec<Sect> = pl.rows.iter().map(|r| r.sect).collect();
+        assert!(sect.windows(2).all(|w| w[0] <= w[1]));
+        pl.apply(&it, Preset::Craft, 0.1);
+        assert!(find(&pl, "Большой меч").on && find(&pl, "Уровень предмета").on && find(&pl, "Гнёзда").on && find(&pl, "Дарует умение").on && find(&pl, "вампирскими").on && !find(&pl, "Физический УВС").on);
+        pl.apply(&it, Preset::Exact, 0.1);
+        assert_eq!(find(&pl, "накопление оглушения").min, Some(67.0));
+    }
+    let lev = plan(&p, &it, 0.1, Some(&class)).rows.iter().find(|r| r.text.contains("умений атак")).unwrap().lift.unwrap();
+    assert_eq!(translate(&p, "+3 to Level of all Attack Skills"), "+3 к уровню всех умений атак");
+    assert_eq!(translate(&p, "Adds 37 to 51 Physical Damage"), "Добавляет от 37 до 51 физического урона");
+    assert_eq!(translate(&p, "нет такого"), "нет такого");
+    assert!(lev > 3.0);
+}
+
+#[test]
+fn shapes() {
+    assert_eq!(shape("# to Level of all Attack Skills"), Shape::Level);
+    assert_eq!(shape("Your Sand Disks are Vampiric"), Shape::Effect);
+    assert_eq!(shape("Trigger Blood Pool when your Sand Disks expire"), Shape::Effect);
+    assert_eq!(shape("#% increased Attack Speed"), Shape::Number);
+    assert_eq!(stat_no("stat.crafted.stat_3035140377|5"), Some(3035140377));
+}
+
+#[test]
+fn garbage_never_panics() {
+    let p = Pack::load();
+    for (_, t) in samples(EN).into_iter().chain(samples(RU)) {
+        let c: Vec<char> = t.chars().collect();
+        for cut in (0..c.len()).step_by(7) {
+            for s in [c[..cut].iter().collect::<String>(), c[cut..].iter().collect()] {
+                if let Ok(it) = parse(&p, &s) { plan(&p, &it, 0.1, None).query(&it, &Shop::default(), 1); }
+                if let Ok(it) = parse(&p, &format!("Rarity: Rare\nX\n{s}")) { plan(&p, &it, 0.1, None).query(&it, &Shop::default(), 0); }
+            }
+        }
+    }
+    assert!(parse(&p, "просто текст").is_err() && parse(&p, "").is_err());
+}
+
+#[test]
+fn sword_from_user() {
+    let p = Pack::load();
+    show(&p, "меч", SWORD);
+}
+
+/// Первые 9 цен — со скриншота PoE Overlay II (там ≈27,3 div, низ 9,79), остальные 8 на нём не видны и взяты с потолка:
+/// на оценку они не влияют, потому что все дороже.
+#[test]
+fn estimate_like_reference() {
+    let mk = |v: &[f32]| -> Vec<Listing> { v.iter().map(|x| Listing { ex: Some(*x), amount: *x, ..Default::default() }).collect() };
+    let seen = [5.0, 10.0, 10.0, 15.0, 30.0, 85.0, 100.0, 190.0, 200.0, 200.0, 250.0, 300.0, 300.0, 400.0, 500.0, 600.0, 900.0];
+    let e = estimate(&mk(&seen), 17, 0).unwrap();
+    println!("оценка {} диапазон {}..{} надёжность {}", e.ex, e.low, e.high, e.trust);
+    assert!((20.0..40.0).contains(&e.ex) && (9.0..11.0).contains(&e.low) && e.trust < 3);
+    // две приманки перед плотной группой отбрасываются
+    let e = estimate(&mk(&[1.0, 1.0, 10.0, 10.0, 11.0, 12.0, 12.0]), 7, 0).unwrap();
+    assert!(e.ex >= 10.0 && e.bait > 0.0);
+}
+
+/// Наш разбор PNG против эталона из Pillow; битые файлы не роняют программу.
+#[test]
+fn png_formats() {
+    macro_rules! same { ($($n:literal),*) => { $( {
+        let d = include_bytes!(concat!("png/", $n, ".png"));
+        let i = crate::png::decode(d).expect($n);
+        assert_eq!((i.w, i.h), (40, 24));
+        assert!(i.px == include_bytes!(concat!("png/", $n, ".raw")), $n);
+        for cut in 0..d.len() {
+            let _ = crate::png::decode(&d[..cut]);
+        }
+    } )* } }
+    same!("rgba", "rgb", "gray", "la", "pal");
+    assert!(crate::png::decode(b"<html>403</html>").is_none());
+}
+
+/// trade2 по сценарию: `fail` — что вернуть вместо ответа (0 — обрыв связи, иначе код).
+struct Flaky { ok: Fake, fail: std::cell::Cell<Option<u32>>, tries: std::cell::Cell<usize> }
+impl Flaky {
+    fn new() -> Self { Flaky { ok: Fake::new(0), fail: Default::default(), tries: Default::default() } }
+}
+impl Http for Flaky {
+    fn send(&self, m: &str, h: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
+        self.tries.set(self.tries.get() + 1);
+        match self.fail.get() {
+            None => self.ok.send(m, h, path, body),
+            Some(0) => Err("Нет связи".into()),
+            Some(s) => Ok(Resp { status: s, headers: vec![], body: b"{}".to_vec() }),
+        }
+    }
+}
+
+/// Обрыв на каждом шаге: очередь цела, шаги не теряются, итог тот же, что без сбоев.
+#[test]
+fn study_survives_failures() {
+    let run = |fail: Option<u32>| {
+        let (h, mut s, mut t) = (Flaky::new(), Study::default(), Instant::now());
+        for c in ["weapon.twosword", "accessory.ring", "jewel"] { s.add("L", c, 7, false) }
+        let mut done = vec![];
+        for _ in 0..200 {
+            if s.len() == 0 { break }
+            if fail.is_some() {
+                h.fail.set(fail);
+                let n = s.len();
+                let secs = match s.step(&mut Client::default(), &h, 1000, t) {
+                    Some(Progress::Paused(_, secs)) => secs,
+                    Some(Progress::Done(c)) => { done.push(c); continue } // последнему шагу сеть не нужна
+                    _ => panic!("нет паузы"),
+                };
+                assert_eq!((secs, s.len()), (30, n));
+                let tries = h.tries.get();
+                assert!(s.step(&mut Client::default(), &h, 1000, t + Duration::from_secs(20)).is_none() && h.tries.get() == tries, "в паузу запросов нет");
+                t += Duration::from_secs(40);
+                h.fail.set(None);
+            }
+            if let Some(Progress::Done(c)) = s.step(&mut Client::default(), &h, 1000, t) { done.push(c) }
+        }
+        let log = h.ok.log.borrow().clone();
+        (done, log)
+    };
+    let clean = run(None);
+    assert_eq!(clean.0.len(), 3);
+    for f in [0, 429, 503] { assert!(run(Some(f)) == clean, "сбой {f}") }
+}
+
+/// Долгий обрыв: паузы растут до 10 минут, срочный класс и ожившая связь работают сразу.
+#[test]
+fn study_backs_off() {
+    let (h, mut s, mut t) = (Flaky::new(), Study::default(), Instant::now());
+    for c in ["a", "b", "c"] { s.add("L", c, 7, false) }
+    h.fail.set(Some(0));
+    let mut waits = vec![];
+    for _ in 0..7 {
+        let Some(Progress::Paused(_, w)) = s.step(&mut Client::default(), &h, 0, t) else { panic!() };
+        waits.push(w);
+        t += Duration::from_secs(w + 1);
+    }
+    assert_eq!((waits, s.len()), (vec![30, 60, 120, 240, 480, 600, 600], 3));
+    h.fail.set(None);
+    s.add("L", "c", 7, true);
+    assert_eq!(s.len(), 3);
+    s.resume();
+    assert!(matches!(s.step(&mut Client::default(), &h, 0, t), Some(Progress::Step(c, 1, 2)) if c == "c"));
+}
+
+/// Класс, который сервер отвергает, пробуем заново один раз и пропускаем, остальные идут дальше.
+#[test]
+fn study_skips_refused() {
+    let (h, mut s, t) = (Flaky::new(), Study::default(), Instant::now());
+    for c in ["bad", "good"] { s.add("L", c, 7, false) }
+    h.fail.set(Some(400));
+    assert!(matches!(s.step(&mut Client::default(), &h, 0, t), Some(Progress::Paused(..))));
+    assert!(matches!(s.step(&mut Client::default(), &h, 0, t + Duration::from_secs(40)), Some(Progress::Skipped(c, _)) if c == "bad"));
+    h.fail.set(None);
+    assert!(matches!(s.step(&mut Client::default(), &h, 0, t + Duration::from_secs(40)), Some(Progress::Step(c, 1, 0)) if c == "good"));
+}
+
+/// Просроченный поиск не делает новых запросов, а уже сделанные остаются в учёте лимитов.
+#[test]
+fn late_search_stops_and_limits_stay() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let (h, mut c) = (Flaky::new(), Client::default());
+    let go = |c: &mut Client| c.search(&h, "L", &pl, &it, &Shop::default());
+    go(&mut c).unwrap();
+    go(&mut c).unwrap();
+    assert!(c.spare());
+    let n = h.tries.get();
+    c.until = Some(Instant::now());
+    assert!(go(&mut c).is_err());
+    assert_eq!(h.tries.get(), n);
+    c.until = None;
+    go(&mut c).unwrap(); // третий поиск из пяти за 10 с: для фона запаса больше нет
+    assert!(!c.spare());
+}
+
+/// Полный обход по часам: фон занимает не больше половины каждого лимита. Правила здесь начальные,
+/// настоящие сервер присылает сам, поэтому это оценка.
+#[test]
+fn sweep_time() {
+    for (name, finds, pages, lo, hi) in [("обычно", 5, 2, 45, 60), ("редкие вещи", 7, 2, 60, 80)] {
+        let (mut s, mut f) = (Limiter::new(&[(5, 10), (15, 60), (30, 300)]), Limiter::new(&[(12, 4), (16, 12)]));
+        let start = Instant::now();
+        let (mut t, mut at) = (start, vec![]);
+        for _ in 0..ALL.len() * finds {
+            for k in 0..=pages {
+                while !(s.spare(t) && f.spare(t)) { t += Duration::from_millis(400) }
+                if k == 0 { s.hit(t); at.push(t) } else { f.hit(t) }
+                t += Duration::from_millis(900); // пауза потока и сам запрос
+            }
+        }
+        for (i, a) in at.iter().enumerate() {
+            let n = at[i..].iter().take_while(|b| b.duration_since(*a).as_secs() < 300).count();
+            assert!(n <= 15, "за 5 минут {n} поисков");
+        }
+        let min = t.duration_since(start).as_secs() / 60;
+        println!("{name}: {min} мин");
+        assert!((lo..=hi).contains(&min), "{name}: {min} мин");
+    }
+}
+
+const SPARK: &str = "The Eternal Spark\nCrystal Focus";
+/// «Вечная искра» с нужными числами. Разбросы — из настоящего предмета в samples_en.txt.
+fn spark(es: u32, res: u32) -> String {
+    let t = samples(EN).into_iter().find(|(_, t)| t.contains(SPARK)).unwrap().1;
+    t.replace("56(50-70)%", &format!("{es}(50-70)%")).replace("+26(20-30)%", &format!("+{res}(20-30)%"))
+}
+fn unique_plan(p: &Pack, t: &str) -> (Item, Plan) {
+    let it = parse(p, t).unwrap();
+    let pl = plan(p, &it, 0.1, None);
+    (it, pl)
+}
+fn picked(pl: &Plan) -> Vec<(f32, Option<f32>, Option<f32>)> {
+    pl.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).map(|r| (r.value.unwrap_or(0.0), r.min, r.max)).collect()
+}
+
+/// Обычный экземпляр ищется по имени, удачный — ещё и по своим удачным числам.
+#[test]
+fn unique_rolls_change_the_query() {
+    let p = Pack::load();
+    let (it, pl) = unique_plan(&p, &spark(56, 26));
+    assert!(picked(&pl).is_empty());
+    assert_eq!(pl.query(&it, &Shop::default(), 0)["query"]["stats"][0]["filters"], serde_json::json!([]));
+
+    let (it, mut pl) = unique_plan(&p, &spark(69, 30));
+    // запас — десятая часть разброса: 69 − 2 и 30 − 1
+    assert_eq!(picked(&pl), [(69.0, Some(67.0), None), (30.0, Some(29.0), None)]);
+    let q = pl.query(&it, &Shop::default(), 0);
+    assert_eq!(q["query"]["name"], "The Eternal Spark");
+    assert_eq!(q["query"]["stats"][0]["filters"].as_array().unwrap().len(), 2);
+    assert_eq!(pl.query(&it, &Shop::default(), 2)["query"]["stats"][0]["filters"], serde_json::json!([])); // запасной вариант — имя
+    // постоянные числа (+5%, 40%) не выбираются и оценки не имеют
+    assert!(pl.rows.iter().filter(|r| r.is_mod() && r.roll.is_none()).all(|r| !r.on && r.score < 0.0));
+
+    pl.apply(&it, Preset::Wide, 0.1);
+    assert_eq!(picked(&pl), [(69.0, Some(65.0), None), (30.0, Some(28.0), None)]);
+    pl.apply(&it, Preset::Craft, 0.1);
+    assert!(picked(&pl).is_empty());
+    let (it, mut pl) = unique_plan(&p, &spark(56, 26));
+    pl.apply(&it, Preset::Exact, 0.1);
+    assert_eq!(picked(&pl), [(56.0, Some(56.0), None), (26.0, Some(26.0), None)]);
+
+    // обычное Ctrl+C разброса не показывает: остаётся цена по имени
+    let plain = spark(69, 30).replace("(50-70)", "").replace("(20-30)", "");
+    assert!(picked(&unique_plan(&p, &plain).1).is_empty());
+}
+
+/// Границы: свойства, где меньше — лучше; маленькие целые; число за пределами разброса после осквернения.
+#[test]
+fn unique_bounds() {
+    let p = Pack::load();
+    let ring = |l: &str| format!("Item Class: Rings\nRarity: Unique\nTest\nSapphire Ring\n--------\nItem Level: 80\n--------\n{{ Unique Modifier }}\n{l}\n");
+    let one = |l: &str| picked(&unique_plan(&p, &ring(l)).1);
+    assert_eq!(one("+3(1-3) to Level of all Attack Skills"), [(3.0, Some(3.0), None)]);
+    assert_eq!(one("+1(1-3) to Level of all Attack Skills"), []);
+    assert_eq!(one("+35(20-30)% to Lightning Resistance"), [(35.0, Some(34.0), None)]);
+    assert_eq!(one("+99(95-100) to maximum Life"), []); // разброс слишком мал
+    // меньше требований — лучше: на сайте это отрицательное число и граница «макс»
+    assert_eq!(one("29(10-30)% reduced Attribute Requirements"), [(-29.0, None, Some(-27.0))]);
+    assert_eq!(one("11(10-30)% reduced Attribute Requirements"), []);
+    // два одинаковых свойства складываются вместе с разбросом: 28+22 из 40..60 — середина
+    assert_eq!(one("+28(20-30)% to Lightning Resistance\n{ Unique Modifier }\n+22(20-30)% to Lightning Resistance"), []);
+    assert_eq!(one("+29(20-30)% to Lightning Resistance\n{ Unique Modifier }\n+29(20-30)% to Lightning Resistance"), [(58.0, Some(56.0), None)]);
+    // случайный суффикс: важно, что он вообще есть, даже со слабым числом
+    let t = ring("+21(20-30)% to Lightning Resistance").replace("Unique Modifier", "Desecrated Suffix Modifier \"X\"");
+    assert_eq!(picked(&unique_plan(&p, &t).1), [(21.0, Some(20.0), None)]);
+}
+
+/// Поддельный trade2 с настоящим отбором: лоты — (щит, сопротивление, цена), сервер применяет «мин» из запроса.
+struct Shelf(Vec<(f32, f32, f32)>, std::cell::RefCell<Vec<String>>);
+impl Http for Shelf {
+    fn send(&self, m: &str, _: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
+        let b = if m == "POST" {
+            self.1.borrow_mut().push(body.unwrap().into());
+            let q: serde_json::Value = serde_json::from_str(body.unwrap()).unwrap();
+            let s = &q["query"]["stats"][0];
+            let f = s["filters"].as_array().unwrap();
+            let need = s["value"]["min"].as_u64().unwrap_or(f.len() as u64) as usize;
+            let mut hit: Vec<usize> = (0..self.0.len()).filter(|i| {
+                let l = self.0[*i];
+                f.iter().filter(|x| {
+                    let v = if x["id"].as_str().unwrap().contains("1671376347") { l.1 } else { l.0 };
+                    v as f64 >= x["value"]["min"].as_f64().unwrap()
+                }).count() >= need
+            }).collect();
+            hit.sort_by(|a, b| self.0[*a].2.total_cmp(&self.0[*b].2));
+            serde_json::json!({"id": "Q", "total": hit.len(), "result": hit.iter().map(|i| i.to_string()).collect::<Vec<_>>()})
+        } else {
+            let ids = path.split("/fetch/").nth(1).unwrap().split('?').next().unwrap();
+            let r: Vec<_> = ids.split(',').map(|i| serde_json::json!({"listing": {"price": {"amount": self.0[i.parse::<usize>().unwrap()].2, "currency": "exalted"}, "account": {"name": i}}, "item": {}})).collect();
+            serde_json::json!({"result": r})
+        };
+        Ok(Resp { status: 200, headers: vec![], body: b.to_string().into_bytes() })
+    }
+}
+fn appraise(lots: &[(f32, f32, f32)], es: u32, res: u32) -> (Estimate, u8, usize) {
+    let p = Pack::load();
+    let (it, pl) = unique_plan(&p, &spark(es, res));
+    let h = Shelf(lots.to_vec(), Default::default());
+    let mut f = Client::default().search(&h, "L", &pl, &it, &Shop::default()).unwrap();
+    f.list.iter_mut().for_each(|l| l.ex = Some(l.amount));
+    let n = h.1.borrow().len();
+    (estimate(&f.list, f.total, f.relaxed).unwrap(), f.relaxed, n)
+}
+
+#[test]
+fn lucky_unique_costs_more() {
+    let mut lots: Vec<(f32, f32, f32)> = (0..12).map(|i| (50.0 + i as f32, 20.0 + (i % 6) as f32, 10.0 + i as f32 * 0.5)).collect();
+    lots.extend((0..6).map(|i| (68.0, 30.0, 100.0 + i as f32 * 5.0)));
+    let (plain, r0, n0) = appraise(&lots, 56, 26);
+    let (lucky, r1, n1) = appraise(&lots, 69, 30);
+    println!("обычный {plain:?}\nудачный {lucky:?}");
+    assert_eq!((r0, n0, r1, n1), (0, 1, 0, 1));
+    assert!(plain.ex < 15.0 && lucky.ex > 100.0);
+}
+
+#[test]
+fn lucky_unique_fallback() {
+    let base: Vec<(f32, f32, f32)> = (0..12).map(|i| (52.0, 22.0, 10.0 + i as f32 * 0.5)).collect();
+    // похожих нет совсем: цена по имени, надёжность низкая
+    let (e, relaxed, n) = appraise(&base, 69, 30);
+    assert_eq!((relaxed, n, e.trust), (2, 3, 1));
+    assert!(e.ex < 15.0);
+    // обоих чисел сразу нет ни у кого, но одно из них есть у четырёх
+    let mut some = base.clone();
+    some.extend([(69.0, 21.0, 50.0), (68.0, 21.0, 55.0), (52.0, 30.0, 60.0), (52.0, 29.0, 65.0)]);
+    let (e, relaxed, _) = appraise(&some, 69, 30);
+    assert_eq!(relaxed, 1);
+    assert!(e.ex >= 50.0);
+    // нашёлся один похожий лот: он важнее дюжины худших, но надёжность низкая
+    let mut one = base.clone();
+    one.push((70.0, 30.0, 90.0));
+    let (e, relaxed, n) = appraise(&one, 69, 30);
+    assert_eq!((e.ex, relaxed, n, e.trust), (90.0, 0, 2, 1));
+}
+
+/// Mageblood: «ячейки оберегов» — свойство базы со своим кодом, а набор наследий случаен.
+#[test]
+fn unique_implicit_and_variants() {
+    let p = Pack::load();
+    let t = samples(EN).into_iter().find(|(n, _)| *n == "Mageblood").unwrap().1;
+    let (it, pl) = unique_plan(&p, t);
+    draw(&pl);
+    let slots = pl.rows.iter().find(|r| r.text.contains("Charm Slots")).unwrap();
+    assert_eq!(slots.target, Target::Stat(vec!["implicit.stat_1416292992".into()]));
+    assert_eq!(slots.luck(), Some(1.0));
+    let on: Vec<&Row> = pl.rows.iter().filter(|r| r.on && matches!(r.target, Target::Stat(_))).collect();
+    assert!(on.len() == 3 && on.iter().all(|r| r.random && r.text.contains("Legacy of")));
+    println!("{}", pl.query(&it, &Shop::default(), 0));
+}
+
+/// После смены лиги очередь изучения не тратит лимиты на прежнюю.
+#[test]
+fn study_drops_old_league() {
+    let h = Fake::new(0);
+    let (mut s, mut c, t) = (Study::default(), Client::default(), Instant::now());
+    s.add("Old", "jewel", 0, false);
+    s.add("Old", "weapon.bow", 0, false);
+    assert!(s.step(&mut c, &h, 0, t).is_some());
+    s.add("New", "weapon.bow", 0, true);
+    s.only("New");
+    assert_eq!(s.len(), 1);
+    assert!(s.step(&mut c, &h, 0, t).is_some());
+    let log = h.log.borrow();
+    assert!(log.len() == 2 && log[0].0.ends_with("/Old") && log[1].0.ends_with("/New"), "{log:?}");
+}
+
+/// Тот же поиск в течение 15 минут берётся из памяти, другой фильтр, лига или возраст — нет.
+#[test]
+fn recent_answers() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    let shop = Shop::default();
+    let (mut r, t) = (Recent::default(), Instant::now());
+    let key = Recent::key("L", &pl, &it, &shop);
+    r.put(key.clone(), t, Client::default().first(&Fake::new(0), "L", &pl, &it, &shop).unwrap());
+    assert_eq!(r.get(&key, t + Duration::from_secs(14 * 60)).unwrap().list.len(), 10);
+    assert!(r.get(&key, t + Duration::from_secs(901)).is_none());
+    assert_ne!(Recent::key("M", &pl, &it, &shop), key);
+    assert_ne!(Recent::key("L", &pl, &it, &Shop { currency: "divine", ..Default::default() }), key);
+    pl.apply(&it, Preset::Exact, 0.1);
+    assert_ne!(Recent::key("L", &pl, &it, &shop), key);
+    for i in 0..70 {
+        r.put(i.to_string(), t, Default::default());
+    }
+    assert!(r.get(&key, t).is_none() && r.get("69", t).is_some());
+}
+
+// ---------------------------------------------------------------- список цен с экрана
+use crate::scan::{self, Names, Word};
+
+/// Слова строки с координатами: по 10 точек на букву, высота 20.
+fn line(text: &str, x: f32, y: f32) -> Vec<Word> {
+    let mut at = x;
+    text.split_whitespace()
+        .map(|s| {
+            let w = s.chars().count() as f32 * 10.0;
+            let r = Word { text: s.into(), x: at, y, w, h: 20.0 };
+            at += w + 8.0;
+            r
+        })
+        .collect()
+}
+
+fn rates() -> Market {
+    Market::from_site(
+        r#"{"league":"L","latest_epoch":5,"items":[
+        {"name":"Divine Orb","price_ex":300,"total_vol_ex":9000000},{"name":"Chaos Orb","price_ex":12,"total_vol_ex":900000},
+        {"name":"Iron Rune","price_ex":20,"total_vol_ex":90000},{"name":"Greater Iron Rune","price_ex":4,"total_vol_ex":90000},
+        {"name":"Perfect Flux","price_ex":7575,"total_vol_ex":900000},{"name":"Verisium","price_ex":0.03,"total_vol_ex":90000},
+        {"name":"Uncut Skill Gem (Level 19)","price_ex":5,"total_vol_ex":9000},{"name":"Uncut Skill Gem (Level 20)","price_ex":90,"total_vol_ex":90000},
+        {"name":"Warding Rune of Courage","price_ex":300,"total_vol_ex":300}]}"#
+            .as_bytes(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn screen_list_is_sorted() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let lines = vec![
+        line("Зх Сфера хаоса", 100.0, 100.0),
+        line("2x Божественная сфера", 100.0, 140.0),
+        line("©® Совершенный расплав", 100.0, 180.0),
+        line("1,250x Веризий", 100.0, 220.0),
+        line("Уровень умения 20: Огненный шар", 100.0, 260.0),
+        line("Warding Rune of Courage", 100.0, 300.0),
+        line("Mageblood", 100.0, 340.0),
+    ];
+    let v = scan::price(&m, &scan::items(&names, &lines, 480.0..520.0));
+    let got: Vec<(&str, u32)> = v.iter().map(|x| (x.found.en.as_str(), x.found.count)).collect();
+    assert_eq!(got, [("Perfect Flux", 1), ("Divine Orb", 2), ("Warding Rune of Courage", 1), ("Verisium", 1250), ("Chaos Orb", 3), ("Mageblood", 1)]);
+    assert!(v[2].thin && !v[0].thin && v[5].each.is_none());
+    // и после записи в файл цена остаётся ценой, а пометка пометкой
+    let c = Market::from_bytes(&m.to_bytes()).unwrap();
+    assert!(c.thin("Warding Rune of Courage") && c.get("Warding Rune of Courage") == Some(300.0));
+}
+
+/// Дешёвая «Большая руна железа» с испорченным первым словом не должна стать дорогой «Руной железа».
+#[test]
+fn screen_never_guesses_a_shorter_name() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let one = |s: &str| scan::items(&names, &[line(s, 0.0, 0.0)], 480.0..520.0).first().map(|f| (f.en.clone(), f.count, f.unsure));
+    assert_eq!(one("Greatcr Iron Rune").unwrap().0, "Greater Iron Rune");
+    assert_eq!(one("Gxxxxxr Iron Rune"), None);
+    // уровень прочитан неверно: лучше ничего, чем цена другого уровня
+    assert_eq!(one("Uncut Skill Gem (Level 2O)"), None);
+    assert_eq!(one("Uncut Skill Gem (Level 19)").unwrap().0, "Uncut Skill Gem (Level 19)");
+    // так количество пишет сама книга
+    assert_eq!(one("Сфера удачи (1)"), Some(("Orb of Chance".into(), 1, false)));
+    assert_eq!(one("Сфера хаоса(12)"), Some(("Chaos Orb".into(), 12, false)));
+    assert_eq!(one("Веризий (1 250)"), Some(("Verisium".into(), 1250, false)));
+    assert_eq!(one("Uncut Skill Gem (Level 20) (2)"), Some(("Uncut Skill Gem (Level 20)".into(), 2, false)));
+    // число без «x» не умножаем, а помечаем
+    assert_eq!(one("7 Chaos Orb"), Some(("Chaos Orb".into(), 1, true)));
+    assert_eq!(one("Chaos Orb x7"), Some(("Chaos Orb".into(), 7, false)));
+    assert_eq!(one("3 x Chaos Orb"), Some(("Chaos Orb".into(), 3, false)));
+}
+
+#[test]
+fn screen_columns_and_wrapping() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    // две подписи в одной строке, далеко друг от друга
+    let mut two = line("Chaos Orb", 0.0, 0.0);
+    two.extend(line("Divine Orb", 400.0, 0.0));
+    // название перенесено на вторую строку
+    let l = vec![two, line("Warding Rune of", 0.0, 100.0), line("Courage", 30.0, 124.0), line("Chaos Orb", 0.0, 300.0)];
+    let v = scan::items(&names, &l, 480.0..520.0);
+    let got: Vec<(&str, u32)> = v.iter().map(|x| (x.en.as_str(), x.seen)).collect();
+    assert_eq!(got, [("Chaos Orb", 2), ("Divine Orb", 1), ("Warding Rune of Courage", 1)]);
+}
+
+/// Каждое название базы находит само себя, а с ошибкой чтения не превращается в чужое.
+#[test]
+fn screen_names_survive_misreading() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let (mut exact, mut all, mut kept, mut wrong) = (0, 0, 0, vec![]);
+    let mut seed = 7u32;
+    let mut rnd = |n: usize| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as usize % n
+    };
+    for (n, e) in p.entries().filter(|e| e.ns == Ns::Item && trade_category(e.category).is_none()).enumerate() {
+        for s in [e.en, e.ru] {
+            let find = |s: &str| scan::items(&names, &[line(s, 0.0, 0.0)], 480.0..520.0).first().map(|f| f.en.clone());
+            exact += (find(s).as_deref() == Some(e.en)) as usize;
+            all += 1;
+            if n % 4 != 0 {
+                continue;
+            }
+            let mut c: Vec<char> = s.chars().collect();
+            let i = rnd(c.len());
+            if !c[i].is_alphabetic() {
+                continue;
+            }
+            c[i] = ['ц', 'l', 'и', 'r'][rnd(4)];
+            let bad: String = c.into_iter().collect();
+            match find(&bad) {
+                Some(f) if f == e.en => kept += 1,
+                Some(f) => wrong.push(format!("{bad} ({}) -> {f}", e.en)),
+                None => {}
+            }
+        }
+    }
+    println!("точно {exact} из {all}, с ошибкой узнано {kept}, перепутано {}: {wrong:#?}", wrong.len());
+    assert!(exact * 100 >= all * 97);
+    assert!(wrong.len() * 200 <= kept);
+}
+
+/// Общая награда видна без цены, заголовок книги — нет; после прокрутки строки складываются без повторов.
+#[test]
+fn book_rows_without_price() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let page = |l: &[Vec<Word>]| scan::items(&names, l, 480.0..520.0);
+    let a = page(&[line("Рунотворческие комбинации", 100.0, 0.0), line("Уникальный шлем", 352.0, 50.0), line("Сфера хаоса (1)", 350.0, 100.0)]);
+    let b = page(&[line("Сфера хаоса (1)", 350.0, 50.0), line("Divine Orb (1)", 360.0, 100.0)]);
+    let v = scan::price(&m, &scan::merge(a, b));
+    let got: Vec<&str> = v.iter().map(|x| x.found.name.as_str()).collect();
+    assert_eq!(got, ["Divine Orb", "Сфера хаоса", "Уникальный шлем"]);
+    assert!(v[2].each.is_none() && v.iter().all(|x| x.found.seen == 1));
+}
+
+/// trade2, который считает запросы, может отвечать 429 и находить лоты не с первого раза.
+struct Strict { log: std::cell::RefCell<Vec<String>>, wait: std::cell::Cell<Option<u64>>, only: &'static str, empty: std::cell::Cell<usize> }
+impl Strict {
+    fn new() -> Self { Strict { log: Default::default(), wait: Default::default(), only: "", empty: Default::default() } }
+    fn sent(&self) -> usize { self.log.borrow().len() }
+}
+impl Http for Strict {
+    fn send(&self, m: &str, _: &str, path: &str, _: Option<&str>) -> Result<Resp, String> {
+        self.log.borrow_mut().push(format!("{m} {path}"));
+        if let Some(s) = self.wait.get().filter(|_| m.starts_with(self.only)) {
+            return Ok(Resp { status: 429, headers: vec![("Retry-After".into(), s.to_string())], body: vec![] });
+        }
+        let ids: Vec<String> = if self.empty.get() > 0 { vec![] } else { (0..50).map(|i| i.to_string()).collect() };
+        let b = if m == "POST" {
+            self.empty.set(self.empty.get().saturating_sub(1));
+            serde_json::json!({"id": "Q", "total": ids.len(), "result": ids}).to_string()
+        } else {
+            serde_json::from_str::<serde_json::Value>(SWORDS).unwrap()["exact"].to_string()
+        };
+        Ok(Resp { status: 200, headers: vec![], body: b.into_bytes() })
+    }
+}
+
+/// После лимита запросов нет ни во время отсчёта, ни после него, пока игрок не нажмёт кнопку.
+#[test]
+fn limit_waits_for_the_click() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let mut pl = plan(&p, &it, 0.1, None);
+    let shop = Shop::default();
+    let (h, mut d) = (Strict::new(), Desk::default());
+    let mut early = 0;
+    let first = d.search(&h, "L", &pl, &it, &shop, false, &mut |f| early += f.list.len()).unwrap();
+    assert_eq!((early, first.list.len(), h.sent()), (10, 20, 3));
+    let saved = pl.clone();
+
+    // другой предмет, сервер отвечает 429 и велит ждать 2 с
+    pl.apply(&it, Preset::Exact, 0.1);
+    h.wait.set(Some(2));
+    let t = Instant::now();
+    let Err(Trouble::Limit(until)) = d.search(&h, "L", &pl, &it, &shop, false, &mut |_| ()) else { panic!() };
+    let wait = until.duration_since(t).as_secs_f32();
+    assert!((1.9..2.5).contains(&wait), "время берём из ответа сервера: {wait}");
+    h.wait.set(None);
+    let n = h.sent();
+    assert!(d.held());
+    // во время отсчёта не помогает и кнопка, сохранённая цена видна
+    for again in [false, true] {
+        assert_eq!(d.search(&h, "L", &pl, &it, &shop, again, &mut |_| ()).err(), Some(Trouble::Limit(until)));
+    }
+    assert_eq!(d.search(&h, "L", &saved, &it, &shop, false, &mut |_| ()).unwrap().at, first.at);
+    assert!(d.more(&h, first).is_err());
+    // время вышло, но кнопку не нажимали
+    std::thread::sleep(until.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+    assert!(matches!(d.search(&h, "L", &pl, &it, &shop, false, &mut |_| ()), Err(Trouble::Limit(_))));
+    assert_eq!(h.sent(), n);
+    // клик снимает паузу, следующий поиск идёт сам
+    assert!(d.search(&h, "L", &pl, &it, &shop, true, &mut |_| ()).is_ok() && !d.held());
+    pl.apply(&it, Preset::Craft, 0.1);
+    assert!(d.search(&h, "L", &pl, &it, &shop, false, &mut |_| ()).is_ok());
+}
+
+/// Тот же предмет не тратит запрос, другая лига не получает чужую цену.
+#[test]
+fn same_item_is_free() {
+    let p = Pack::load();
+    let shop = Shop::default();
+    let (h, mut d) = (Strict::new(), Desk::default());
+    let mut go = |league: &str, again: bool| {
+        // предмет каждый раз разбирается заново, как при новом Alt+E
+        let it = parse(&p, SWORD).unwrap();
+        d.search(&h, league, &plan(&p, &it, 0.1, None), &it, &shop, again, &mut |_| ()).unwrap();
+        h.sent()
+    };
+    assert_eq!([go("A", false), go("A", false), go("B", false), go("A", false), go("B", false)], [3, 3, 6, 6, 6]);
+    assert!(h.log.borrow()[3].ends_with("/B"));
+    assert_eq!(go("A", true), 9);
+}
+
+/// Поиск, оборванный лимитом, продолжается с того же места: сделанные запросы не повторяются.
+#[test]
+fn cut_search_goes_on() {
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let (pl, shop) = (plan(&p, &it, 0.1, None), Shop::default());
+    // лоты не отдали
+    let (h, mut c) = (Strict { only: "GET", ..Strict::new() }, Client::default());
+    h.wait.set(Some(0));
+    assert!(c.first(&h, "L", &pl, &it, &shop).is_err() && c.limited.is_some());
+    h.wait.set(None);
+    assert_eq!(c.first(&h, "L", &pl, &it, &shop).unwrap().list.len(), 10);
+    assert_eq!(h.log.borrow().iter().map(|l| &l[..4]).collect::<Vec<_>>(), ["POST", "GET ", "GET "]);
+    // точных лотов нет, а на мягкий поиск лимита не хватило: свой счётчик, без обращения к серверу
+    let (h, mut c) = (Strict::new(), Client::default());
+    c.first(&h, "L", &pl, &it, &shop).unwrap();
+    for _ in 0..3 {
+        c.find(&h, "L", "{}").unwrap();
+    }
+    h.empty.set(1);
+    let n = h.sent();
+    assert!(c.first(&h, "L", &pl, &it, &shop).is_err());
+    assert!(c.limited.is_some_and(|t| t > Instant::now() + Duration::from_secs(8)));
+    assert_eq!(h.sent(), n + 1);
+}
+
+mod updating {
+    use crate::update::*;
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    fn src() -> Source {
+        Source::github("https://github.com/someone/WraeScope").unwrap()
+    }
+
+    fn body(tag: &str, url: &str, digest: &str) -> Vec<u8> {
+        serde_json::json!({"tag_name": tag, "draft": false, "prerelease": false, "assets": [
+            {"name": "notes.txt", "size": 1, "browser_download_url": "x"},
+            {"name": ASSET, "size": 5, "digest": digest, "browser_download_url": url}]}).to_string().into_bytes()
+    }
+
+    #[test]
+    fn release_is_read_strictly() {
+        let (url, sum) = ("https://github.com/someone/WraeScope/releases/download/v0.10.0/WraeScope.exe", format!("sha256:{}", "ab".repeat(32)));
+        let r = newer(&src(), &body("v0.10.0", url, &sum), [0, 9, 9]).unwrap().unwrap();
+        assert_eq!((r.version, r.size, r.sha), ([0, 10, 0], 5, [0xab; 32]));
+        assert_eq!(newer(&src(), &body("v0.10.0", url, &sum), [0, 10, 0]), Ok(None));
+        assert_eq!(newer(&src(), &body("v0.9.0", url, &sum), [0, 10, 0]), Ok(None));
+        assert!(newer(&src(), &body("v0.10.0", "https://github.com/other/WraeScope/releases/download/a/WraeScope.exe", &sum), [0, 1, 0]).is_err());
+        assert!(newer(&src(), &body("v0.10.0", url, "md5:12"), [0, 1, 0]).is_err());
+        assert!(newer(&src(), &body("v0.10.0", url, &format!("sha256:{}", "я".repeat(32))), [0, 1, 0]).is_err());
+        assert!(newer(&src(), &body("свежая", url, &sum), [0, 1, 0]).is_err());
+        assert!(newer(&src(), b"<html>", [0, 1, 0]).is_err());
+        assert!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [0, 1, 0]).is_err());
+        for bad in ["", "http://github.com/a/b", "https://github.com/a", "https://github.com/a/b/c", "https://evil.com/a/b"] {
+            assert!(Source::github(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn exe_resource_has_the_same_version() {
+        let rc = include_str!("../assets/app.rc");
+        assert!(rc.contains(&format!("\"{VERSION}\"")) && rc.matches(&format!("{},0\n", VERSION.replace('.', ","))).count() == 2);
+    }
+
+    fn dir(n: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wraescope-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn old_data_moves_to_the_new_name() {
+        let d = dir("home");
+        std::fs::create_dir_all(d.join("PoE2Overlay/icons")).unwrap();
+        std::fs::write(d.join("PoE2Overlay/settings.ini"), "hotkey = F4").unwrap();
+        std::fs::write(d.join("PoE2Overlay/icons/a.png"), "x").unwrap();
+        std::fs::create_dir_all(d.join("WraeScope.part/junk")).unwrap(); // прерванный перенос
+        let h = home(&d);
+        assert_eq!(h, d.join("WraeScope"));
+        assert_eq!(std::fs::read_to_string(h.join("settings.ini")).unwrap(), "hotkey = F4");
+        assert!(h.join("icons/a.png").exists() && !h.join("junk").exists());
+        assert!(d.join("PoE2Overlay/settings.ini").exists());
+        std::fs::write(h.join("settings.ini"), "новое").unwrap();
+        assert_eq!(std::fs::read_to_string(home(&d).join("settings.ini")).unwrap(), "новое");
+        // новая папка не создаётся: на её месте файл
+        let e = dir("home2");
+        std::fs::create_dir_all(e.join("PoE2Overlay")).unwrap();
+        std::fs::write(e.join("WraeScope"), "").unwrap();
+        assert_eq!(home(&e), e.join("PoE2Overlay"));
+        let _ = (std::fs::remove_dir_all(d), std::fs::remove_dir_all(e));
+    }
+
+    /// Вместо exe подставные скрипты: хороший, упавший, чужая версия, зависший, не программа.
+    #[cfg(unix)]
+    #[test]
+    fn failed_update_keeps_the_old_program() {
+        let d = dir("swap");
+        let exe = d.join("WraeScope.exe");
+        let files = || std::fs::read_dir(&d).unwrap().count();
+        let try_it = |new: &str, spoil: bool| {
+            std::fs::write(&exe, "старая").unwrap();
+            let mut r = Release { version: [0, 5, 0], url: String::new(), size: new.len() as u64, sha: Sha256::digest(new).into() };
+            if spoil {
+                r.sha[0] ^= 1;
+            }
+            install_in(&exe, new.as_bytes(), &r, std::time::Duration::from_secs(1))
+        };
+        for (new, spoil, why) in [
+            ("#!/bin/sh\necho ready 0.5.0\ncat\n", true, "сумма"),
+            ("#!/bin/sh\nexit 3\n", false, "закрылась"),
+            ("#!/bin/sh\necho ready 0.4.0\ncat\n", false, "версия 0.4.0"),
+            ("#!/bin/sh\nexec sleep 30\n", false, "не ответила"),
+            ("мусор", false, ""),
+        ] {
+            let e = try_it(new, spoil).err().unwrap();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "старая");
+            assert_eq!(files(), 1);
+        }
+        let good = "#!/bin/sh\necho ready 0.5.0\ncat\n";
+        assert!(try_it(good, false).is_ok());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
+        clean(&exe);
+        assert_eq!(files(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

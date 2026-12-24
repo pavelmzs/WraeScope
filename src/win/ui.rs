@@ -1,0 +1,910 @@
+//! Панель повторяет сам предмет: строки идут в том же порядке, что в игре.
+//! Выбранная для поиска строка подсвечена, слева тир, справа оценка и поля «мин» и «макс».
+//! Каждый кадр рисуется заново из состояния.
+
+use super::coin;
+use super::paint::*;
+use crate::eval::{num, Plan, Preset, Row, Sect, Shop, Target};
+use crate::pack::Pack;
+use crate::parse::{translate, Item, Kind, Rarity};
+use crate::price::{estimate, money, pretty, Estimate, Listing, Market};
+use crate::trade::Found;
+use std::time::Instant;
+
+/// Ширина колонки предмета и всей панели вместе с полями.
+const MAIN: f32 = 404.0;
+const WIDE: f32 = 546.0;
+/// Поле вокруг панели под тень.
+pub const MARGIN: f32 = 12.0;
+
+const BG: Color = Color(0x14161A, 0.975);
+const CARD: Color = Color(0x1E2128, 1.0);
+const CARD_HOT: Color = Color(0x292D37, 1.0);
+const LINE: Color = Color(0x343A46, 1.0);
+const TEXT: Color = Color(0xEDE9DF, 1.0);
+const DIM: Color = Color(0x989DA9, 1.0);
+const FAINT: Color = Color(0x656B78, 1.0);
+const GOLD: Color = Color(0xE0AE4F, 1.0);
+const GOOD: Color = Color(0x86C28B, 1.0);
+const BAD: Color = Color(0xE08A74, 1.0);
+/// Свойства предмета, руны, префиксы и суффиксы.
+const MOD: Color = Color(0xAFB9EC, 1.0);
+const RUNE: Color = Color(0x93C8C0, 1.0);
+const PREFIX: Color = Color(0xE39A86, 1.0);
+const SUFFIX: Color = Color(0x86B4E6, 1.0);
+
+const fn font(size: f32, bold: bool) -> Font {
+    Font { size, bold }
+}
+const F_ROW: Font = font(13.0, false);
+const F_BOLD: Font = font(13.0, true);
+const F_SMALL: Font = font(11.5, false);
+const F_LABEL: Font = font(11.5, true);
+const F_TINY: Font = font(10.0, false);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    None,
+    Drag,
+    Close,
+    Pin,
+    /// Меню лиг.
+    League,
+    /// Общее меню (то же, что у значка в трее).
+    Gear,
+    Row(usize),
+    Min(usize),
+    Max(usize),
+    Preset(Preset),
+    Refresh,
+    /// Список: 0 — валюта цены, 1 — кто продаёт, 2 — когда выставлено.
+    Pick(u8),
+    /// Раскрыть лот.
+    Lot(usize),
+    Hidden,
+    Web,
+    More,
+    /// Поставить новую версию программы.
+    Update,
+}
+
+#[derive(Clone, Debug)]
+pub enum State {
+    Idle,
+    Busy,
+    Done(Found, Option<Estimate>),
+    /// Биржевой товар: цена за штуку в ex.
+    Exchange(f32),
+    Fail(String),
+    /// Упёрлись в лимит trade2; сколько ждать, лежит в `Panel::limit`.
+    Limit,
+}
+
+/// Полоса о новой версии программы под заголовком.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fresh {
+    None,
+    Ready(crate::update::Version),
+    Busy,
+    Failed,
+}
+
+pub struct Panel {
+    pub fresh: Fresh,
+    pub item: Option<Item>,
+    pub plan: Option<Plan>,
+    pub state: State,
+    /// Прошлые лоты: остаются на экране, пока идёт новый поиск.
+    pub old: Option<Found>,
+    pub gen: u32,
+    /// Фильтры изменены, новый поиск вот-вот начнётся.
+    pub dirty: bool,
+    /// Игрок сам менял фильтры у этого предмета.
+    pub touched: bool,
+    pub pinned: bool,
+    pub shop: Shop,
+    pub show_hidden: bool,
+    /// Какой лот раскрыт.
+    pub open: Option<usize>,
+    pub league: String,
+    /// Откуда взята важность аффиксов.
+    pub note: String,
+    /// Лимит trade2: раньше искать нельзя, позже — только по кнопке. Живёт дольше предмета.
+    pub limit: Option<Instant>,
+    /// Сколько секунд идёт поиск.
+    pub waited: u64,
+    pub scroll: f32,
+    pub max_scroll: f32,
+    /// Строка, это максимум?, набранный текст.
+    pub edit: Option<(usize, bool, String)>,
+    pub hover: (f32, f32),
+    pub hits: Vec<(Rect, Act)>,
+    pub height: f32,
+    pub message: Option<String>,
+    /// Список предметов с экрана вместо одного предмета.
+    pub scan: Option<Vec<crate::scan::Priced>>,
+    pub now: u64,
+}
+
+impl Panel {
+    pub fn new() -> Self {
+        Panel {
+            fresh: Fresh::None,
+            item: None,
+            plan: None,
+            state: State::Idle,
+            old: None,
+            gen: 0,
+            dirty: false,
+            touched: false,
+            pinned: false,
+            shop: Shop::default(),
+            show_hidden: false,
+            open: None,
+            league: String::new(),
+            note: String::new(),
+            limit: None,
+            waited: 0,
+            scroll: 0.0,
+            max_scroll: 0.0,
+            edit: None,
+            hover: (-1.0, -1.0),
+            hits: vec![],
+            height: 200.0,
+            message: None,
+            scan: None,
+            now: 0,
+        }
+    }
+
+    /// Валюте и другим простым вещам колонка полей не нужна.
+    pub fn width(&self) -> f32 {
+        let fields = self.plan.as_ref().is_some_and(|p| p.rows.iter().any(|r| r.value.is_some() || r.is_mod()));
+        if fields { WIDE } else { MAIN }
+    }
+
+    pub fn at(&self, x: f32, y: f32) -> Act {
+        self.hits.iter().rev().find(|h| h.0.has(x, y)).map_or(Act::None, |h| h.1)
+    }
+
+    /// Сколько секунд ещё держится лимит.
+    pub fn wait(&self) -> u64 {
+        self.limit.map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64)
+    }
+
+    pub fn done(&mut self, f: Found) {
+        let e = estimate(&f.list, f.total, f.relaxed);
+        self.old = None;
+        self.state = State::Done(f, e);
+    }
+
+    fn hot(&self, r: Rect) -> bool {
+        r.has(self.hover.0, self.hover.1)
+    }
+
+    fn hit(&mut self, r: Rect, a: Act) -> bool {
+        self.hits.push((r, a));
+        self.hot(r)
+    }
+
+    /// Рисует панель и возвращает высоту, которая нужна содержимому.
+    pub fn draw(&mut self, c: &mut Canvas, market: &Market, pack: &Pack, view_h: f32) -> f32 {
+        self.hits.clear();
+        let x0 = MARGIN;
+        let width = self.width();
+        let full = Rect::new(x0, MARGIN, width, view_h - 2.0 * MARGIN);
+        c.backdrop(full, |c| {
+            c.shadow(full, 10.0, MARGIN - 1.0, 0.5);
+            c.fill(full, 10.0, BG);
+        });
+        let ru = self.item.as_ref().map_or(true, |i| i.russian);
+        let t = |r: &'static str, e: &'static str| if ru { r } else { e };
+        let mut y = MARGIN;
+
+        // ---------------------------------------------------------- полоса окна
+        let bar = Rect::new(x0, y, width, 30.0);
+        self.hits.push((bar, Act::Drag));
+        c.text("WraeScope", F_SMALL, Rect::new(x0 + 14.0, y, 90.0, 30.0), Align::Left, false, FAINT);
+        let league = if self.league.is_empty() { t("лига не выбрана", "no league").to_string() } else { self.league.clone() };
+        let lw = c.measure(&league, F_SMALL, 260.0, false).0;
+        let lr = Rect::new(x0 + 100.0, y + 3.0, lw + 14.0, 24.0);
+        let hot = self.hit(lr, Act::League);
+        c.text(&league, F_SMALL, lr, Align::Center, false, if hot { GOLD } else { DIM });
+        c.line((lr.x + 7.0, lr.y + 20.0), (lr.x + 7.0 + lw, lr.y + 20.0), 1.0, if hot { GOLD } else { LINE });
+        for (i, a) in [Act::Close, Act::Pin, Act::Gear].into_iter().enumerate() {
+            let r = Rect::new(x0 + width - 32.0 - i as f32 * 28.0, y + 2.0, 26.0, 26.0);
+            let hot = self.hit(r, a);
+            if hot || (a == Act::Pin && self.pinned) {
+                c.fill(r, 5.0, CARD_HOT);
+            }
+            let (cx, cy) = (r.x + 13.0, r.y + 13.0);
+            let ink = if hot { TEXT } else { DIM };
+            match a {
+                Act::Close => {
+                    c.line((cx - 4.0, cy - 4.0), (cx + 4.0, cy + 4.0), 1.4, ink);
+                    c.line((cx + 4.0, cy - 4.0), (cx - 4.0, cy + 4.0), 1.4, ink);
+                }
+                Act::Pin => {
+                    let ink = if self.pinned { GOLD } else { ink };
+                    c.dot(cx, cy - 2.5, 3.8, ink);
+                    c.line((cx, cy + 1.0), (cx, cy + 6.5), 1.4, ink);
+                }
+                _ => {
+                    for (dy, k) in [(-4.0, 2.0), (0.0, -2.0), (4.0, 1.0)] {
+                        c.line((cx - 5.5, cy + dy), (cx + 5.5, cy + dy), 1.2, ink);
+                        c.dot(cx + k, cy + dy, 1.9, ink);
+                    }
+                }
+            }
+        }
+        y += 30.0;
+
+        // ---------------------------------------------------------- новая версия программы
+        if self.fresh != Fresh::None {
+            let r = Rect::new(x0 + 10.0, y, width - 20.0, 26.0);
+            let hot = self.fresh != Fresh::Busy && self.hit(r, Act::Update);
+            c.fill(r, 7.0, Color(0xE0AE4F, if hot { 0.34 } else { 0.2 }));
+            let s = match self.fresh {
+                Fresh::Ready(v) => format!("{} {}", t("Обновить WraeScope до", "Update WraeScope to"), crate::update::show(v)),
+                Fresh::Busy => t("Обновляю, программа перезапустится сама…", "Updating, the program will restart itself…").into(),
+                _ => t("Обновить не удалось. Повторить", "Update failed. Retry").to_string(),
+            };
+            c.text(&s, F_BOLD, r, Align::Center, false, TEXT);
+            y += 26.0 + 6.0;
+        }
+
+        // ---------------------------------------------------------- название: база крупно, щелчок включает её в поиск
+        let plate = Rect::new(x0 + 10.0, y, width - 20.0, 36.0);
+        c.fill(plate, 7.0, CARD);
+        let (name, tint) = match &self.item {
+            Some(i) if i.rarity == Rarity::Unique && i.name != i.base => (format!("{}  ·  {}", i.name, i.base), rarity_color(i)),
+            Some(i) => (i.base.clone(), rarity_color(i)),
+            None if self.scan.is_some() => (t("Награды экспедиции", "Expedition rewards").to_string(), TEXT),
+            None => (t("Предмет не прочитан", "Item not read").to_string(), TEXT),
+        };
+        let base = self.plan.as_ref().and_then(|p| p.rows.iter().position(|r| r.target == Target::Base).map(|i| (i, p.rows[i].on, p.category.is_some())));
+        let f_name = font(17.0, true);
+        let nw = c.measure(&name, f_name, plate.w - 20.0, false).0.min(plate.w - 20.0);
+        if let Some((i, on, choose)) = base {
+            let hot = choose && self.hit(plate, Act::Row(i));
+            if on {
+                c.fill(Rect::new(plate.x + (plate.w - nw) / 2.0 - 8.0, plate.y + 5.0, nw + 16.0, 26.0), 5.0, Color(0xE0AE4F, 0.2));
+            } else if hot {
+                c.fill(plate, 7.0, CARD_HOT);
+            }
+        }
+        c.text(&name, f_name, plate, Align::Center, false, tint);
+        y += 36.0 + 6.0;
+
+        // ---------------------------------------------------------- всё остальное прокручивается
+        let bottom = MARGIN + full.h - 8.0;
+        let body = Rect::new(x0, y, width, (bottom - y).max(0.0));
+        c.clip(body);
+        let from = self.hits.len();
+        let top = y - self.scroll;
+        let mut y = top;
+        if let Some(m) = self.message.clone() {
+            let h = c.measure(&m, F_ROW, width - 40.0, true).1;
+            c.text(&m, F_ROW, Rect::new(x0 + 20.0, y + 6.0, width - 40.0, h), Align::Center, true, DIM);
+            y += h + 16.0;
+        }
+        if let Some(list) = self.scan.clone().filter(|l| !l.is_empty()) {
+            y = scan_rows(c, &list, market, x0, y, width);
+        }
+        if let Some(plan) = self.plan.clone() {
+            y = self.item_rows(c, &plan, x0, y, ru);
+            if plan.category.is_some() && plan.rows.iter().any(|r| r.is_mod() || r.sect == Sect::Props) {
+                y = self.presets(c, &plan, x0, y, ru);
+            }
+        }
+        if self.item.is_some() {
+            let r = Rect::new(x0 + 10.0, y, width - 20.0, 78.0);
+            c.fill(r, 8.0, CARD);
+            self.price(c, r, market, ru);
+            y += r.h + 8.0;
+            if self.plan.as_ref().is_some_and(|p| p.searchable()) {
+                y = self.market_bar(c, x0, y, width, ru);
+                let (found, e, fresh) = match (&self.state, &self.old) {
+                    (State::Done(f, e), _) => (Some(f.clone()), *e, true),
+                    (State::Busy | State::Limit, Some(f)) => (Some(f.clone()), None, false),
+                    _ => (None, None, true),
+                };
+                if let Some(f) = found {
+                    y = self.table(c, pack, &f, e, x0, y, width, ru, fresh);
+                }
+            }
+        }
+        let content = y - top;
+        c.unclip();
+        // прокрученное под шапку не должно ловить нажатия
+        for h in &mut self.hits[from..] {
+            let (a, b) = (h.0.y.max(body.y), (h.0.y + h.0.h).min(body.y + body.h));
+            h.0.y = a;
+            h.0.h = (b - a).max(0.0);
+        }
+        self.max_scroll = (content - body.h).max(0.0);
+        if self.max_scroll > 1.0 {
+            let th = (body.h * body.h / content).max(28.0);
+            let ty = body.y + (body.h - th) * (self.scroll / self.max_scroll).min(1.0);
+            c.fill(Rect::new(x0 + width - 6.0, ty, 3.0, th), 1.5, Color(0x4A505E, 1.0));
+        }
+        c.stroke(full, 10.0, 1.0, LINE);
+        content + body.y + 8.0 + MARGIN
+    }
+
+    // ------------------------------------------------------------------ предмет
+    fn item_rows(&mut self, c: &mut Canvas, plan: &Plan, x0: f32, mut y: f32, ru: bool) -> f32 {
+        let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+        // какие части предмета отделены чертой
+        let group = |s: Sect| match s {
+            Sect::Base | Sect::Info => 0,
+            Sect::Sockets => 1,
+            Sect::Props => 2,
+            Sect::Rune => 3,
+            Sect::Skill => 4,
+            Sect::Implicit => 5,
+            Sect::Prefix | Sect::Suffix | Sect::Other => 6,
+            Sect::Total => 7,
+            Sect::State => 8,
+        };
+        let mut last: Option<Sect> = None;
+        let mut heads = false;
+        for (i, r) in plan.rows.iter().enumerate() {
+            if r.target == Target::Base || r.hidden {
+                continue;
+            }
+            if let Some(l) = last {
+                if group(l) != group(r.sect) {
+                    y += 4.0;
+                    let m = x0 + MAIN / 2.0;
+                    c.line((m - 70.0, y), (m + 70.0, y), 1.0, Color(0xE0AE4F, 0.28));
+                    y += 4.0;
+                } else if l != r.sect {
+                    y += 4.0; // граница между префиксами и суффиксами
+                }
+            }
+            if !heads && matches!(r.sect, Sect::Props | Sect::Prefix | Sect::Suffix | Sect::Other) {
+                heads = true;
+                c.text(t("тир", "tier"), F_TINY, Rect::new(x0 + 8.0, y - 13.0, 34.0, 14.0), Align::Center, false, FAINT);
+                c.text(t("оценка", "score"), F_TINY, Rect::new(x0 + MAIN - 48.0, y - 13.0, 42.0, 14.0), Align::Center, false, FAINT);
+            }
+            last = Some(r.sect);
+            y = self.row(c, r, i, x0, y, ru);
+        }
+        let unknown: Vec<&Row> = plan.rows.iter().filter(|r| r.hidden).collect();
+        if !unknown.is_empty() {
+            let r = Rect::new(x0 + 60.0, y + 2.0, MAIN - 120.0, 20.0);
+            let hot = self.hit(r, Act::Hidden);
+            let s = if self.show_hidden { t("Свернуть", "Collapse").into() } else { format!("{} {}", t("Показать нераспознанные:", "Show unrecognised:"), unknown.len()) };
+            c.text(&s, F_SMALL, r, Align::Center, false, if hot { TEXT } else { FAINT });
+            y += 22.0;
+            if self.show_hidden {
+                for r in unknown {
+                    let h = c.measure(&r.text, F_ROW, MAIN - 100.0, true).1 + 4.0;
+                    c.text(&r.text, F_ROW, Rect::new(x0 + 50.0, y, MAIN - 100.0, h), Align::Center, true, FAINT);
+                    y += h;
+                }
+            }
+        }
+        let sum = plan.rows.iter().any(|r| r.merged);
+        let note = match (sum, self.note.is_empty()) {
+            (true, false) => format!("{}  ·  {}", t("∑ уже учтено в сумме", "∑ already in totals"), self.note),
+            (true, true) => t("∑ уже учтено в сумме", "∑ already in totals").to_string(),
+            _ => self.note.clone(),
+        };
+        if !note.is_empty() {
+            c.text(&note, F_TINY, Rect::new(x0 + 8.0, y + 3.0, MAIN - 16.0, 14.0), Align::Center, false, FAINT);
+            y += 17.0;
+        }
+        y + 4.0
+    }
+
+    fn row(&mut self, c: &mut Canvas, r: &Row, i: usize, x0: f32, y: f32, ru: bool) -> f32 {
+        let known = r.target != Target::Unknown;
+        let (tx, tw) = (x0 + 44.0, MAIN - 94.0);
+        let line = if r.val.is_empty() { r.text.clone() } else { format!("{} {}", r.text, r.val) };
+        let (mw, mh) = c.measure(&line, F_ROW, tw, true);
+        let h = (mh + 4.0).max(21.0);
+        let area = Rect::new(x0 + 6.0, y, MAIN - 12.0, h);
+        let hot = known && self.hit(area, Act::Row(i));
+        // выбранная строка подсвечена ровно по тексту
+        let w = mw.min(tw) + 14.0;
+        let mark = Rect::new(tx + (tw - w) / 2.0, y + 0.5, w, h - 1.0);
+        if r.on {
+            c.fill(mark, 4.0, Color(0xE0AE4F, if hot { 0.32 } else { 0.22 }));
+        } else if hot {
+            c.fill(mark, 4.0, Color(0xFFFFFF, 0.07));
+        }
+        let own = match r.sect {
+            Sect::Rune => RUNE,
+            Sect::Info | Sect::Sockets | Sect::Props | Sect::Total | Sect::State => DIM,
+            _ => MOD,
+        };
+        let ink = if r.on { TEXT } else if r.merged { Color(own.0, 0.55) } else { Color(own.0, 0.85) };
+        if r.val.is_empty() {
+            c.text(&r.text, F_ROW, Rect::new(tx, y, tw, h), Align::Center, true, ink);
+        } else {
+            let a = c.measure(&r.text, F_ROW, tw, false).0 + 4.0;
+            let b = c.measure(&r.val, F_BOLD, tw, false).0;
+            let sx = tx + (tw - a - b) / 2.0;
+            c.text(&r.text, F_ROW, Rect::new(sx, y, a + 2.0, h), Align::Left, false, ink);
+            c.text(&r.val, F_BOLD, Rect::new(sx + a, y, b + 4.0, h), Align::Left, false, if r.on { TEXT } else { Color(TEXT.0, 0.82) });
+        }
+
+        // тир: P — префикс, S — суффикс
+        let left = Rect::new(x0 + 8.0, y, 34.0, h);
+        if let Some((tier, _)) = r.tier {
+            let (p, col) = match r.suffix {
+                Some(false) => ("P", PREFIX),
+                Some(true) => ("S", SUFFIX),
+                None => ("T", DIM),
+            };
+            c.text(&format!("{p}{tier}"), F_BOLD, left, Align::Center, false, Color(col.0, if tier <= 3 { 1.0 } else { 0.6 }));
+        } else if r.sect == Sect::Rune {
+            c.text(if ru { "руна" } else { "rune" }, F_TINY, left, Align::Center, false, FAINT);
+        } else if r.kind == Kind::Enchant {
+            c.text(if ru { "чары" } else { "ench" }, F_TINY, left, Align::Center, false, FAINT);
+        }
+        // оценка по рынку: 0–10
+        let right = Rect::new(x0 + MAIN - 46.0, y, 38.0, h);
+        if r.merged {
+            c.text("∑", F_SMALL, right, Align::Center, false, FAINT);
+        } else if r.score >= 0.0 {
+            let v = r.score / 10.0;
+            let col = if v >= 7.5 { GOLD } else if v >= 5.0 { Color(0xD3C7A8, 1.0) } else { FAINT };
+            c.text(&format!("{v:.1}").replace('.', ","), F_SMALL, right, Align::Center, false, col);
+        }
+
+        // поля «мин» и «макс» напротив строки
+        if r.value.is_some() {
+            for (is_max, x, v) in [(false, x0 + MAIN + 6.0, r.min), (true, x0 + MAIN + 70.0, r.max)] {
+                let b = Rect::new(x, y + (h - 19.0) / 2.0, 60.0, 19.0);
+                let hot = self.hit(b, if is_max { Act::Max(i) } else { Act::Min(i) });
+                let typing = self.edit.as_ref().filter(|e| e.0 == i && e.1 == is_max).map(|e| e.2.clone());
+                c.fill(b, 4.0, if typing.is_some() { Color(0x0C0D10, 1.0) } else { CARD });
+                c.stroke(b, 4.0, 1.0, if typing.is_some() { GOLD } else if hot { FAINT } else if r.on && v.is_some() { Color(0xE0AE4F, 0.45) } else { Color(LINE.0, 0.7) });
+                let (s, col) = match (typing, v) {
+                    (Some(e), _) => (format!("{e}|"), TEXT),
+                    (None, Some(v)) => (num(v).replace('.', if ru { "," } else { "." }), if r.on { TEXT } else { FAINT }),
+                    (None, None) => (if is_max { if ru { "макс" } else { "max" } } else if ru { "мин" } else { "min" }.to_string(), Color(FAINT.0, 0.6)),
+                };
+                c.text(&s, F_SMALL, b, Align::Center, false, col);
+            }
+        }
+        y + h
+    }
+
+    fn presets(&mut self, c: &mut Canvas, plan: &Plan, x0: f32, y: f32, ru: bool) -> f32 {
+        let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+        let list = [
+            (Preset::Quick, t("Быстрая цена", "Quick price")),
+            (Preset::Craft, t("База для крафта", "Crafting base")),
+            (Preset::Exact, t("Точное совпадение", "Exact match")),
+            (Preset::Wide, t("Расширенный (−20%)", "Wider (−20%)")),
+        ];
+        for (n, (p, s)) in list.into_iter().enumerate() {
+            let r = Rect::new(x0 + 14.0 + (n % 2) as f32 * (MAIN - 28.0) / 2.0, y + (n / 2) as f32 * 23.0, (MAIN - 28.0) / 2.0, 22.0);
+            let hot = self.hit(r, Act::Preset(p));
+            let on = plan.preset == p && !self.touched;
+            let (cx, cy) = (r.x + 16.0, r.y + 11.0);
+            c.dot(cx, cy, 6.0, if on { GOLD } else if hot { DIM } else { FAINT });
+            c.dot(cx, cy, 4.8, Color(BG.0, 1.0));
+            if on {
+                c.dot(cx, cy, 2.8, GOLD);
+            }
+            c.text(s, F_ROW, Rect::new(r.x + 30.0, r.y, r.w - 30.0, r.h), Align::Left, false, if on || hot { TEXT } else { DIM });
+        }
+        y + 46.0 + 8.0
+    }
+
+    // ------------------------------------------------------------------ цена
+    fn price(&mut self, c: &mut Canvas, r: Rect, m: &Market, ru: bool) {
+        let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+        let line = |c: &mut Canvas, dy: f32, h: f32, s: &str, f: Font, col: Color| c.text(s, f, Rect::new(r.x + 14.0, r.y + dy, r.w - 28.0, h), Align::Center, true, col);
+        match self.state.clone() {
+            State::Busy => {
+                line(c, 14.0, 26.0, t("Ищу похожие вещи…", "Looking for similar items…"), font(16.0, true), TEXT);
+                let s = if self.waited >= 4 { format!("{} {} {}", t("trade2 отвечает медленно:", "trade2 is slow:"), self.waited, t("с", "s")) } else { t("Обычно пара секунд", "Usually a couple of seconds").into() };
+                line(c, 42.0, 20.0, &s, F_SMALL, DIM);
+            }
+            State::Limit => {
+                let left = self.wait();
+                line(c, 10.0, 26.0, if left > 0 { t("Лимит запросов trade2", "trade2 request limit") } else { t("Лимит прошёл", "Limit is over") }, font(16.0, true), TEXT);
+                let s = if left > 0 {
+                    format!("{} {}{}", t("Искать можно через", "Search again in"), mmss(left), t(", потом нажми «Искать»", ", then press Search"))
+                } else {
+                    t("Нажми «Искать», дальше поиск снова пойдёт сам", "Press Search to resume automatic search").into()
+                };
+                line(c, 38.0, 34.0, &s, F_SMALL, DIM);
+            }
+            State::Fail(e) => {
+                line(c, 5.0, 20.0, t("Цена не получена", "No price"), F_BOLD, BAD);
+                line(c, 25.0, 50.0, &e, F_SMALL, DIM);
+            }
+            State::Idle => line(c, 20.0, 38.0, t("Выбери строки, по которым искать", "Pick the lines to search by"), F_BOLD, DIM),
+            State::Exchange(ex) => {
+                line(c, 5.0, 16.0, t("Цена на бирже", "Exchange price"), F_LABEL, DIM);
+                let n = self.item.as_ref().map_or(1, |i| i.stack.max(1));
+                self.big(c, r, ex * n as f32, m, false);
+                let when = format!("{} {}", t("данные за", "as of"), clock(m.epoch));
+                let (v, u) = pretty(ex, m.divine);
+                let each = format!(" {} × {n}   ·   ", t("за штуку", "each"));
+                let row = Rect::new(r.x, r.y + 56.0, r.w, 16.0);
+                if n > 1 {
+                    flow(c, row, &[Bit::Text(&v, F_SMALL, DIM), Bit::Coin(u, 18.0), Bit::Text(&each, F_SMALL, DIM), Bit::Text(&when, F_SMALL, DIM)]);
+                } else {
+                    flow(c, row, &[Bit::Text(&when, F_SMALL, DIM)]);
+                }
+            }
+            State::Done(f, None) => {
+                let (a, b) = if f.total == 0 {
+                    (t("Похожих вещей нет", "No similar items"), t("Сними пару строк или уменьши числа. Возможно, вещь редкая и дорогая.", "Untick a few lines or lower the numbers."))
+                } else if m.len() == 0 {
+                    (t("Нет курса валют", "No currency rates"), t("Лоты ниже, но сложить их в одну цену не могу: курсы ещё не загрузились.", "Listings are below; the rates have not loaded yet."))
+                } else {
+                    (t("Лоты есть, но цену не сравнить", "Listings have no comparable price"), t("Посмотри список ниже", "See the list below"))
+                };
+                line(c, 10.0, 26.0, a, font(16.0, true), TEXT);
+                line(c, 38.0, 20.0, b, F_SMALL, DIM);
+                if let Some(a) = f.at.and_then(|t| old(t, ru)) {
+                    line(c, 58.0, 16.0, &a, F_SMALL, FAINT);
+                }
+            }
+            State::Done(f, Some(e)) => {
+                let head = t("Оценочная стоимость", "Estimated value");
+                let aged = f.at.and_then(|t| old(t, ru)).map(|a| format!("{head}  ·  {a}"));
+                line(c, 5.0, 16.0, aged.as_deref().unwrap_or(head), F_LABEL, DIM);
+                self.big(c, r, e.ex, m, true);
+                // «Диапазон: 9,8–75 [значок]   Надёжность: средняя» — надёжность и словом, и цветом
+                let ((lo, lu), (hi, hu)) = (pretty(e.low, m.divine), pretty(e.high, m.divine));
+                let (word, col) = match e.trust {
+                    3 => (t("высокая", "high"), GOOD),
+                    2 => (t("средняя", "medium"), GOLD),
+                    _ => (t("низкая", "low"), BAD),
+                };
+                let head = format!("{} ", t("Диапазон:", "Range:"));
+                let conf = format!("      {} ", t("Надёжность:", "Confidence:"));
+                let mut bits = vec![Bit::Text(&head, F_SMALL, DIM)];
+                if (&lo, lu) != (&hi, hu) {
+                    bits.push(Bit::Text(&lo, F_SMALL, TEXT));
+                    if lu != hu {
+                        bits.push(Bit::Coin(lu, 18.0));
+                    }
+                    bits.push(Bit::Text(" – ", F_SMALL, DIM));
+                }
+                bits.extend([Bit::Text(&hi, F_SMALL, TEXT), Bit::Coin(hu, 18.0), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                flow(c, Rect::new(r.x, r.y + 56.0, r.w, 16.0), &bits);
+            }
+        }
+    }
+
+    fn big(&self, c: &mut Canvas, r: Rect, ex: f32, m: &Market, approx: bool) {
+        let (v, u) = pretty(ex, m.divine);
+        let s = if approx { format!("≈ {v}") } else { v };
+        flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &[Bit::Text(&s, font(25.0, true), TEXT), Bit::Coin(u, 31.0)]);
+        if u == "div" {
+            let v = money(ex);
+            let right = Rect::new(r.x + r.w - 112.0, r.y + 28.0, 100.0, 20.0);
+            if coin::ready("ex") {
+                c.text(&v, F_SMALL, Rect { w: 78.0, ..right }, Align::Right, false, FAINT);
+                coin::draw(c, "ex", right.x + 90.0, right.y + 10.0, 20.0, 0.9);
+            } else {
+                c.text(&format!("{v} ex"), F_SMALL, right, Align::Right, false, FAINT);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ лоты
+    /// Сколько найдено, ссылка на сайт, обновление и три списка.
+    fn market_bar(&mut self, c: &mut Canvas, x0: f32, mut y: f32, width: f32, ru: bool) -> f32 {
+        let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+        if let State::Done(f, _) = &self.state {
+            let total = if f.total >= 10000 { "10000+".to_string() } else { f.total.to_string() };
+            c.text(&format!("{} / {total}", f.list.len()), F_SMALL, Rect::new(x0 + 16.0, y, 80.0, 22.0), Align::Left, false, DIM);
+        }
+        let how = match &self.state {
+            State::Done(f, _) if f.relaxed == 1 => t("точных мало, это похожие — на сайте", "few exact, similar shown — site"),
+            State::Done(f, _) if f.relaxed == 2 && self.item.as_ref().is_some_and(|i| i.rarity == Rarity::Unique) => t("таких значений нет, цена только по имени — на сайте", "no such rolls, priced by name only — site"),
+            State::Done(f, _) if f.relaxed == 2 => t("только по двум главным строкам — на сайте", "two main lines only — site"),
+            _ => t("Результаты на сайте trade2", "Results on the trade2 site"),
+        };
+        let w = c.measure(how, F_SMALL, 320.0, false).0;
+        let web = Rect::new(x0 + (width - w) / 2.0 - 6.0, y, w + 12.0, 22.0);
+        let hot = self.hit(web, Act::Web);
+        c.text(how, F_SMALL, web, Align::Center, false, if hot { GOLD } else { DIM });
+        c.line((web.x + 6.0, y + 19.0), (web.x + 6.0 + w, y + 19.0), 1.0, if hot { GOLD } else { LINE });
+        let left = self.wait();
+        let timer = format!("{} {}", t("Лимит", "Limit"), mmss(left));
+        let s = match (&self.state, self.dirty) {
+            _ if left > 0 => timer.as_str(),
+            _ if self.limit.is_some() => t("Искать", "Search"),
+            (State::Fail(_), _) => t("Повторить", "Retry"),
+            (State::Exchange(_) | State::Idle, _) => t("Найти лоты", "Find listings"),
+            _ => t("Обновить", "Refresh"),
+        };
+        let r = Rect::new(x0 + width - 102.0, y, 92.0, 22.0);
+        let hot = left == 0 && self.hit(r, Act::Refresh);
+        let need = left == 0 && (self.limit.is_some() || matches!(self.state, State::Fail(_) | State::Exchange(_) | State::Idle));
+        c.fill(r, 5.0, if hot { CARD_HOT } else { CARD });
+        c.text(s, F_SMALL, r, Align::Center, false, if need { GOLD } else if left > 0 { DIM } else { TEXT });
+        y += 28.0;
+
+        let money = match self.shop.currency {
+            "divine" => t("Божественные", "Divine"),
+            "exalted" => t("Возвышения", "Exalted"),
+            "chaos" => t("Хаоса", "Chaos"),
+            _ => t("Любая валюта", "Any currency"),
+        };
+        let who = match self.shop.status {
+            "securable" => t("Сразу купить", "Instant buyout"),
+            "online" => t("Продавец в сети", "Seller online"),
+            _ => t("Все лоты", "All listings"),
+        };
+        let when = LISTED.iter().find(|x| x.0 == self.shop.listed).map_or("", |x| if ru { x.1 } else { x.2 });
+        let w = (width - 20.0 - 12.0) / 3.0;
+        for (i, s) in [money, who, when].into_iter().enumerate() {
+            let r = Rect::new(x0 + 10.0 + i as f32 * (w + 6.0), y, w, 27.0);
+            let hot = self.hit(r, Act::Pick(i as u8));
+            c.fill(r, 6.0, if hot { CARD_HOT } else { CARD });
+            c.stroke(r, 6.0, 1.0, LINE);
+            let mut dx = 10.0;
+            if i == 0 && coin::ready(self.shop.currency) {
+                coin::draw(c, self.shop.currency, r.x + 18.0, r.y + 13.5, 20.0, 1.0);
+                dx = 31.0;
+            }
+            c.text(s, F_SMALL, Rect::new(r.x + dx, r.y, r.w - dx - 20.0, r.h), Align::Left, false, TEXT);
+            let (cx, cy) = (r.x + r.w - 14.0, r.y + 13.0);
+            c.line((cx - 3.5, cy - 1.5), (cx, cy + 2.0), 1.4, DIM);
+            c.line((cx, cy + 2.0), (cx + 3.5, cy - 1.5), 1.4, DIM);
+        }
+        y + 27.0 + 7.0
+    }
+
+    /// Таблица: просмотр, цена, ilvl, УВС или защита, аккаунт, когда выставлено.
+    #[allow(clippy::too_many_arguments)]
+    fn table(&mut self, c: &mut Canvas, pack: &Pack, f: &Found, e: Option<Estimate>, x0: f32, mut y: f32, width: f32, ru: bool, fresh: bool) -> f32 {
+        let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+        if f.list.is_empty() {
+            return y;
+        }
+        let power = if f.list.iter().any(|l| l.dps > 0.0) { 1 } else if f.list.iter().any(|l| l.defence > 0.0) { 2 } else { 0 };
+        let w = width - 20.0;
+        let cx = x0 + 10.0;
+        let k = w / 100.0;
+        let cols = [(8.0 * k, 23.0 * k, Align::Right), (33.0 * k, 10.0 * k, Align::Center), (44.0 * k, 13.0 * k, Align::Center), (60.0 * k, 21.0 * k, Align::Left), (82.0 * k, 16.0 * k, Align::Right)];
+        let fade = if fresh { 1.0 } else { 0.4 };
+        let cell = |c: &mut Canvas, i: usize, y: f32, h: f32, s: &str, f: Font, col: Color| {
+            let k = cols[i];
+            c.text(s, f, Rect::new(cx + k.0, y, k.1, h), k.2, false, Color(col.0, col.1 * fade))
+        };
+        c.fill(Rect::new(cx, y, w, 27.0), 6.0, Color(0x2A2E38, 1.0));
+        for (i, s) in [t("Цена", "Price"), "iLvl", ["", t("УВС", "DPS"), t("Защита", "Defence")][power], t("Аккаунт", "Account"), t("Выставлено", "Listed")].iter().enumerate() {
+            cell(c, i, y, 27.0, s, F_LABEL, TEXT);
+        }
+        y += 28.0;
+        for (n, l) in f.list.iter().enumerate() {
+            let line = Rect::new(cx, y, w, 27.0);
+            let open = self.open == Some(n);
+            let hot = self.hit(line, Act::Lot(n));
+            if open || hot {
+                c.fill(line, 5.0, CARD);
+            }
+            let bait = e.is_some_and(|e| l.ex.is_some_and(|x| x < e.bait * 0.999));
+            let ink = if bait { FAINT } else { TEXT };
+            // уголок: лот раскрывается, внутри его свойства
+            let (ax, ay) = (cx + 13.0, y + 13.5);
+            let a = Color(if hot || open { GOLD.0 } else { FAINT.0 }, fade);
+            if open {
+                c.line((ax - 4.0, ay - 2.0), (ax, ay + 2.0), 1.4, a);
+                c.line((ax, ay + 2.0), (ax + 4.0, ay - 2.0), 1.4, a);
+            } else {
+                c.line((ax - 2.0, ay - 4.0), (ax + 2.0, ay), 1.4, a);
+                c.line((ax + 2.0, ay), (ax - 2.0, ay + 4.0), 1.4, a);
+            }
+            let p = cols[0];
+            let dim = if bait { 0.45 } else { fade };
+            let uw = if coin::ready(&l.currency) {
+                coin::draw(c, &l.currency, cx + p.0 + p.1 - 9.5, y + 13.5, 22.0, dim);
+                20.0
+            } else {
+                // иконки нет: пишем название
+                let name = coin::short(&l.currency);
+                let w = c.measure(name, F_SMALL, 70.0, false).0.min(70.0);
+                c.text(name, F_SMALL, Rect::new(cx + p.0 + p.1 - w - 1.0, y, w + 3.0, 27.0), Align::Left, false, Color(GOLD.0, dim));
+                w
+            };
+            c.text(&money(l.amount), F_BOLD, Rect::new(cx + p.0, y, p.1 - uw - 5.0, 27.0), Align::Right, false, Color(ink.0, fade));
+            if l.ilvl > 0 {
+                cell(c, 1, y, 27.0, &l.ilvl.to_string(), F_SMALL, DIM);
+            }
+            let v = [0.0, l.dps, l.defence][power];
+            if v > 0.0 {
+                cell(c, 2, y, 27.0, &format!("{v:.0}"), F_SMALL, ink);
+            }
+            cell(c, 3, y, 27.0, if bait { t("слишком дёшево", "too cheap") } else { l.seller.split('#').next().unwrap_or("") }, F_SMALL, DIM);
+            cell(c, 4, y, 27.0, &age(self.now.saturating_sub(l.indexed) / 60, ru), F_SMALL, DIM);
+            y += 27.0;
+            if open {
+                y = lot(c, pack, l, cx, y, w, ru);
+            }
+            c.line((cx + 4.0, y), (cx + w - 4.0, y), 1.0, Color(LINE.0, 0.45));
+        }
+        if f.more() && fresh && self.limit.is_none() {
+            let r = Rect::new(cx, y + 6.0, w, 26.0);
+            let hot = self.hit(r, Act::More);
+            c.fill(r, 6.0, if hot { CARD_HOT } else { CARD });
+            c.text(t("Показать ещё 10", "Show 10 more"), F_SMALL, r, Align::Center, false, TEXT);
+            y += 34.0;
+        }
+        y + 4.0
+    }
+}
+
+/// Список с экрана: сколько, что, цена всей строки. Самое дорогое сверху и выделено.
+fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, mut y: f32, width: f32) -> f32 {
+    let (left, right) = (x0 + 14.0, x0 + width - 14.0);
+    let mut lonely = false;
+    for (i, p) in list.iter().enumerate() {
+        if p.each.is_none() && !lonely {
+            lonely = true;
+            c.text(if m.len() == 0 { "Жду цены биржи" } else { "Без цены: на бирже не нашёл" }, F_SMALL, Rect::new(left, y + 2.0, right - left, 18.0), Align::Left, false, FAINT);
+            y += 22.0;
+        }
+        let top = i == 0 && p.each.is_some();
+        let f = &p.found;
+        // под названием — только то, что меняет доверие к цене
+        let mut notes: Vec<String> = vec![];
+        if let (Some(e), true) = (p.each, f.count > 1) {
+            let (v, u) = pretty(e, m.divine);
+            notes.push(format!("{v} {u} за штуку"));
+        }
+        if f.seen > 1 {
+            notes.push(format!("таких строк: {}", f.seen));
+        }
+        if p.thin {
+            notes.push("мало сделок, цена ненадёжна".into());
+        }
+        if f.unsure {
+            notes.push("количество не разобрал, цена за одну".into());
+        }
+        let h = if notes.is_empty() { 26.0 } else { 40.0 };
+        let r = Rect::new(x0 + 10.0, y, width - 20.0, h);
+        c.fill(r, 6.0, if top { Color(0xE0AE4F, 0.2) } else { CARD });
+        let name = if f.count > 1 { format!("{}× {}", f.count, f.name) } else { f.name.clone() };
+        c.text(&name, if top { F_BOLD } else { F_ROW }, Rect::new(left + 4.0, y, r.w - 118.0, 26.0), Align::Left, false, if p.each.is_some() { TEXT } else { DIM });
+        if !notes.is_empty() {
+            let col = if p.thin || f.unsure { BAD } else { DIM };
+            c.text(&notes.join("  ·  "), F_SMALL, Rect::new(left + 4.0, y + 21.0, r.w - 20.0, 16.0), Align::Left, false, col);
+        }
+        if let Some(t) = p.total() {
+            let (v, u) = pretty(t, m.divine);
+            c.text(&v, F_BOLD, Rect::new(right - 104.0, y, 70.0, 26.0), Align::Right, false, if top { GOLD } else { TEXT });
+            if coin::ready(u) {
+                coin::draw(c, u, right - 16.0, y + 13.0, 20.0, 1.0);
+            } else {
+                c.text(coin::short(u), F_SMALL, Rect::new(right - 30.0, y, 28.0, 26.0), Align::Left, false, GOLD);
+            }
+        }
+        y += h + 4.0;
+    }
+    let when = if m.len() == 0 { "Цены биржи ещё не загружены".to_string() } else { format!("Цены биржи за {}. Прокрутил книгу — нажми клавишу ещё раз", clock(m.epoch)) };
+    c.text(&when, F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, FAINT);
+    y + 22.0
+}
+
+/// Кусок строки: текст или значок валюты.
+enum Bit<'a> {
+    Text(&'a str, Font, Color),
+    Coin(&'a str, f32),
+}
+
+/// Строка из текста и значков, вся целиком по центру.
+fn flow(c: &mut Canvas, r: Rect, bits: &[Bit]) {
+    // нет иконки — вместо неё название, кегль по месту
+    let named = |size: f32| if size > 24.0 { font(15.0, true) } else { F_SMALL };
+    // пробелы по краям DirectWrite в ширину не считает, поэтому меряем с точкой на конце
+    let dot = |c: &mut Canvas, f: Font| c.measure(".", f, 50.0, false).0;
+    let ws: Vec<f32> = bits
+        .iter()
+        .map(|b| match b {
+            Bit::Text(s, f, _) => c.measure(&format!("{s}."), *f, 500.0, false).0 - dot(c, *f),
+            Bit::Coin(code, size) if coin::ready(code) => size * 1.12,
+            Bit::Coin(code, size) => c.measure(coin::short(code), named(*size), 60.0, false).0 + size * 0.4,
+        })
+        .collect();
+    let mut x = r.x + (r.w - ws.iter().sum::<f32>()) / 2.0;
+    for (b, w) in bits.iter().zip(&ws) {
+        match b {
+            Bit::Text(s, f, col) => c.text(s, *f, Rect::new(x, r.y, w + 8.0, r.h), Align::Left, false, *col),
+            Bit::Coin(code, size) if coin::ready(code) => coin::draw(c, code, x + size * 0.62, r.y + r.h / 2.0 + size * 0.03, *size, 1.0),
+            Bit::Coin(code, size) => c.text(coin::short(code), named(*size), Rect::new(x + size * 0.2, r.y, w + 4.0, r.h), Align::Left, false, GOLD),
+        }
+        x += w;
+    }
+}
+
+/// Раскрытый лот: база и все его свойства с тирами.
+fn lot(c: &mut Canvas, pack: &Pack, l: &Listing, x: f32, mut y: f32, w: f32, ru: bool) -> f32 {
+    let say = |s: &str| if ru { translate(pack, s) } else { s.to_string() };
+    let rows: Vec<(String, String, f32)> = l
+        .mods
+        .iter()
+        .map(|(t, s)| {
+            let s = say(s);
+            let h = c.measure(&s, F_SMALL, w - 80.0, true).1 + 3.0;
+            (t.clone(), s, h)
+        })
+        .collect();
+    let h = 24.0 + rows.iter().map(|r| r.2).sum::<f32>() + 6.0;
+    c.fill(Rect::new(x, y, w, h), 5.0, Color(0x0F1114, 1.0));
+    let base = if ru { pack.item(crate::pack::Ns::Item, &l.name).map_or(l.name.clone(), |e| e.ru.to_string()) } else { l.name.clone() };
+    c.text(&base, F_LABEL, Rect::new(x, y + 3.0, w, 20.0), Align::Center, false, Color(0xF0DC6E, 1.0));
+    let from = y;
+    y += 24.0;
+    for (t, s, rh) in rows {
+        let col = match t.chars().next() {
+            Some('P') => PREFIX,
+            Some('S') => SUFFIX,
+            _ => FAINT,
+        };
+        c.text(&t, F_TINY, Rect::new(x + 4.0, y, 36.0, rh), Align::Center, false, col);
+        c.text(&s, F_SMALL, Rect::new(x + 40.0, y, w - 80.0, rh), Align::Center, true, if col.0 == FAINT.0 { RUNE } else { MOD });
+        y += rh;
+    }
+    from + h
+}
+
+/// Варианты «когда выставлено»: код trade2, по-русски, по-английски.
+pub const LISTED: [(&str, &str, &str); 6] = [
+    ("", "В любое время", "Any time"),
+    ("1hour", "За последний час", "Last hour"),
+    ("1day", "За последний день", "Last day"),
+    ("3days", "За 3 дня", "Last 3 days"),
+    ("1week", "За неделю", "Last week"),
+    ("2weeks", "За 2 недели", "Last 2 weeks"),
+];
+
+/// 75 -> «1:15»
+fn mmss(s: u64) -> String {
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Возраст ответа; моложе минуты — свежий, пометки нет.
+fn old(at: Instant, ru: bool) -> Option<String> {
+    let m = at.elapsed().as_secs() / 60;
+    (m > 0).then(|| if ru { format!("цена {m} мин назад") } else { format!("{m} min ago") })
+}
+
+fn age(min: u64, ru: bool) -> String {
+    let p = |n: u64, r: &str, e: &str| format!("{n} {}", if ru { r } else { e });
+    match min {
+        0 => if ru { "сейчас".into() } else { "now".into() },
+        1..=59 => p(min, "мин", "min"),
+        60..=1439 => p(min / 60, "ч", "h"),
+        _ => p(min / 1440, "дн", "d"),
+    }
+}
+
+/// Время по часам компьютера.
+fn clock(epoch: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ft = (epoch + 11644473600) * 10_000_000;
+    let (mut u, mut l) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        let _ = FileTimeToSystemTime(&FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 }, &mut u);
+        let _ = SystemTimeToTzSpecificLocalTime(None, &u, &mut l);
+    }
+    format!("{:02}:{:02}", l.wHour, l.wMinute)
+}
+
+fn rarity_color(i: &Item) -> Color {
+    match i.rarity {
+        Rarity::Magic => Color(0x9AA0FF, 1.0),
+        Rarity::Rare => Color(0xF0DC6E, 1.0),
+        Rarity::Unique => Color(0xD9803F, 1.0),
+        Rarity::Gem => Color(0x3DBDB2, 1.0),
+        Rarity::Currency => Color(0xCDBF9C, 1.0),
+        _ => TEXT,
+    }
+}

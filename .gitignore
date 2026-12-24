@@ -1,0 +1,12 @@
+/target/
+*.exe
+/_to_delete/
+/Exiled-Exchange-2/
+/data/pack.old.bin
+# личное: настройки, журнал, кэш, ключи
+settings.ini
+*.log
+*.cache
+.env*
+*.pem
+*.key

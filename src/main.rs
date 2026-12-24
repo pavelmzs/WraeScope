@@ -1,0 +1,23 @@
+//! WraeScope: цена предмета под курсором по Alt+E.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
+
+mod eval;
+mod league;
+mod meta;
+mod pack;
+mod parse;
+mod png;
+mod price;
+mod scan;
+#[cfg(test)]
+mod tests;
+mod trade;
+mod update;
+#[cfg(windows)]
+mod win;
+
+fn main() {
+    #[cfg(windows)]
+    win::run();
+}

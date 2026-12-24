@@ -1,0 +1,10 @@
+* text=auto
+*.bat text eol=crlf
+*.bin binary
+*.raw binary
+*.png binary
+*.ico binary
+src/*.txt -text
+src/*.json -text
+data/*.txt -text
+assets/app.rc text eol=lf
