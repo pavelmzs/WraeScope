@@ -10,7 +10,7 @@
 use crate::eval::{Plan, Shop, Target, LUCKY};
 use crate::icons::Seen;
 use crate::pack::{Ns, Pack};
-use crate::parse::Item;
+use crate::parse::{Item, Kind};
 use crate::price::{estimate, Market};
 use crate::trade::Found;
 use serde_json::json;
@@ -129,8 +129,8 @@ pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found) -> Option<Sight
     if rolled {
         // Верхняя цена в базе — у вещей, где почти все числа в верхней четверти. Слабая вещь почти ничего не отсекает,
         // её цена обычная. Середина не говорит ни о той, ни о другой, а случайные свойства у каждой вещи свои.
-        // Постоянные свойства есть у всех, они цену не меняют.
-        let on: Vec<_> = plan.rows.iter().filter(|r| r.on && !r.fixed && matches!(r.target, Target::Stat(_))).collect();
+        // Постоянные свойства и умение есть у всех, удачность по ним не судят.
+        let on: Vec<_> = plan.rows.iter().filter(|r| r.on && !r.fixed && r.kind != Kind::Skill && matches!(r.target, Target::Stat(_))).collect();
         let luck: Vec<f32> = on.iter().filter_map(|r| r.luck()).collect();
         let good = luck.iter().filter(|l| **l >= LUCKY).count();
         if on.iter().any(|r| r.random) || luck.len() < on.len() {

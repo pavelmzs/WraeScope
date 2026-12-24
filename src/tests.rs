@@ -2052,3 +2052,24 @@ fn odd_uniques_use_their_own_stat() {
         assert_eq!(pack.stat_at(f.off).id("explicit"), Some(id), "{name}");
     }
 }
+
+/// Вещь со снимка пользователя: умение 18 уровня, постоянные числа и строка без чисел ищутся сразу.
+#[test]
+fn unique_skill_level_is_searched() {
+    let pack = Pack::load();
+    let text = "Item Class: Sceptres\nRarity: Unique\nPalm of the Dreamer\nShrine Sceptre\n--------\nItem Level: 83\n--------\nGrants Skill: Level 18 Impurity\n--------\n\
+{ Unique Modifier }\n100% reduced Spirit\n{ Unique Modifier }\nGain 27% of Damage as Extra Chaos Damage\n\
+{ Unique Modifier }\nAllies in your Presence deal 15(13-17) to 30(25-37) added Attack Chaos Damage\n\
+{ Unique Modifier }\n+11(7-13) to all Attributes\n{ Unique Modifier }\n23% reduced Light Radius\n\
+{ Unique Modifier }\n7(-13-13)% increased Skill Effect Duration\n{ Unique Modifier }\nGrants effect of Dreaming Gloom Shrine\n--------\nCorrupted\n";
+    let it = parse(&pack, text).unwrap();
+    let mut p = plan(&pack, &it, 0.1, None);
+    for preset in [Preset::Exact, Preset::Quick, Preset::Wide] {
+        p.range(preset);
+        let q = p.query(&it, &Shop::default(), 0);
+        let f = q["query"]["stats"][0]["filters"].as_array().unwrap().clone();
+        assert_eq!(f.len(), 8, "{f:#?}");
+        assert!(f.contains(&serde_json::json!({"id": "skill.impurity", "value": {"min": 18}})), "{f:#?}");
+        assert!(f.iter().any(|x| x["id"] == "explicit.stat_1379411836"), "{f:#?}");
+    }
+}

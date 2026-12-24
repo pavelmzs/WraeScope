@@ -557,6 +557,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         } else if unique && it.corrupted && l.kind == Kind::Enchant && f.option == 0 && st.id("enchant").is_some() {
             // добавлено осквернением: у каждой вещи своё. Помазание амулета (вариант из списка) может сделать любой
             (r.own, r.random, r.score) = (true, true, -1.0);
+        } else if unique && l.kind == Kind::Skill {
+            // умение дарует сама вещь, а его уровень у разных экземпляров разный
+            (r.own, r.score) = (true, -1.0);
         }
         rows.push(r);
     }

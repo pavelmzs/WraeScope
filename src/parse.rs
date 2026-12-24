@@ -264,17 +264,17 @@ fn cond_rank(cond: &str, kind: Kind, item: &Item) -> i32 {
 }
 
 /// Уникальные вещи, у которых из двух статов с одинаковым текстом стоит не тот, что положен виду вещи:
-/// общий вместо местного или стат жезла на посохе. Проверено поиском на trade2.
+/// общий вместо местного или стат жезла на посохе. Проверено поиском на trade2. Пустое имя — любая уникальная вещь:
+/// «ко всем характеристикам» у уникального оружия всегда общее, под местным кодом на сайте нет ни одной.
 const ODD: &[(&str, &str)] = &[
+    ("", "explicit.stat_1379411836"),
     ("Dusk Vigil", "explicit.stat_586295982"),
-    ("Quecholli", "explicit.stat_1379411836"),
     ("The Celestial Brace", "explicit.stat_4147897060"),
-    ("The Flesh Poppet", "explicit.stat_1379411836"),
 ];
 
 fn odd(item: &Item, ids: &str) -> bool {
     let name = item.unique_en.as_deref();
-    name.is_some() && ODD.iter().any(|(n, id)| name == Some(*n) && ids.split(' ').any(|i| i == *id))
+    item.rarity == Rarity::Unique && ODD.iter().any(|(n, id)| (n.is_empty() || name == Some(*n)) && ids.split(' ').any(|i| i == *id))
 }
 
 /// Ищет строку в базе, подставляя # вместо чисел (часть чисел бывает частью самого текста).
