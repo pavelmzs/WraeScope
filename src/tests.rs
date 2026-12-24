@@ -2386,3 +2386,19 @@ fn field_selects_like_windows() {
     e.paste(" 17,5\r\n");
     assert_eq!(e.text, "17.5");
 }
+
+/// В книге одна награда (24.12.2026, снимок игрока): целиком Windows такую страницу не читает, а вырезанную строку читает.
+#[test]
+fn book_with_one_row() {
+    let i = crate::png::decode(include_bytes!("shots/book_one_row.png")).unwrap();
+    let g = scan::prepare(&i.px, i.w as usize, i.h as usize, 2600);
+    let (p, m) = (Pack::load(), rates());
+    let read = |g: &scan::Gray| {
+        assert!((400..500).contains(&g.h) && g.w == 720, "{}x{}", g.w, g.h);
+        // так ответила настоящая Windows
+        ["туна погони Фаррул (1)", "Руна погони Фаррул (1)", "Руна погони Фаррул (1)"].iter().enumerate().map(|(n, s)| line(s, 490.0, 95.0 + n as f32 * (g.h / 3) as f32)).collect()
+    };
+    let f = scan::page(&Names::new(&p, &m), &m, &g, 0.96..1.01, &[line("Фог", 300.0, 500.0)], |g| if g.h > 200 { read(g) } else { vec![] }, |_| ());
+    assert_eq!(f.iter().map(|f| (f.en.as_str(), f.count)).collect::<Vec<_>>(), [("Farrul's Rune of the Chase", 1)]);
+    assert!((200.0..280.0).contains(&f[0].y), "{}", f[0].y);
+}
