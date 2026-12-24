@@ -17,7 +17,7 @@ use crate::league::{self, Arrived};
 use crate::pack::Pack;
 use crate::parse;
 use crate::price::Market;
-use crate::trade::{web_link, Trouble};
+use crate::trade::{web_link, How, Trouble};
 use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
@@ -50,8 +50,8 @@ const T_WATCH: usize = 1;
 const T_FADE: usize = 2;
 const T_GAME: usize = 3;
 const T_BUSY: usize = 4;
-/// Поиск начинается сам, когда игрок закончил менять фильтры.
-const T_AUTO: usize = 5;
+/// Впереди не игра: проверить ещё раз и закрыть окно без булавки.
+const T_AWAY: usize = 5;
 /// Панель давно закрыта: пора отдать память.
 const T_REST: usize = 6;
 /// Отсчёт лимита на кнопке поиска.
@@ -87,7 +87,9 @@ struct App {
     sweep: usize,
     sweep_missed: bool,
     /// Следующий поиск — по кнопке «Обновить», недавний ответ не подходит.
-    again: bool,
+    how: How,
+    /// С какого момента впереди не игра.
+    away: Option<std::time::Instant>,
     busy: u64,
     pos: (i32, i32),
     size: (i32, i32),
@@ -221,7 +223,7 @@ impl App {
         coin::retry();
         art::retry();
         p.custom = false;
-        p.before = None;
+        p.asked.clear();
         p.note.clear();
         p.message = None;
         p.scan = None;
@@ -383,9 +385,9 @@ impl App {
             return;
         }
         self.panel.limit = None; // клик игрока снимает паузу, дальше поиск снова идёт сам
-        self.again = true;
+        // новые условия — сначала память ответов; те же самые — значит, нужна свежая цена
+        self.how = if self.panel.dirty { How::Click } else { How::Fresh };
         self.search();
-        self.again = false;
     }
 
     fn search(&mut self) {
@@ -395,6 +397,7 @@ impl App {
             return;
         }
         self.panel.gen += 1;
+        self.panel.asked = self.panel.terms();
         self.panel.dirty = false;
         self.panel.open = None;
         if let State::Done(f, _) = std::mem::replace(&mut self.panel.state, State::Busy) {
@@ -403,10 +406,7 @@ impl App {
         self.panel.waited = 0;
         self.busy = net::now();
         unsafe { SetTimer(Some(self.hwnd), T_BUSY, 1000, None) };
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_AUTO);
-        }
-        let job = TradeJob::Search { gen: self.panel.gen, league: self.league(), plan, item: it, shop: self.panel.shop.clone(), until: std::time::Instant::now() + std::time::Duration::from_secs(PATIENCE - 1), again: std::mem::take(&mut self.again) };
+        let job = TradeJob::Search { gen: self.panel.gen, league: self.league(), plan, item: it, shop: self.panel.shop.clone(), until: std::time::Instant::now() + std::time::Duration::from_secs(PATIENCE - 1), how: std::mem::replace(&mut self.how, How::Auto) };
         log(&format!("поиск {}: отправлен", self.panel.gen));
         if let Err(e) = self.net.trade.send(job) {
             log("поток trade2 не отвечает, запускаю новый");
@@ -575,26 +575,6 @@ impl App {
                 self.panel.custom = false;
                 self.changed(false);
             }
-            Act::Craft => {
-                let p = &mut self.panel;
-                if let (Some(plan), Some(it)) = (&mut p.plan, &p.item) {
-                    if plan.craft {
-                        // выключили: вернуть строки, которые были до этого
-                        plan.pick(it, false);
-                        if let Some((on, chosen)) = p.before.take() {
-                            plan.mark(&on);
-                            plan.chosen = chosen;
-                        }
-                    } else {
-                        p.before = Some((plan.marks(), plan.chosen));
-                        plan.pick(it, true);
-                    }
-                    if !p.custom {
-                        plan.range(plan.preset);
-                    }
-                }
-                self.changed(false);
-            }
             Act::Refresh if self.panel.wait() > 0 => {}
             Act::Refresh => self.press(),
             Act::Similar => {
@@ -654,18 +634,15 @@ impl App {
         }
     }
 
-    /// Фильтры изменились: через мгновение искать заново. Биржевой товар сам не ищем,
-    /// а если поиск уже ждёт кнопку, то ждём её и дальше.
+    /// Условия изменились. Сами после этого не ищем никогда: новый поиск начинает только игрок кнопкой или Enter.
+    /// Вернул всё как было — цена на экране снова верна.
     /// `own` — игрок сам выбрал строку или число: дальше ищем ровно по ним.
     fn changed(&mut self, own: bool) {
-        self.panel.dirty = true;
         if let Some(p) = &mut self.panel.plan {
             p.similar = false;
             p.chosen |= own;
         }
-        if !matches!(self.panel.state, State::Exchange(_) | State::Ask | State::Limit) {
-            unsafe { SetTimer(Some(self.hwnd), T_AUTO, 900, None) };
-        }
+        self.panel.dirty = self.panel.stale();
     }
 
     /// Выпадающие списки над таблицей.
@@ -693,7 +670,7 @@ impl App {
             self.cfg.instant = list[i].0 == "securable";
             self.cfg.save();
         }
-        self.search();
+        self.changed(false);
         self.redraw();
     }
 
@@ -771,7 +748,7 @@ impl App {
                 if self.visible {
                     if matches!(self.panel.state, State::Idle | State::Limit | State::Ask | State::Fail(_) | State::Exchange(_)) && self.panel.item.is_some() {
                         // товара нет в курсах этой лиги: как и при проверке, искать лотами
-                        if !self.exchange() && self.panel.item.as_ref().is_some_and(on_exchange) {
+                        if !self.panel.dirty && !self.exchange() && self.panel.item.as_ref().is_some_and(on_exchange) {
                             self.search();
                         }
                     } else if let State::Done(f, _) = self.panel.state.clone() {
@@ -902,8 +879,22 @@ impl App {
             self.from_game = true; // окно на экране вместе с игрой: дальше оно живёт только с ней
         } else if !mine && self.visible && self.from_game && !self.panel.pinned {
             // без булавки окно не переживает уход из игры, что бы ни стояло в only_in_game
-            log("игра не впереди: окно без булавки закрыто");
-            self.hide();
+            // передний план на миг бывает и у чужих окон: закрываем, если игра не вернулась за треть секунды
+            match self.away {
+                Some(t) if t.elapsed().as_millis() >= 300 => {
+                    log("игра не впереди: окно без булавки закрыто");
+                    self.hide();
+                    self.away = None;
+                }
+                Some(_) => {}
+                None => {
+                    self.away = Some(std::time::Instant::now());
+                    unsafe { SetTimer(Some(self.hwnd), T_AWAY, 350, None) };
+                }
+            }
+        }
+        if is_game(f) || mine {
+            self.away = None;
         }
     }
 
@@ -1148,6 +1139,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_FOREGROUND => app.foreground(),
         // запасной способ заметить игру, если событие Windows потерялось
         WM_TIMER if wp.0 == T_GAME => app.foreground(),
+        WM_TIMER if wp.0 == T_AWAY => {
+            let _ = KillTimer(Some(h), T_AWAY);
+            app.foreground();
+        }
         WM_TIMER if wp.0 == T_BUSY => app.tick(),
         WM_TIMER if wp.0 == T_UPDATE => {
             let _ = KillTimer(Some(h), T_UPDATE);
@@ -1166,13 +1161,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if !app.visible {
                 app.canvas = None;
                 trim_memory();
-            }
-        }
-        WM_TIMER if wp.0 == T_AUTO => {
-            let _ = KillTimer(Some(h), T_AUTO);
-            if app.visible && app.panel.dirty && app.panel.edit.is_none() {
-                app.search();
-                app.redraw();
             }
         }
         WM_TRAY => match lp.0 as u32 & 0xFFFF {
@@ -1329,7 +1317,8 @@ pub fn run() {
             picks: eval::Picks::default(),
             sweep: 0,
             sweep_missed: false,
-            again: false,
+            how: How::Auto,
+            away: None,
             game: HWND::default(),
             game_stamp: 0,
             busy: 0,

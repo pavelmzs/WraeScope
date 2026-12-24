@@ -8,7 +8,7 @@ use crate::meta::{Class, Progress, Study};
 use crate::pack::Pack;
 use crate::parse::Item;
 use crate::price::Market;
-use crate::trade::{encode, Desk, Found, Http, Resp, Trouble};
+use crate::trade::{encode, Desk, Found, How, Http, Resp, Trouble};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,8 +27,7 @@ pub enum PriceJob {
 
 pub enum TradeJob {
     /// После `until` новых запросов для этого поиска не будет.
-    /// `again` — игрок нажал «Обновить»: недавний ответ не годится.
-    Search { gen: u32, league: String, plan: Plan, item: Item, shop: Shop, until: Instant, again: bool },
+    Search { gen: u32, league: String, plan: Plan, item: Item, shop: Shop, until: Instant, how: How },
     More { gen: u32, found: Found },
     /// Изучить рынок класса; `urgent` — раньше остальных в очереди.
     Learn { league: String, class: String, game: u64, urgent: bool },
@@ -313,9 +312,9 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 }
             }
             match work {
-                Some(TradeJob::Search { gen, league, plan, item, shop, until, again }) => {
+                Some(TradeJob::Search { gen, league, plan, item, shop, until, how }) => {
                     desk.client.until = Some(until);
-                    let r = desk.search(&http, &league, &plan, &item, &shop, again);
+                    let r = desk.search(&http, &league, &plan, &item, &shop, how);
                     desk.client.until = None;
                     if r.is_ok() && desk.client.status != 0 {
                         study.resume();

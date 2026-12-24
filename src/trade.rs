@@ -213,7 +213,7 @@ impl Recent {
 
     pub fn put(&mut self, key: String, now: Instant, f: Found) {
         self.0.retain(|x| x.0 != key && now.duration_since(x.1) < Self::KEEP);
-        if self.0.len() >= 64 {
+        if self.0.len() >= 96 {
             self.0.remove(0);
         }
         self.0.push((key, now, f));
@@ -230,6 +230,17 @@ pub enum Trouble {
     Other(String),
 }
 
+/// Кто начал поиск.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// Программа сама: на экране новый предмет.
+    Auto,
+    /// Игрок нажал «Искать» с новыми условиями: такой же недавний ответ подойдёт.
+    Click,
+    /// Игрок нажал «Обновить»: нужен свежий ответ.
+    Fresh,
+}
+
 /// Все поиски игрока идут через этот стол: память ответов, лимит, сам поиск.
 /// После лимита ни одного запроса, пока игрок сам не нажмёт кнопку поиска.
 #[derive(Default)]
@@ -244,8 +255,8 @@ pub struct Desk {
 }
 
 impl Desk {
-    /// Столько поисков за `CALM` начинаются сами, дальше нужна кнопка.
-    pub const BURST: usize = 3;
+    /// После стольких поисков за `CALM` новый предмет сам не ищется. Сайт даёт пять за 10 секунд, один остаётся кнопке.
+    pub const BURST: usize = 4;
     pub const CALM: Duration = Duration::from_secs(60);
     /// Столько после поиска игрока фон не трогает trade2: на пять поисков в 10 секунд нужны все места.
     const QUIET: Duration = Duration::from_secs(11);
@@ -270,24 +281,25 @@ impl Desk {
         self.hold.map_or(Trouble::Other(e), Trouble::Limit)
     }
 
-    /// `again` — нажата кнопка поиска: она снимает паузу и просит свежий ответ вместо сохранённого.
+    /// Кнопка снимает прошедшую паузу и не ждёт других поисков.
     /// Ответ приходит один раз, сразу с двадцатью лотами: по первым десяти цена получалась другой и прыгала.
     #[allow(clippy::too_many_arguments)]
-    pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, again: bool) -> Result<Found, Trouble> {
+    pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, how: How) -> Result<Found, Trouble> {
         self.client.status = 0;
         self.cached = false;
+        let click = how != How::Auto;
+        if click && self.hold.is_some_and(|t| Instant::now() >= t) {
+            self.hold = None;
+            self.runs.clear();
+        }
         let key = Recent::key(league, plan, it, shop);
-        if let Some(f) = self.recent.get(&key, Instant::now()).filter(|_| !again) {
+        if let Some(f) = self.recent.get(&key, Instant::now()).filter(|_| how != How::Fresh) {
             self.cached = true;
             return Ok(f.clone());
         }
         match self.hold {
-            Some(t) if !again || Instant::now() < t => return Err(Trouble::Limit(t)),
-            Some(_) => {
-                self.hold = None;
-                self.runs.clear();
-            }
-            None if !again && !self.free(Instant::now()) => return Err(Trouble::Ask),
+            Some(t) => return Err(Trouble::Limit(t)),
+            None if !click && !self.free(Instant::now()) => return Err(Trouble::Ask),
             None => {}
         }
         self.runs.retain(|t| t.elapsed() < Self::CALM);
@@ -296,6 +308,12 @@ impl Desk {
         f.at = Some(Instant::now());
         if f.more() {
             let _ = self.client.page(http, &mut f); // не вышло — хватит и десяти
+        }
+        if f.relaxed == 0 && !plan.strict() {
+            // точный ответ годится и тогда, когда игрок потом сам вернёт те же строки
+            let mut exact = plan.clone();
+            (exact.chosen, exact.similar) = (true, false);
+            self.recent.put(Recent::key(league, &exact, it, shop), Instant::now(), f.clone());
         }
         self.recent.put(key, Instant::now(), f.clone());
         Ok(f)

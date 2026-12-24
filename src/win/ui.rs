@@ -42,6 +42,9 @@ const F_BOLD: Font = font(13.0, true);
 const F_SMALL: Font = font(11.5, false);
 const F_LABEL: Font = font(11.5, true);
 const F_TINY: Font = font(10.0, false);
+/// Итоги по вещи: крупнее любой другой строки предмета.
+const F_SUM: Font = font(14.5, true);
+const SUM_H: f32 = 26.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
@@ -57,8 +60,6 @@ pub enum Act {
     Min(usize),
     Max(usize),
     Preset(Preset),
-    /// Включить или выключить поиск базы для крафта.
-    Craft,
     Refresh,
     /// Искать мягче, чем отмечено: только по просьбе игрока.
     Similar,
@@ -104,12 +105,12 @@ pub struct Panel {
     /// Прошлые лоты: остаются на экране, пока идёт новый поиск.
     pub old: Option<Found>,
     pub gen: u32,
-    /// Фильтры изменены, новый поиск вот-вот начнётся.
+    /// Условия уже не те, по которым найдена цена: ждём кнопку.
     pub dirty: bool,
     /// Числа введены вручную и не совпадают ни с одним режимом.
     pub custom: bool,
-    /// Какие строки были выбраны до «базы для крафта» и выбирал ли их игрок.
-    pub before: Option<(Vec<bool>, bool)>,
+    /// Условия последнего поиска, см. `terms`.
+    pub asked: String,
     pub pinned: bool,
     pub shop: Shop,
     pub show_hidden: bool,
@@ -146,7 +147,7 @@ impl Panel {
             gen: 0,
             dirty: false,
             custom: false,
-            before: None,
+            asked: String::new(),
             pinned: false,
             shop: Shop::default(),
             show_hidden: false,
@@ -182,10 +183,27 @@ impl Panel {
         self.limit.map_or(0, |t| t.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64)
     }
 
+    /// Все условия поиска одной строкой: ровно то, что ушло бы на trade2.
+    pub fn terms(&self) -> String {
+        match (&self.plan, &self.item) {
+            (Some(p), Some(it)) => p.query(it, &self.shop, 0).to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// Цена на экране найдена не по тем условиям, что отмечены сейчас.
+    pub fn stale(&self) -> bool {
+        // похожие вещи — не ответ на точный поиск, даже если строки те же
+        let loose = matches!(&self.state, State::Done(f, _) if f.relaxed > 0) && self.plan.as_ref().is_some_and(|p| p.strict());
+        loose || self.asked != self.terms()
+    }
+
     pub fn done(&mut self, f: Found) {
         let e = estimate(&f.list, f.total, f.relaxed);
         self.old = None;
         self.state = State::Done(f, e);
+        // условия могли поменять, пока шёл поиск
+        self.dirty = self.stale();
     }
 
     fn hot(&self, r: Rect) -> bool {
@@ -314,11 +332,14 @@ impl Panel {
             let r = Rect::new(x0 + 10.0, y, width - 20.0, 78.0);
             c.fill(r, 8.0, CARD);
             self.price(c, r, market, ru);
+            if self.dirty && matches!(self.state, State::Done(..)) {
+                self.outdated(c, r, ru);
+            }
             y += r.h + 8.0;
             if self.plan.as_ref().is_some_and(|p| p.searchable()) {
                 y = self.market_bar(c, x0, y, width, ru);
                 let (found, e, fresh) = match (&self.state, &self.old) {
-                    (State::Done(f, e), _) => (Some(f.clone()), *e, true),
+                    (State::Done(f, e), _) => (Some(f.clone()), *e, !self.dirty),
                     (State::Busy | State::Limit | State::Ask, Some(f)) => (Some(f.clone()), None, false),
                     _ => (None, None, true),
                 };
@@ -361,12 +382,26 @@ impl Panel {
             Sect::State => 8,
         };
         let mut last: Option<Sect> = None;
+        let mut after = false; // только что была плашка итогов
         let mut heads = false;
+        let mut sums = plan.rows.iter().filter(|r| r.is_sum() && !r.hidden).count();
         for (i, r) in plan.rows.iter().enumerate() {
             if r.target == Target::Base || r.hidden {
                 continue;
             }
-            if let Some(l) = last {
+            if r.is_sum() && sums > 0 {
+                // итоги по вещи лежат на своей плашке во всю ширину: по ним ищут чаще, чем по частям над ними
+                let b = Rect::new(x0 + 10.0, y + 7.0, WIDE - 20.0, sums as f32 * SUM_H + 8.0);
+                c.fill(b, 7.0, Color(0x23272F, 1.0));
+                c.stroke(b, 7.0, 1.0, Color(GOLD.0, 0.35));
+                c.fill(Rect::new(b.x, b.y + 7.0, 3.0, b.h - 14.0), 1.5, GOLD);
+                y = b.y + 4.0;
+                sums = 0;
+                after = true;
+            } else if after && !r.is_sum() {
+                y += 9.0;
+                after = false;
+            } else if let Some(l) = last {
                 if group(l) != group(r.sect) {
                     y += 4.0;
                     let m = x0 + MAIN / 2.0;
@@ -383,6 +418,9 @@ impl Panel {
             }
             last = Some(r.sect);
             y = self.row(c, r, i, x0, y, ru);
+        }
+        if after {
+            y += 6.0;
         }
         let unknown: Vec<&Row> = plan.rows.iter().filter(|r| r.hidden).collect();
         if !unknown.is_empty() {
@@ -416,8 +454,11 @@ impl Panel {
         let known = r.target != Target::Unknown;
         let (tx, tw) = (x0 + 44.0, MAIN - 94.0);
         let line = if r.val.is_empty() { r.text.clone() } else { format!("{} {}", r.text, r.val) };
-        let (mw, mh) = c.measure(&line, F_ROW, tw, true);
-        let h = (mh + 4.0).max(21.0);
+        // Итоги крупно, строки, которые в них уже вошли, мельче и тише остальных
+        let quiet = r.merged && !r.on;
+        let (f_row, f_val) = if r.is_sum() { (F_SUM, F_SUM) } else if quiet { (F_SMALL, F_LABEL) } else { (F_ROW, F_BOLD) };
+        let (mw, mh) = c.measure(&line, f_row, tw, true);
+        let h = if r.is_sum() { SUM_H } else { (mh + 4.0).max(if quiet { 19.0 } else { 21.0 }) };
         let area = Rect::new(x0 + 6.0, y, MAIN - 12.0, h);
         let hot = known && self.hit(area, Act::Row(i));
         // выбранная строка подсвечена ровно по тексту
@@ -433,15 +474,15 @@ impl Panel {
             Sect::Info | Sect::Sockets | Sect::Props | Sect::Total | Sect::State => DIM,
             _ => MOD,
         };
-        let ink = if r.on { TEXT } else if r.merged { Color(own.0, 0.55) } else { Color(own.0, 0.85) };
+        let ink = if r.on || r.is_sum() { TEXT } else if r.merged { Color(own.0, 0.5) } else { Color(own.0, 0.85) };
         if r.val.is_empty() {
-            c.text(&r.text, F_ROW, Rect::new(tx, y, tw, h), Align::Center, true, ink);
+            c.text(&r.text, f_row, Rect::new(tx, y, tw, h), Align::Center, true, ink);
         } else {
-            let a = c.measure(&r.text, F_ROW, tw, false).0 + 4.0;
-            let b = c.measure(&r.val, F_BOLD, tw, false).0;
+            let a = c.measure(&r.text, f_row, tw, false).0 + 4.0;
+            let b = c.measure(&r.val, f_val, tw, false).0;
             let sx = tx + (tw - a - b) / 2.0;
-            c.text(&r.text, F_ROW, Rect::new(sx, y, a + 2.0, h), Align::Left, false, ink);
-            c.text(&r.val, F_BOLD, Rect::new(sx + a, y, b + 4.0, h), Align::Left, false, if r.on { TEXT } else { Color(TEXT.0, 0.82) });
+            c.text(&r.text, f_row, Rect::new(sx, y, a + 2.0, h), Align::Left, false, ink);
+            c.text(&r.val, f_val, Rect::new(sx + a, y, b + 4.0, h), Align::Left, false, if r.is_sum() { GOLD } else if r.on { TEXT } else { Color(TEXT.0, 0.82) });
         }
 
         // тир: P — префикс, S — суффикс
@@ -452,7 +493,7 @@ impl Panel {
                 Some(true) => ("S", SUFFIX),
                 None => ("T", DIM),
             };
-            c.text(&format!("{p}{tier}"), F_BOLD, left, Align::Center, false, Color(col.0, if tier <= 3 { 1.0 } else { 0.6 }));
+            c.text(&format!("{p}{tier}"), F_BOLD, left, Align::Center, false, Color(col.0, if quiet { 0.55 } else if tier <= 3 { 1.0 } else { 0.6 }));
         } else if r.sect == Sect::Rune {
             c.text(if ru { "руна" } else { "rune" }, F_TINY, left, Align::Center, false, FAINT);
         } else if r.kind == Kind::Enchant {
@@ -474,12 +515,14 @@ impl Panel {
                 let b = Rect::new(x, y + (h - 19.0) / 2.0, 60.0, 19.0);
                 let hot = self.hit(b, if is_max { Act::Max(i) } else { Act::Min(i) });
                 let typing = self.edit.as_ref().filter(|e| e.0 == i && e.1 == is_max).map(|e| e.2.clone());
-                c.fill(b, 4.0, if typing.is_some() { Color(0x0C0D10, 1.0) } else { CARD });
-                c.stroke(b, 4.0, 1.0, if typing.is_some() { GOLD } else if hot { FAINT } else if r.on && v.is_some() { Color(0xE0AE4F, 0.45) } else { Color(LINE.0, 0.7) });
+                // у вошедших в итог строк поля едва видны, пока на них не навели
+                let k = if quiet && !hot && typing.is_none() { 0.4 } else { 1.0 };
+                c.fill(b, 4.0, if typing.is_some() { Color(0x0C0D10, 1.0) } else if r.is_sum() { Color(BG.0, 1.0) } else { Color(CARD.0, k) });
+                c.stroke(b, 4.0, 1.0, if typing.is_some() { GOLD } else if hot { FAINT } else if r.on && v.is_some() { Color(0xE0AE4F, 0.45) } else { Color(LINE.0, 0.7 * k) });
                 let (s, col) = match (typing, v) {
                     (Some(e), _) => (format!("{e}|"), TEXT),
-                    (None, Some(v)) => (num(v).replace('.', if ru { "," } else { "." }), if r.on { TEXT } else { FAINT }),
-                    (None, None) => (if is_max { if ru { "макс" } else { "max" } } else if ru { "мин" } else { "min" }.to_string(), Color(FAINT.0, 0.6)),
+                    (None, Some(v)) => (num(v).replace('.', if ru { "," } else { "." }), if r.on { TEXT } else if r.is_sum() { DIM } else { Color(FAINT.0, k) }),
+                    (None, None) => (if is_max { if ru { "макс" } else { "max" } } else if ru { "мин" } else { "min" }.to_string(), Color(FAINT.0, 0.6 * k)),
                 };
                 c.text(&s, F_SMALL, b, Align::Center, false, col);
             }
@@ -505,16 +548,7 @@ impl Panel {
             }
             c.text(s, F_ROW, Rect::new(r.x + 24.0, r.y, r.w - 24.0, r.h), Align::Left, false, if on || hot { TEXT } else { DIM });
         }
-        // отдельный переключатель: он как раз меняет выбор строк, а выключенный возвращает прежний
-        let r = Rect::new(x0 + 14.0, y + 24.0, w * 2.0, 22.0);
-        let hot = self.hit(r, Act::Craft);
-        let b = Rect::new(r.x + 6.0, r.y + 5.0, 12.0, 12.0);
-        c.stroke(b, 3.0, 1.2, if plan.craft { GOLD } else if hot { DIM } else { FAINT });
-        if plan.craft {
-            c.fill(Rect::new(b.x + 3.0, b.y + 3.0, 6.0, 6.0), 1.5, GOLD);
-        }
-        c.text(t("Искать как базу для крафта", "Search as a crafting base"), F_ROW, Rect::new(r.x + 24.0, r.y, r.w - 24.0, r.h), Align::Left, false, if plan.craft || hot { TEXT } else { DIM });
-        y + 46.0 + 8.0
+        y + 22.0 + 8.0
     }
 
     /// Точных лотов меньше трёх, а мягче без спроса не ищем.
@@ -552,6 +586,13 @@ impl Panel {
     }
 
     // ------------------------------------------------------------------ цена
+    /// Условия уже другие: прежнюю цену гасим и говорим, что она прежняя.
+    fn outdated(&self, c: &mut Canvas, r: Rect, ru: bool) {
+        c.fill(r, 8.0, Color(CARD.0, 0.62));
+        c.fill(Rect { h: 23.0, ..r }, 8.0, CARD);
+        c.text(if ru { "Это цена по прежним условиям. Нажми «Искать»" } else { "This price is for the previous filters. Press Search" }, F_LABEL, Rect::new(r.x + 14.0, r.y + 5.0, r.w - 28.0, 16.0), Align::Center, false, GOLD);
+    }
+
     fn price(&mut self, c: &mut Canvas, r: Rect, m: &Market, ru: bool) {
         let t = |a: &'static str, b: &'static str| if ru { a } else { b };
         let line = |c: &mut Canvas, dy: f32, h: f32, s: &str, f: Font, col: Color| c.text(s, f, Rect::new(r.x + 14.0, r.y + dy, r.w - 28.0, h), Align::Center, true, col);
@@ -567,13 +608,15 @@ impl Panel {
                 let s = if left > 0 {
                     format!("{} {}{}", t("Искать можно через", "Search again in"), mmss(left), t(", потом нажми «Искать»", ", then press Search"))
                 } else {
-                    t("Нажми «Искать», дальше поиск снова пойдёт сам", "Press Search to resume automatic search").into()
+                    t("Нажми «Искать»", "Press Search").into()
                 };
                 line(c, 38.0, 34.0, &s, F_SMALL, DIM);
             }
+            // отказ относился к прежним условиям
+            State::Fail(_) if self.dirty => line(c, 20.0, 38.0, t("Условия изменены, нажми «Искать»", "Filters changed, press Search"), F_BOLD, DIM),
             State::Ask => {
-                line(c, 10.0, 26.0, t("Выбери строки и нажми «Искать»", "Pick the lines and press Search"), font(16.0, true), TEXT);
-                line(c, 38.0, 34.0, t("Поисков подряд было много, берегу лимит trade2. Через минуту предметы снова ищутся сами", "Many searches in a row, saving the trade2 limit. New items search by themselves again in a minute"), F_SMALL, DIM);
+                line(c, 10.0, 26.0, t("Нажми «Искать»", "Press Search"), font(16.0, true), TEXT);
+                line(c, 38.0, 34.0, t("Поисков подряд было много, берегу лимит trade2. Через минуту новые предметы снова ищутся сами", "Many searches in a row, saving the trade2 limit. New items search by themselves again in a minute"), F_SMALL, DIM);
             }
             State::Fail(e) => {
                 line(c, 5.0, 20.0, t("Цена не получена", "No price"), F_BOLD, BAD);
@@ -680,7 +723,7 @@ impl Panel {
         let t = |a: &'static str, b: &'static str| if ru { a } else { b };
         if let State::Done(f, _) = &self.state {
             let total = if f.total >= 10000 { "10000+".to_string() } else { f.total.to_string() };
-            c.text(&format!("{} / {total}", f.list.len()), F_SMALL, Rect::new(x0 + 16.0, y, 80.0, 22.0), Align::Left, false, DIM);
+            c.text(&format!("{} / {total}", f.list.len()), F_SMALL, Rect::new(x0 + 16.0, y, 80.0, 22.0), Align::Left, false, if self.dirty { FAINT } else { DIM });
         }
         let how = match &self.state {
             State::Done(f, _) if f.relaxed == 1 => t("точных мало, это похожие — на сайте", "few exact, similar shown — site"),
@@ -942,7 +985,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
         .iter()
         .map(|p| {
             let name = if ru { crate::lot::label(&p.name) } else { &p.name };
-            plain(if p.value.is_empty() { name.into() } else { format!("{name}:") }, p.value.clone(), if p.up { MOD } else { TEXT })
+            plain(if p.value.is_empty() { name.into() } else { format!("{name}:") }, l.value(p, ru), if p.up { MOD } else { TEXT })
         })
         .collect();
     if let Some((name, v)) = l.power(ru) {

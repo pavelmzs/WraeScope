@@ -229,8 +229,6 @@ fn market_decides_what_is_strong() {
         // порядок как в игре: префиксы раньше суффиксов
         let sect: Vec<Sect> = pl.rows.iter().map(|r| r.sect).collect();
         assert!(sect.windows(2).all(|w| w[0] <= w[1]));
-        pl.pick(&it, true);
-        assert!(find(&pl, "Большой меч").on && find(&pl, "Уровень предмета").on && find(&pl, "Гнёзда").on && find(&pl, "Дарует умение").on && find(&pl, "вампирскими").on && !find(&pl, "Физический УВС").on);
         pl.range(Preset::Exact);
         assert_eq!(find(&pl, "накопление оглушения").min, Some(67.0));
     }
@@ -462,9 +460,6 @@ fn unique_rolls_change_the_query() {
 
     pl.range(Preset::Wide);
     assert_eq!(picked(&pl), [(69.0, Some(65.0), None), (30.0, Some(28.0), None)]);
-    pl.pick(&it, true);
-    assert!(picked(&pl).is_empty());
-    pl.pick(&it, false);
     pl.range(Preset::Exact);
     assert_eq!(picked(&pl), [(69.0, Some(69.0), None), (30.0, Some(30.0), None)]);
 
@@ -609,10 +604,10 @@ fn recent_answers() {
     assert_ne!(Recent::key("L", &pl, &it, &Shop { currency: "divine", ..Default::default() }), key);
     pl.range(Preset::Exact);
     assert_ne!(Recent::key("L", &pl, &it, &shop), key);
-    for i in 0..70 {
+    for i in 0..110 {
         r.put(i.to_string(), t, Default::default());
     }
-    assert!(r.get(&key, t).is_none() && r.get("69", t).is_some());
+    assert!(r.get(&key, t).is_none() && r.get("109", t).is_some());
 }
 
 // ---------------------------------------------------------------- список цен с экрана
@@ -785,34 +780,35 @@ fn limit_waits_for_the_click() {
     let mut pl = plan(&p, &it, 0.1, None);
     let shop = Shop::default();
     let (h, mut d) = (Strict::new(), Desk::default());
-    let first = d.search(&h, "L", &pl, &it, &shop, false).unwrap();
+    let first = d.search(&h, "L", &pl, &it, &shop, How::Auto).unwrap();
     assert_eq!((first.list.len(), h.sent()), (20, 3));
     let saved = pl.clone();
 
-    // другой предмет, сервер отвечает 429 и велит ждать 2 с
+    // другие условия, сервер отвечает 429 и велит ждать 2 с
+    pl.rows.iter_mut().filter(|r| r.target == Target::Num("equipment_filters", "dps")).for_each(|r| r.on = true);
     pl.range(Preset::Exact);
     h.wait.set(Some(2));
     let t = Instant::now();
-    let Err(Trouble::Limit(until)) = d.search(&h, "L", &pl, &it, &shop, false) else { panic!() };
+    let Err(Trouble::Limit(until)) = d.search(&h, "L", &pl, &it, &shop, How::Auto) else { panic!() };
     let wait = until.duration_since(t).as_secs_f32();
     assert!((1.9..2.5).contains(&wait), "время берём из ответа сервера: {wait}");
     h.wait.set(None);
     let n = h.sent();
     assert!(d.held());
     // во время отсчёта не помогает и кнопка, сохранённая цена видна
-    for again in [false, true] {
+    for again in [How::Auto, How::Click, How::Fresh] {
         assert_eq!(d.search(&h, "L", &pl, &it, &shop, again).err(), Some(Trouble::Limit(until)));
     }
-    assert_eq!(d.search(&h, "L", &saved, &it, &shop, false).unwrap().at, first.at);
+    assert_eq!(d.search(&h, "L", &saved, &it, &shop, How::Auto).unwrap().at, first.at);
     assert!(d.more(&h, first).is_err());
     // время вышло, но кнопку не нажимали
     std::thread::sleep(until.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
-    assert!(matches!(d.search(&h, "L", &pl, &it, &shop, false), Err(Trouble::Limit(_))));
+    assert!(matches!(d.search(&h, "L", &pl, &it, &shop, How::Auto), Err(Trouble::Limit(_))));
     assert_eq!(h.sent(), n);
     // клик снимает паузу, следующий поиск идёт сам
-    assert!(d.search(&h, "L", &pl, &it, &shop, true).is_ok() && !d.held());
-    pl.pick(&it, true);
-    assert!(d.search(&h, "L", &pl, &it, &shop, false).is_ok());
+    assert!(d.search(&h, "L", &pl, &it, &shop, How::Fresh).is_ok() && !d.held());
+    pl.range(Preset::Wide);
+    assert!(d.search(&h, "L", &pl, &it, &shop, How::Auto).is_ok());
 }
 
 /// Тот же предмет не тратит запрос, другая лига не получает чужую цену.
@@ -821,15 +817,15 @@ fn same_item_is_free() {
     let p = Pack::load();
     let shop = Shop::default();
     let (h, mut d) = (Strict::new(), Desk::default());
-    let mut go = |league: &str, again: bool| {
+    let mut go = |league: &str, again: How| {
         // предмет каждый раз разбирается заново, как при новом Alt+E
         let it = parse(&p, SWORD).unwrap();
         d.search(&h, league, &plan(&p, &it, 0.1, None), &it, &shop, again).unwrap();
         h.sent()
     };
-    assert_eq!([go("A", false), go("A", false), go("B", false), go("A", false), go("B", false)], [3, 3, 6, 6, 6]);
+    assert_eq!([go("A", How::Auto), go("A", How::Auto), go("B", How::Auto), go("A", How::Auto), go("B", How::Auto)], [3, 3, 6, 6, 6]);
     assert!(h.log.borrow()[3].ends_with("/B"));
-    assert_eq!(go("A", true), 9);
+    assert_eq!(go("A", How::Fresh), 9);
 }
 
 /// Поиск, оборванный лимитом, продолжается с того же места: сделанные запросы не повторяются.
@@ -914,28 +910,36 @@ fn stats_with_two_ids_share_one_group() {
     assert_eq!(shape(2), [(0, None), (4, Some(2))]);
 }
 
-/// Три поиска за минуту идут сами, четвёртый ждёт кнопку. Память кнопки не ждёт, после лимита клик возвращает автопоиск.
+/// Четыре поиска за минуту, и следующий новый предмет ждёт кнопку. Память кнопки не ждёт, после лимита клик возвращает автопоиск.
 #[test]
-fn fourth_search_waits_for_the_button() {
+fn many_searches_wait_for_the_button() {
     let p = Pack::load();
     let it = parse(&p, SWORD).unwrap();
     let (pl, shop) = (plan(&p, &it, 0.1, None), Shop::default());
     let (h, mut d) = (Strict::new(), Desk::default());
-    let mut go = |league: &str, again: bool| d.search(&h, league, &pl, &it, &shop, again).map(|_| h.sent());
-    assert_eq!([go("A", false), go("B", false), go("C", false)], [Ok(3), Ok(6), Ok(9)]);
-    assert_eq!(go("D", false), Err(Trouble::Ask));
-    assert_eq!(go("A", false), Ok(9));
-    assert_eq!(go("D", true), Ok(12));
-    assert_eq!(go("E", false), Err(Trouble::Ask));
+    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &it, &shop, again).map(|_| h.sent());
+    for (i, l) in ["A", "B", "C", "F"].into_iter().enumerate() {
+        assert_eq!(go(l, How::Auto), Ok(3 * (i + 1)));
+    }
+    assert_eq!(go("D", How::Auto), Err(Trouble::Ask));
+    assert_eq!(go("A", How::Auto), Ok(12));
+    // кнопка с новыми условиями: недавний ответ берём из памяти, незнакомое ищем
+    assert_eq!([go("A", How::Click), go("D", How::Click), go("D", How::Click)], [Ok(12), Ok(15), Ok(15)]);
+    assert_eq!(go("E", How::Auto), Err(Trouble::Ask));
+    // игрок переключил строку и вернул обратно: точный ответ уже есть
+    let mut own = pl.clone();
+    own.chosen = true;
+    let n = h.sent();
+    assert!(d.search(&h, "A", &own, &it, &shop, How::Click).unwrap().at.is_some() && h.sent() == n);
     // лимит: клик снимает паузу и снова включает автопоиск, хотя поисков за минуту уже много
     let (h, mut d) = (Strict::new(), Desk::default());
-    let mut go = |league: &str, again: bool| d.search(&h, league, &pl, &it, &shop, again).map(|_| ());
-    assert!(go("A", false).is_ok() && go("B", false).is_ok());
+    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &it, &shop, again).map(|_| ());
+    assert!(go("A", How::Auto).is_ok() && go("B", How::Auto).is_ok());
     h.wait.set(Some(0));
-    assert!(matches!(go("C", false), Err(Trouble::Limit(_))));
+    assert!(matches!(go("C", How::Auto), Err(Trouble::Limit(_))));
     h.wait.set(None);
-    assert!(matches!(go("C", false), Err(Trouble::Limit(_))));
-    assert_eq!([go("C", true), go("D", false)], [Ok(()), Ok(())]);
+    assert!(matches!(go("C", How::Auto), Err(Trouble::Limit(_))));
+    assert_eq!([go("C", How::Fresh), go("D", How::Auto)], [Ok(()), Ok(())]);
     assert!(d.busy(Instant::now()) && !d.busy(Instant::now() + Duration::from_secs(12)));
 }
 
@@ -967,10 +971,6 @@ fn modes_change_numbers_only() {
                 assert!(min <= v * k + 0.01 && min > v * k - 1.01, "{n} {m:?}: {} {v} -> {min}", r.text);
             }
         }
-        // база для крафта выбирает строки сама, а обратно возвращаются прежние
-        pl.pick(&it, true);
-        pl.pick(&it, false);
-        assert_eq!(pl.marks(), on, "{n}");
     }
 }
 
@@ -1331,4 +1331,38 @@ fn book_skips_undiscovered() {
     for s in ["Уникальный шлем", "Чужая неведомая награда", "Неведомое (1)", "Сфера хаоса (1)"] {
         assert_eq!(one(s), 1, "{s}");
     }
+}
+
+/// Лот нашёлся по броне с качеством 20%, а на нём самом написано меньше: карточка показывает оба числа.
+#[test]
+fn lot_shows_numbers_at_full_quality() {
+    let shield = |own: &str, ar: f32| Lot::read(&serde_json::json!({"properties": [{"name": "[Armour]", "values": [[own, 1]]}], "extended": {"ar": ar}}));
+    let say = |l: Lot, ru| l.value(&l.props[0], ru);
+    assert_eq!(say(shield("982", 1178.0), true), "982 (1178 при качестве 20%)");
+    assert_eq!(say(shield("982", 1178.0), false), "982 (1178 at 20% quality)");
+    assert_eq!(say(shield("1247", 1247.0), true), "1247");
+    // настоящий меч с trade2: качество 2%, физический УВС 358, а в поиске 421
+    let sword = |dmg: &str, dps: [f32; 3]| {
+        let v = serde_json::json!({"properties": [{"name": "[Physical] Damage", "values": [[dmg, 1]]}, {"name": "Attacks per Second", "values": [["1.25", 0]]}], "extended": {"dps": dps[0], "pdps": dps[1], "edps": dps[2]}});
+        Lot::read(&v).power(true).unwrap().1
+    };
+    assert_eq!(sword("198-375", [479.38, 421.25, 58.13]), "416 (479 при качестве 20%)  ·  физ. 358, стихии 58");
+    assert_eq!(sword("226-460", [428.75, 428.75, 0.0]), "429");
+}
+
+/// У своей вещи без полного качества число тоже пересчитано, и строка об этом говорит.
+#[test]
+fn own_item_says_it_counts_quality() {
+    let p = Pack::load();
+    let name = |t: &str| {
+        let it = parse(&p, t).unwrap();
+        let pl = plan(&p, &it, 0.1, None);
+        let r = pl.rows.iter().find(|r| r.target == Target::Num("equipment_filters", "ar")).unwrap();
+        (r.text.clone(), r.value.unwrap().round())
+    };
+    let raw = SHIELD.replace("Corrupted", "");
+    assert_eq!(name(&raw).0, "Armour:");
+    let low = raw.replace("+20%", "+0%");
+    let (text, v) = name(&low);
+    assert!(text == "Armour at 20% quality:" && v > 1300.0, "{text} {v}");
 }

@@ -1,7 +1,7 @@
 //! Карточка чужого лота: всё, что игра показывает о вещи, из уже полученного ответа trade2.
 //! Ни одного запроса сверх поиска: здесь только разбор и готовые русские подписи.
 
-use crate::eval::{ele_res, num};
+use crate::eval::{attribute, ele_res, num};
 use crate::pack::{Ns, Pack};
 use crate::parse::translate;
 use serde_json::Value;
@@ -53,6 +53,8 @@ pub struct Lot {
     pub mods: Vec<Mod>,
     /// УВС: всего, физический, стихии.
     pub dps: [f32; 3],
+    /// Броня, уклонение и щит, как их сравнивает trade2: у неосквернённых вещей пересчитаны на качество 20%.
+    pub full: [f32; 3],
     pub corrupted: bool,
     pub mirrored: bool,
     pub sanctified: bool,
@@ -133,6 +135,7 @@ impl Lot {
             skills: list(&i["grantedSkills"]).map(|s| pair(s).value).filter(|s| !s.is_empty()).collect(),
             mods,
             dps: [e("dps"), e("pdps"), e("edps")],
+            full: [e("ar"), e("ev"), e("es")],
             corrupted: flag("corrupted"),
             mirrored: flag("mirrored") || flag("duplicated"),
             sanctified: flag("sanctified"),
@@ -148,7 +151,7 @@ impl Lot {
             let end = m.text.char_indices().find(|(i, c)| !(c.is_ascii_digit() || *c == '.' || *i == 0 && matches!(c, '+' | '-'))).map_or(m.text.len(), |x| x.0);
             let Ok(v) = m.text[..end].trim_start_matches('+').parse::<f32>() else { continue };
             let form = format!("#{}", &m.text[end..]);
-            for (sum, k) in [(&mut res, ele_res(&form)), (&mut attr, attributes(&form))] {
+            for (sum, k) in [(&mut res, ele_res(&form)), (&mut attr, attribute(&form))] {
                 if k > 0.0 {
                     sum.0 += v * k;
                     sum.1 += 1;
@@ -230,24 +233,51 @@ impl Lot {
         out
     }
 
+    /// Поиск идёт по числу при качестве 20%. Если на вещи написано другое, говорим оба: «982 (1178 при качестве 20%)».
+    fn both(own: String, now: f32, full: f32, ru: bool) -> String {
+        if full <= now + 1.0 {
+            own
+        } else if ru {
+            format!("{own} ({full:.0} при качестве 20%)")
+        } else {
+            format!("{own} ({full:.0} at 20% quality)")
+        }
+    }
+
+    /// Значение свойства, у защиты вместе с тем, по которому лот нашёлся.
+    pub fn value(&self, p: &Prop, ru: bool) -> String {
+        let k = match p.name.as_str() {
+            "Armour" => 0,
+            "Evasion Rating" | "Evasion" => 1,
+            "Energy Shield" => 2,
+            _ => return p.value.clone(),
+        };
+        match p.value.parse::<f32>() {
+            Ok(v) => Self::both(p.value.clone(), v, self.full[k], ru),
+            Err(_) => p.value.clone(),
+        }
+    }
+
+    /// Физический УВС с настоящим качеством вещи: средний урон на скорость атаки.
+    fn phys_now(&self) -> Option<f32> {
+        let get = |n: &str| self.props.iter().find(|p| p.name == n).map(|p| p.value.as_str());
+        let (a, b) = get("Physical Damage")?.split_once('-')?;
+        Some((a.trim().parse::<f32>().ok()? + b.trim().parse::<f32>().ok()?) / 2.0 * get("Attacks per Second")?.parse::<f32>().ok()?)
+    }
+
     /// «УВС: 651» и из чего он состоит.
     pub fn power(&self, ru: bool) -> Option<(String, String)> {
-        let [all, phys, ele] = self.dps;
-        if all <= 0.0 {
+        let [full, full_phys, ele] = self.dps;
+        if full <= 0.0 {
             return None;
         }
+        // скорость атаки на вещи округлена, поэтому разницу меньше процента не показываем
+        let phys = self.phys_now().filter(|p| *p < full_phys * 0.99).unwrap_or(full_phys);
+        let all = full - full_phys + phys;
         let part = |v: f32, r: &str, e: &str| (v > 0.0 && v < all).then(|| format!("{} {v:.0}", if ru { r } else { e }));
         let parts: Vec<String> = [part(phys, "физ.", "phys"), part(ele, "стихии", "elemental")].into_iter().flatten().collect();
-        Some((if ru { "УВС" } else { "DPS" }.into(), if parts.is_empty() { format!("{all:.0}") } else { format!("{all:.0}  ({})", parts.join(", ")) }))
-    }
-}
-
-fn attributes(form: &str) -> f32 {
-    match form {
-        "# to all Attributes" => 3.0,
-        "# to Strength and Dexterity" | "# to Strength and Intelligence" | "# to Dexterity and Intelligence" => 2.0,
-        "# to Strength" | "# to Dexterity" | "# to Intelligence" => 1.0,
-        _ => 0.0,
+        let total = Self::both(format!("{all:.0}"), all, full, ru);
+        Some((if ru { "УВС" } else { "DPS" }.into(), if parts.is_empty() { total } else { format!("{total}  ·  {}", parts.join(", ")) }))
     }
 }
 
