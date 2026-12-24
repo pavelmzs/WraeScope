@@ -137,6 +137,10 @@ pub struct Panel {
     /// Условия последнего поиска, см. `terms`.
     pub asked: String,
     pub pinned: bool,
+    /// Лотов не было, а игрок снова нажал «Обновить»: второй щелчок подтвердит повтор.
+    pub again: Option<Instant>,
+    /// Клавиша проверки, как в настройках: для подсказок.
+    pub hotkey: String,
     pub shop: Shop,
     pub show_hidden: bool,
     /// Какой лот раскрыт.
@@ -192,6 +196,8 @@ impl Panel {
             custom: false,
             asked: String::new(),
             pinned: false,
+            again: None,
+            hotkey: String::new(),
             shop: Shop::default(),
             show_hidden: false,
             open: None,
@@ -360,6 +366,7 @@ impl Panel {
         let from = self.hits.len();
         let top = y - self.scroll;
         let mut y = top;
+        let mut pinned = None;
         if let Some(m) = self.message.clone() {
             let h = c.measure(&m, F_ROW, width - 40.0, true).1;
             c.text(&m, F_ROW, Rect::new(x0 + 20.0, y + 6.0, width - 40.0, h), Align::Center, true, DIM);
@@ -381,16 +388,14 @@ impl Panel {
             }
         }
         if self.item.is_some() {
-            if self.plan.as_ref().is_some_and(|p| p.searchable()) {
-                y = self.go(c, x0, y, width, ru);
+            // не помещается на экране — кнопка и цена стоят внизу окна, а строки прокручиваются над ними
+            let h = self.foot_height();
+            if y + h > bottom + 0.5 && h < body.h * 0.7 {
+                pinned = Some(bottom - h);
+                y += h;
+            } else {
+                y = self.foot(c, market, x0, y, width, ru);
             }
-            let r = Rect::new(x0 + 10.0, y, width - 20.0, 78.0);
-            c.fill(r, 8.0, CARD);
-            self.price(c, r, market, ru);
-            if self.dirty && matches!(self.state, State::Done(..)) {
-                self.outdated(c, r, ru);
-            }
-            y += r.h + 8.0;
             if self.plan.as_ref().is_some_and(|p| p.searchable()) {
                 y = self.market_bar(c, x0, y, width, ru);
                 let (found, e, fresh) = match (&self.state, &self.old) {
@@ -404,12 +409,19 @@ impl Panel {
             }
         }
         let content = y - top;
+        if let Some(y) = pinned {
+            c.fill(Rect::new(x0 + 1.0, y - 7.0, width - 8.0, bottom - y + 7.0), 0.0, Color(BG.0, 1.0));
+            c.line((x0 + 10.0, y - 7.0), (x0 + width - 10.0, y - 7.0), 1.0, LINE);
+        }
         c.unclip();
         // прокрученное под шапку не должно ловить нажатия
         for h in &mut self.hits[from..] {
-            let (a, b) = (h.0.y.max(body.y), (h.0.y + h.0.h).min(body.y + body.h));
+            let (a, b) = (h.0.y.max(body.y), (h.0.y + h.0.h).min(pinned.map_or(body.y + body.h, |y| y - 7.0)));
             h.0.y = a;
             h.0.h = (b - a).max(0.0);
+        }
+        if let Some(y) = pinned {
+            self.foot(c, market, x0, y, width, ru);
         }
         self.max_scroll = (content - body.h).max(0.0);
         if self.max_scroll > 1.0 {
@@ -538,6 +550,9 @@ impl Panel {
         } else if hot {
             c.fill(mark, 4.0, Color(0xFFFFFF, 0.07));
         }
+        if self.weak() == Some(i) {
+            c.stroke(mark, 4.0, 1.5, RUNE);
+        }
         if stained {
             c.stroke(mark, 4.0, 1.0, Color(BAD.0, 0.6));
         }
@@ -640,6 +655,64 @@ impl Panel {
         !self.dirty && self.plan.as_ref().is_some_and(|p| p.strict()) && matches!(&self.state, State::Done(f, _) if f.total < 3)
     }
 
+    /// Поиск прошёл, условия те же, а лотов ни одного.
+    pub fn empty(&self) -> bool {
+        !self.dirty && matches!(&self.state, State::Done(f, _) if f.total == 0)
+    }
+
+    /// Самая неважная из отмеченных строк: её и стоит снять первой. Снимает только сам игрок.
+    /// У уникальных вещей оценка значит удачность числа, а не важность, там не подсказываем.
+    fn weak(&self) -> Option<usize> {
+        if !self.empty() || self.spotless() || self.item.as_ref().is_none_or(|i| i.rarity == Rarity::Unique) {
+            return None;
+        }
+        let rows = &self.plan.as_ref()?.rows;
+        let on: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].on && rows[i].value.is_some() && rows[i].score >= 0.0).collect();
+        on.iter().copied().filter(|_| on.len() > 1).min_by(|a, b| rows[*a].score.total_cmp(&rows[*b].score))
+    }
+
+    // ------------------------------------------------------------------ кнопка, цена и что делать дальше
+    fn foot_height(&self) -> f32 {
+        let go = if self.plan.as_ref().is_some_and(|p| p.searchable()) { 46.0 } else { 0.0 };
+        go + 86.0 + if self.spotless() || self.lonely() { 44.0 } else { 0.0 }
+    }
+
+    fn foot(&mut self, c: &mut Canvas, market: &Market, x0: f32, mut y: f32, width: f32, ru: bool) -> f32 {
+        if self.plan.as_ref().is_some_and(|p| p.searchable()) {
+            y = self.go(c, x0, y, width, ru);
+        }
+        let r = Rect::new(x0 + 10.0, y, width - 20.0, 78.0);
+        c.fill(r, 8.0, CARD);
+        if self.empty() {
+            c.fill(r, 8.0, Color(BAD.0, 0.1));
+            c.stroke(r, 8.0, 1.0, Color(BAD.0, 0.7));
+        }
+        self.price(c, r, market, ru);
+        if self.dirty && matches!(self.state, State::Done(..)) {
+            self.outdated(c, r, ru);
+        }
+        y += r.h + 8.0;
+        // под ценой, отдельно от кнопки поиска и другого цвета: вместо «Обновить» её не нажать
+        let spotless = self.spotless();
+        if spotless || self.lonely() {
+            let ready = self.wait() == 0;
+            let r = Rect::new(x0 + (width - 300.0) / 2.0, y, 300.0, 34.0);
+            let hot = ready && self.hit(r, if spotless { Act::Any } else { Act::Similar });
+            let ink = if ready { RUNE } else { FAINT };
+            c.fill(r, 8.0, Color(ink.0, if hot { 0.4 } else if ready { 0.22 } else { 0.06 }));
+            c.stroke(r, 8.0, 1.0, ink);
+            let s = match (spotless, ru) {
+                (true, true) => "Искать любые",
+                (true, _) => "Search any",
+                (_, true) => "Показать похожие",
+                _ => "Show similar",
+            };
+            c.text(s, font(15.0, true), r, Align::Center, false, if ready { TEXT } else { DIM });
+            y += 44.0;
+        }
+        y
+    }
+
     /// Искали только осквернённые, и не нашлось ни одной.
     fn spotless(&self) -> bool {
         !self.dirty
@@ -659,6 +732,7 @@ impl Panel {
             State::Busy => t("Ищу…", "Searching…").into(),
             State::Fail(_) if !self.dirty => t("Повторить", "Retry").into(),
             State::Exchange(_) => t("Найти лоты", "Find listings").into(),
+            State::Done(..) if self.empty() && self.again.is_some() => t("Точно искать ещё раз?", "Search again?").into(),
             State::Done(..) if !self.dirty && self.limit.is_none() => t("Обновить", "Refresh").into(),
             _ => t("Искать", "Search").to_string(),
         };
@@ -666,7 +740,7 @@ impl Panel {
         let r = Rect::new(x0 + (width - w) / 2.0, y, w, 38.0);
         let hot = left == 0 && !busy && self.hit(r, Act::Refresh);
         // золотая — поиск ждёт нажатия, серая — цена уже свежая
-        let need = left == 0 && !busy && (self.dirty || self.limit.is_some() || !matches!(self.state, State::Done(..)));
+        let need = left == 0 && !busy && (self.dirty || self.limit.is_some() || self.again.is_some() || !matches!(self.state, State::Done(..)));
         c.fill(r, 8.0, match (need, hot) {
             (true, hot) => Color(GOLD.0, if hot { 0.45 } else { 0.3 }),
             (_, true) => CARD_HOT,
@@ -736,8 +810,9 @@ impl Panel {
             // отказ относился к прежним условиям
             State::Fail(_) if self.dirty => line(c, 20.0, 38.0, t("Условия изменены, нажми «Искать»", "Filters changed, press Search"), F_BOLD, DIM),
             State::Ask => {
-                line(c, 10.0, 26.0, t("Нажми «Искать»", "Press Search"), font(16.0, true), TEXT);
-                line(c, 38.0, 34.0, t("Поисков подряд было много, берегу лимит trade2. Через минуту новые предметы снова ищутся сами", "Many searches in a row, saving the trade2 limit. New items search by themselves again in a minute"), F_SMALL, DIM);
+                let s = if ru { format!("Нажми «Искать» или ещё раз {}", self.hotkey) } else { format!("Press Search or {} again", self.hotkey) };
+                line(c, 10.0, 26.0, &s, font(16.0, true), TEXT);
+                line(c, 38.0, 34.0, t("Поисков подряд было много, берегу лимит trade2. Чуть позже новые предметы снова будут искаться сами", "Many searches in a row, saving the trade2 limit. A bit later new items will search by themselves again"), F_SMALL, DIM);
             }
             State::Fail(e) => {
                 line(c, 5.0, 20.0, t("Цена не получена", "No price"), F_BOLD, BAD);
@@ -766,21 +841,28 @@ impl Panel {
                 }
             }
             State::Done(f, None) => {
-                let (a, b) = if self.spotless() {
-                    (t("Осквернённых таких вещей на продаже нет", "No corrupted items like this for sale"), t("Нажми «Искать любые», чтобы добавить неосквернённые", "Press Search any to include uncorrupted ones"))
+                let weak = self.weak().is_some();
+                let (a, b) = if f.total == 0 && self.again.is_some() {
+                    (t("Лотов нет", "Nothing for sale"), t("Условия те же, ответ почти наверняка будет тот же. Нажми ещё раз, если нужен повтор", "Same filters, most likely the same answer. Press again to repeat"))
+                } else if self.spotless() {
+                    (t("Лотов нет", "Nothing for sale"), t("Осквернённых таких вещей не продают. «Искать любые» добавит неосквернённые", "No corrupted items like this. Search any adds uncorrupted ones"))
                 } else if self.lonely() && f.total == 0 {
-                    (t("Точно таких вещей на продаже нет", "Nothing exactly like this for sale"), t("Сними пару строк, уменьши числа или нажми «Показать похожие»", "Untick a few lines, lower the numbers or press Show similar"))
+                    (t("Лотов нет", "Nothing for sale"), if weak {
+                        t("Точно таких вещей не продают. Нажми «Показать похожие» или сними строку в рамке", "Nothing exactly like this. Press Show similar or untick the framed line")
+                    } else {
+                        t("Точно таких вещей не продают. Нажми «Показать похожие» или уменьши числа", "Nothing exactly like this. Press Show similar or lower the numbers")
+                    })
                 } else if f.total == 0 && self.item.as_ref().is_some_and(crate::eval::on_exchange) {
                     (t("На бирже этой вещи нет", "Not on the exchange"), t("За последние сутки цены на неё нет, отдельных лотов тоже не нашлось.", "No price for the last day and no listings either."))
                 } else if f.total == 0 {
-                    (t("Похожих вещей нет", "No similar items"), t("Сними пару строк или уменьши числа. Возможно, вещь редкая и дорогая.", "Untick a few lines or lower the numbers."))
+                    (t("Лотов нет, даже похожих", "Nothing for sale, not even similar"), if weak { t("Сними строку в рамке или уменьши числа, потом нажми «Искать»", "Untick the framed line or lower the numbers, then press Search") } else { t("Уменьши числа и нажми «Искать». Возможно, вещь редкая и дорогая", "Lower the numbers and press Search") })
                 } else if m.len() == 0 {
                     (t("Нет курса валют", "No currency rates"), t("Лоты ниже, но сложить их в одну цену не могу: курсы ещё не загрузились.", "Listings are below; the rates have not loaded yet."))
                 } else {
                     (t("Лоты есть, но цену не сравнить", "Listings have no comparable price"), t("Посмотри список ниже", "See the list below"))
                 };
-                line(c, 10.0, 26.0, a, font(16.0, true), TEXT);
-                line(c, 38.0, 20.0, b, F_SMALL, DIM);
+                line(c, 8.0, 24.0, a, font(17.0, true), if f.total == 0 { BAD } else { TEXT });
+                line(c, 34.0, 20.0, b, F_SMALL, TEXT);
                 if let Some(a) = f.at.and_then(|t| old(t, ru)) {
                     line(c, 58.0, 16.0, &a, F_SMALL, FAINT);
                 }
@@ -874,15 +956,6 @@ impl Panel {
         let hot = self.hit(web, Act::Web);
         c.text(how, F_SMALL, web, Align::Center, false, if hot { GOLD } else { DIM });
         c.line((web.x + 6.0, y + 19.0), (web.x + 6.0 + w, y + 19.0), 1.0, if hot { GOLD } else { LINE });
-        // строки выбрал игрок, а таких вещей почти нет: похожие — только по его просьбе
-        let spotless = self.spotless();
-        if spotless || self.lonely() {
-            let r = Rect::new(x0 + width - 130.0, y, 120.0, 22.0);
-            let ready = self.wait() == 0;
-            let hot = ready && self.hit(r, if spotless { Act::Any } else { Act::Similar });
-            c.fill(r, 5.0, if hot { CARD_HOT } else { CARD });
-            c.text(if spotless { t("Искать любые", "Search any") } else { t("Показать похожие", "Show similar") }, F_SMALL, r, Align::Center, false, if ready { GOLD } else { FAINT });
-        }
         y += 28.0;
 
         let money = match self.shop.currency {

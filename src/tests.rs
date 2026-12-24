@@ -2499,6 +2499,47 @@ fn field_selects_like_windows() {
     assert_eq!(e.text, "17.5");
 }
 
+#[test]
+fn window_stays_where_it_was_put() {
+    use crate::stay::*;
+    let game = (0, 0, 2560, 1440);
+    // узкое окно у инвентаря растёт влево, вещи остаются открытыми
+    let p = Place::usual(game, 2000);
+    let edge = 2560 - side(game);
+    assert_eq!((p.at(game, 428).0 + 428, p.at(game, 570).0 + 570), (edge, edge));
+    let p = Place::usual(game, 300);
+    assert_eq!((p.at(game, 428).0, p.at(game, 570).0), (side(game), side(game)));
+    // перетащили, перезапустили — место то же
+    let p = Place::moved(game, (1900, 200), 570);
+    assert!(p.right);
+    assert_eq!(Place::load(&p.save()), Some(p));
+    assert_eq!(p.at(game, 570), (1900, 200));
+    // игра в окне сдвинулась — окно цены вместе с ней
+    assert_eq!(p.at((100, 50, 2560, 1440), 570), (2000, 250));
+    for bad in ["", "left", "left 5", "up 1 2", "left a b", "right 999999999999 0", "left 2000000 0"] {
+        assert_eq!(Place::load(bad), None, "{bad}");
+    }
+    // экран стал меньше или второй монитор отключили
+    let small = (0, 0, 1920, 1080);
+    let far = Place { right: false, x: 3000, y: 1300 };
+    assert_eq!(fit(far.at(small, 570), (570, 900), small), (1350, 180));
+    assert_eq!(fit((-900, -50), (570, 900), small), (0, 0));
+    assert_eq!(fit((40, 40), (2000, 1200), small), (0, 0));
+    assert_eq!(fit((700, 60), (570, 900), small), (700, 60));
+}
+
+#[test]
+fn clicks_on_stash_and_inventory_keep_the_window() {
+    use crate::stay::*;
+    for game in [(0, 0, 2560, 1440), (0, 0, 1920, 1080), (300, 100, 1600, 900), (0, 0, 3440, 1440)] {
+        let (l, r, m) = (game.0 + 50, game.0 + game.2 - 50, game.0 + game.2 / 2);
+        assert!(!closes(true, game, l) && !closes(true, game, r));
+        assert!(closes(true, game, m));
+        // тайник не открыт: закрывает любой щелчок по игре, как раньше
+        assert!(closes(false, game, l) && closes(false, game, r) && closes(false, game, m));
+    }
+}
+
 /// В книге одна награда (24.12.2026, снимок игрока): целиком Windows такую страницу не читает, а вырезанную строку читает.
 #[test]
 fn book_with_one_row() {

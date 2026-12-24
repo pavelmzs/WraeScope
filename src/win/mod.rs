@@ -20,6 +20,7 @@ use crate::league::{self, Arrived};
 use crate::pack::Pack;
 use crate::parse;
 use crate::price::Market;
+use crate::stay::{self, Area, Place};
 use crate::trade::{web_link, How, Trouble};
 use crate::{tags, uniq};
 use config::Config;
@@ -135,7 +136,14 @@ struct App {
     press: bool,
     tracking: bool,
     /// Окно сейчас тащат за заголовок.
-    moving: bool,
+    /// За какое место окна его тащат (от левого верхнего угла) и откуда взяли.
+    moving: Option<(POINT, (i32, i32))>,
+    /// Где окну стоять, относительно игры `frame`; `kept` — куда его перетащил игрок, помнится и после перезапуска.
+    place: Place,
+    kept: Option<Place>,
+    frame: Area,
+    /// Игрок проверяет вещи в тайнике или инвентаре: щелчки по ним окно не закрывают.
+    sorting: bool,
     /// О занятой клавише предупреждаем один раз.
     warned: bool,
     /// Панель вызвана из игры: значит, вместе с игрой её и прятать.
@@ -156,6 +164,25 @@ enum Spot {
     Ritual((f32, f32, f32), Vec<(usize, usize)>),
     /// Место книги (x, y, ширина) и строки последнего снимка.
     Book((f32, f32, f32), Vec<crate::scan::Found>),
+}
+
+/// Место окна, которое выбрал игрок.
+fn place_file() -> std::path::PathBuf {
+    config::dir().join("window.txt")
+}
+
+fn area_of(r: RECT) -> Area {
+    (r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// Экран, на котором лежит прямоугольник, а если он за краем, то ближайший.
+fn screen_of((x, y, w, h): Area) -> Area {
+    unsafe {
+        let mon = MonitorFromRect(&RECT { left: x, top: y, right: x + w, bottom: y + h }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        area_of(mi.rcMonitor)
+    }
 }
 
 /// Отдать Windows память, которая сейчас не нужна.
@@ -257,11 +284,21 @@ impl App {
         let text = std::env::var("DEMO_ITEM").ok().and_then(|f| std::fs::read_to_string(f).ok()).ok_or(String::from("нет файла")).or(text);
         self.from_game = !from_clipboard && is_game(unsafe { GetForegroundWindow() });
         self.front |= self.from_game;
+        self.arm();
         let item = text.and_then(|t| parse::parse(self.pack, &t));
+        // программа ждала кнопку, а игрок снова нажал клавишу на той же вещи: это и есть его «Искать»
+        if let (true, State::Ask, Ok(new), Some(old)) = (self.visible, &self.panel.state, &item, &self.panel.item) {
+            if format!("{new:?}") == format!("{old:?}") {
+                log("повторное нажатие вместо кнопки");
+                self.press();
+                return self.redraw();
+            }
+        }
         let p = &mut self.panel;
         p.gen += 1;
         p.scroll = 0.0;
         p.dirty = false;
+        p.again = None;
         p.show_hidden = false;
         p.shop = eval::Shop::default(); // личный обмен включают на один предмет, на следующий он не переходит
         p.old = None;
@@ -297,6 +334,14 @@ impl App {
         self.show();
     }
 
+    /// Курсор на вещи в тайнике или инвентаре: дальше щелчки по ним окно не закрывают.
+    fn arm(&mut self) {
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        self.sorting = self.from_game && stay::on_side(area_of(self.area().0), p.x);
+        unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) }; // старые нажатия не считаем
+    }
+
     /// Курсор там, где в экспедиции открывается книга «Рунотворческие комбинации».
     fn over_book(&self) -> bool {
         let mut p = POINT::default();
@@ -315,6 +360,7 @@ impl App {
         self.panel.gen += 1;
         self.from_game = !self.game.is_invalid() && is_game(unsafe { GetForegroundWindow() });
         self.front |= self.from_game;
+        self.arm();
         let a = self.area().0;
         let b = ocr::book(a);
         let b = book.then_some(RECT { left: b.left - a.left, top: b.top - a.top, right: b.right - a.left, bottom: b.bottom - a.top });
@@ -419,7 +465,8 @@ impl App {
         if fresh {
             // справа от книги и от плашек с ценами её строк
             let a = self.area().0;
-            self.pos.0 = (ocr::book(a).right + (a.bottom - a.top) / 13).min(a.right - self.size.0).max(a.left);
+            let b = ocr::book(a);
+            self.beside(b, b.right + (a.bottom - a.top) / 13);
             self.redraw();
         }
         let b = ocr::book(self.area().0);
@@ -454,7 +501,8 @@ impl App {
         if fresh {
             // справа от сетки, чтобы не закрыть награды
             let a = self.area().0;
-            self.pos.0 = (a.left + at.right + (at.right - at.left) / 24).min(a.right - self.size.0).max(a.left);
+            let grid = RECT { left: a.left + at.left, top: a.top + at.top, right: a.left + at.right, bottom: a.top + at.bottom };
+            self.beside(grid, grid.right + (at.right - at.left) / 24);
         }
         self.redraw();
         let a = self.area().0;
@@ -464,10 +512,13 @@ impl App {
 
     /// Взять у сайта готовые цены уникальных вещей, не чаще раза в полчаса. Старые тем временем уже на экране.
     /// Ждёт цены вещь из открытого списка — раз в минуту: сайт ищет её прямо сейчас, а лимит trade2 это не тратит.
+    fn quotes_every(&self) -> u64 {
+        if self.panel.unpriced > 0 || self.panel.hunt == Hunt::Site { 60 } else { 1800 }
+    }
+
     fn ask_quotes(&mut self) {
         let now = net::now();
-        let every = if self.panel.unpriced > 0 || self.panel.hunt == Hunt::Site { 60 } else { 1800 };
-        if !self.quotes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_quotes) > every {
+        if !self.quotes_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_quotes) > self.quotes_every() {
             self.asked_quotes = now;
             self.quotes_due = self.net.price.send(PriceJob::Uniques { site: self.cfg.site.clone() }).is_ok();
         }
@@ -684,6 +735,7 @@ impl App {
         self.panel.gen += 1;
         self.panel.asked = self.panel.terms();
         self.panel.dirty = false;
+        self.panel.again = None;
         self.panel.open = None;
         if let State::Done(f, _) = std::mem::replace(&mut self.panel.state, State::Busy) {
             self.panel.old = Some(f);
@@ -742,20 +794,21 @@ impl App {
                     area = RECT { left: o.x, top: o.y, right: o.x + r.right, bottom: o.y + r.bottom };
                 }
             }
-            let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+            let ah = area.bottom - area.top;
             self.limit = ah - ah / 9;
-            let w = ((self.panel.width() + 2.0 * MARGIN) * self.scale()).ceil() as i32;
-            // инвентарь и тайник занимают по бокам ~0.616 высоты окна: встаём рядом, не закрывая их
-            let side = (ah as f32 * 0.616) as i32;
-            let x = if cur.x > area.left + aw / 2 { area.right - side - w } else { area.left + side };
-            let x = x.clamp(area.left, (area.right - w).max(area.left));
             if !self.visible {
-                self.pos = (x, area.top + ah / 18);
+                self.frame = area_of(area);
+                self.place = self.kept.unwrap_or(Place::usual(self.frame, cur.x));
             }
         }
-        if !self.visible {
+        let fresh = !self.visible;
+        if fresh {
             self.visible = true;
             self.alpha = 85; // не с нуля: цену видно с первого же кадра
+        }
+        // вещь, на которую смотрит игрок, своё место не закрывает: в этот раз окно встанет как обычно
+        if fresh && self.kept.is_some() && self.from_game && self.panel.item.is_some() && self.covers((cur.x, cur.y, 1, 1)) {
+            self.place = Place::usual(self.frame, cur.x);
         }
         self.redraw();
         unsafe {
@@ -771,14 +824,78 @@ impl App {
         self.raise();
     }
 
+    /// Закроет ли окно эту часть экрана, когда в нём появятся лоты.
+    fn covers(&self, what: Area) -> bool {
+        let w = ((self.panel.width() + 2.0 * MARGIN) * self.scale()).ceil() as i32;
+        let (x, y) = self.place.at(self.frame, w);
+        let (x, y) = stay::fit((x, y), (w, self.limit), screen_of((x, y, w, self.limit)));
+        stay::overlap((x, y, w, self.limit), what)
+    }
+
+    /// Поставить окно рядом с наградами. Своё место игрока важнее, если оно их не закрывает.
+    fn beside(&mut self, what: RECT, left: i32) {
+        if let Some(p) = self.kept {
+            self.place = p;
+            if !self.covers(area_of(what)) {
+                return;
+            }
+        }
+        self.place = Place { right: false, x: left - self.frame.0, y: self.frame.3 / 18 };
+    }
+
+    /// Окно идёт за курсором. Дрожание руки при простом щелчке по заголовку его не сдвигает.
+    fn drag_to(&mut self) {
+        let (Some((grip, from)), mut c) = (self.moving, POINT::default()) else { return };
+        if unsafe { GetCursorPos(&mut c) }.is_err() {
+            return;
+        }
+        let to = (c.x - grip.x, c.y - grip.y);
+        if to == self.pos || self.pos == from && (to.0 - from.0).abs().max((to.1 - from.1).abs()) < 4 {
+            return;
+        }
+        self.pos = to;
+        let _ = unsafe { SetWindowPos(self.hwnd, None, to.0, to.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    fn dropped(&mut self) {
+        if let Some((_, from)) = self.moving.take() {
+            if self.pos != from {
+                self.keep_place();
+            }
+            self.redraw();
+        }
+    }
+
+    /// Окно перетащили: здесь оно откроется и в следующий раз, и после перезапуска.
+    fn keep_place(&mut self) {
+        self.place = Place::moved(self.frame, self.pos, self.size.0);
+        self.kept = Some(self.place);
+        if let Err(e) = std::fs::write(place_file(), self.place.save()) {
+            log(&format!("место окна не записалось: {e}"));
+        }
+    }
+
     /// Поверх всех окон, Esc закрывает.
     fn raise(&mut self) {
         self.behind = false;
         unsafe {
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            if !self.esc {
-                self.esc = RegisterHotKey(Some(self.hwnd), HOT_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok();
-            }
+        }
+        self.take_esc();
+    }
+
+    fn take_esc(&mut self) {
+        if !self.esc {
+            self.esc = unsafe { RegisterHotKey(Some(self.hwnd), HOT_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32) }.is_ok();
+        }
+    }
+
+    /// Игрок занялся другим: цифры, правка и Esc возвращаются игре или той программе, куда он ушёл.
+    fn give_keys(&mut self) {
+        self.free_esc();
+        if self.panel.edit.is_some() {
+            self.commit(false);
+            self.redraw();
         }
     }
 
@@ -803,21 +920,19 @@ impl App {
             if self.behind {
                 self.raise();
             }
+            if self.panel.pinned && !self.front {
+                self.give_keys();
+            }
             return;
         }
         unsafe {
             if !IsWindow(Some(self.game)).as_bool() {
-                log("игра закрыта: окно закрыто вместе с ней");
-                return self.hide();
+                return self.hide("игры нет");
             }
             if !self.behind {
                 self.behind = true;
                 // клавиши нужны той программе, куда ушёл игрок
-                self.free_esc();
-                if self.panel.edit.is_some() {
-                    self.commit(false);
-                    self.redraw();
-                }
+                self.give_keys();
             }
             if IsIconic(self.game).as_bool() || !IsWindowVisible(self.game).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -846,7 +961,7 @@ impl App {
         dx >= 0.0 && dy >= 0.0 && dx < crate::icons::COLS as f32 && dy < crate::icons::ROWS as f32
     }
 
-    /// Щелчок с прошлой проверки. Без булавки окно закрывает только щелчок по самой игре,
+    /// Щелчок с прошлой проверки. Без булавки окно закрывает только щелчок по самой игре мимо тайника и инвентаря,
     /// и только если игрок уже был в ней: щелчок, которым в игру вернулись, не считается.
     fn watch(&mut self) {
         // событие Windows о смене окна может опоздать или потеряться, а щелчок судим по тому, что впереди сейчас
@@ -865,7 +980,15 @@ impl App {
         // С булавкой список остаётся, а плашки снимает и щелчок по игре мимо сетки: окно могли закрыть.
         let closed = self.marks.check(p) && (self.front || !self.from_game);
         if closed && !self.panel.pinned {
-            return self.hide();
+            return self.hide("Esc или пробел над наградами");
+        }
+        // пробел закрывает тайник и инвентарь: беречь там больше нечего, дальше закрывает любой щелчок по игре
+        if self.sorting && self.front && unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } as u16 & 0x8001 != 0 {
+            self.sorting = false;
+            // список наград без самих наград на экране не нужен, даже если плашки уже сняты
+            if self.panel.item.is_none() && !self.panel.pinned {
+                return self.hide("пробел");
+            }
         }
         if closed || fresh && past && !self.over_grid(p) && (!self.from_game || under == self.game) {
             self.unmark();
@@ -874,15 +997,22 @@ impl App {
             self.ask_quotes();
         }
         self.marks.appear(self.front || !self.from_game, self.hwnd);
-        if !fresh || self.panel.pinned {
+        if !fresh {
+            return;
+        }
+        if self.panel.pinned {
+            if past {
+                self.give_keys();
+            }
             return;
         }
         if !past && (!self.behind || under == self.hwnd) {
             return;
         }
         // вызвано не из игры (предмет из буфера): жить не с кем, закрывает любой щелчок мимо
-        if !self.from_game || (self.front && under == self.game) {
-            return self.hide();
+        let game = self.front && under == self.game;
+        if !self.from_game || game && !self.over_grid(p) && stay::closes(self.sorting, area_of(self.area().0), p.x) {
+            return self.hide(if game { "щелчок по игре" } else { "щелчок мимо" });
         }
         if self.panel.edit.is_some() {
             self.commit(false);
@@ -890,10 +1020,14 @@ impl App {
         }
     }
 
-    fn hide(&mut self) {
+    /// `why` — для журнала: жалобы на закрытие без причины видно по нему.
+    fn hide(&mut self, why: &str) {
         if !self.visible {
             return;
         }
+        log(&format!("окно закрыто: {why}"));
+        self.sorting = false;
+        self.moving = None;
         self.visible = false;
         self.behind = false;
         self.commit(false);
@@ -935,6 +1069,11 @@ impl App {
             }
             self.panel.height = need;
         }
+        if self.moving.is_none() {
+            // окно меняет ширину и растёт вниз: держится за свой край и не уходит за экран
+            let (x, y) = self.place.at(self.frame, w);
+            self.pos = stay::fit((x, y), self.size, screen_of((x, y, w, self.size.1)));
+        }
         let _ = c.present(self.hwnd, self.pos.0, self.pos.1, self.alpha.clamp(0, 255) as u8);
         self.canvas = Some(c);
         let target = self.hwnd.0 as isize;
@@ -946,9 +1085,16 @@ impl App {
         if self.panel.edit.is_some() && !matches!(a, Act::Min(_) | Act::Max(_)) {
             self.commit(true);
         }
+        if a != Act::Refresh {
+            self.panel.again = None;
+        }
+        // щёлкнули по закреплённому окну: Esc снова его
+        if self.panel.pinned && !self.behind {
+            self.take_esc();
+        }
         match a {
             Act::None | Act::Drag => {}
-            Act::Close => return self.hide(),
+            Act::Close => return self.hide("крестик"),
             Act::Pin => {
                 self.panel.pinned = !self.panel.pinned;
                 self.seat();
@@ -982,6 +1128,9 @@ impl App {
                 self.changed(false);
             }
             Act::Refresh if self.panel.wait() > 0 => {}
+            // лотов не было и условия те же: повтор только со второго, отдельного щелчка
+            Act::Refresh if self.panel.empty() && self.panel.again.is_none() => self.panel.again = Some(Instant::now()),
+            Act::Refresh if self.panel.empty() && self.panel.again.is_some_and(|t| t.elapsed() < Duration::from_millis(unsafe { GetDoubleClickTime() } as u64)) => {}
             Act::Refresh => self.press(),
             Act::Similar => {
                 if let Some(p) = &mut self.panel.plan {
@@ -1334,7 +1483,7 @@ impl App {
                     None => {
                         log("цены уникальных вещей: сайт молчит, остаются прежние");
                         // через две минуты можно спросить снова, а не через полчаса
-                        self.asked_quotes = net::now().saturating_sub(1800 - 120);
+                        self.asked_quotes = (net::now() + 120).saturating_sub(self.quotes_every());
                     }
                 }
                 self.reprice_list();
@@ -1440,6 +1589,7 @@ impl App {
             self.balloon("Не понял горячую клавишу", "Включил Alt+E. Примеры: Alt+E, Ctrl+D, F4.");
             self.cfg.hotkey = "Alt+E".into();
         }
+        self.panel.hotkey = self.cfg.hotkey.clone();
         self.foreground();
         self.switched();
         self.refresh_prices(true);
@@ -1685,7 +1835,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 app.commit(false);
                 app.redraw();
             } else {
-                app.hide()
+                app.hide("Esc")
             }
         }
         WM_HOTKEY => {
@@ -1696,8 +1846,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
         WM_FOREGROUND => app.foreground(),
         WM_MENU => menu(ptr, wp.0),
-        // место окна помним на каждом шаге: иначе ответ сети посреди перетаскивания вернул бы его назад
-        WM_MOVE if app.moving => app.pos = ((lp.0 & 0xFFFF) as i16 as i32, (lp.0 >> 16 & 0xFFFF) as i16 as i32),
         // книгу прокрутили: строки уехали от своих плашек
         WM_INPUT => {
             if marks::wheel(lp) && app.over_book() {
@@ -1731,6 +1879,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_RBUTTONUP | WM_LBUTTONUP => menu(ptr, 0),
             _ => {}
         },
+        WM_MOUSEMOVE if app.moving.is_some() => app.drag_to(),
         WM_MOUSEMOVE => {
             if !app.tracking {
                 let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -1765,15 +1914,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_LBUTTONDOWN => {
             let p = at(lp);
             if app.panel.at(p.0, p.1) == Act::Drag {
-                let _ = ReleaseCapture();
-                app.moving = true;
-                SendMessageW(h, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
-                // внутри был свой цикл сообщений, прежняя ссылка больше не годится
-                let app = &mut *ptr;
-                app.moving = false;
-                let mut r = RECT::default();
-                if GetWindowRect(h, &mut r).is_ok() {
-                    app.pos = (r.left, r.top);
+                // тащим сами: системное перетаскивание делает окно активным и отбирает клавиши у игры
+                let mut c = POINT::default();
+                if GetCursorPos(&mut c).is_ok() {
+                    app.moving = Some((POINT { x: c.x - app.pos.0, y: c.y - app.pos.1 }, app.pos));
+                    SetCapture(h);
                 }
             } else {
                 app.panel.hover = p;
@@ -1781,10 +1926,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 app.act(a);
             }
         }
+        WM_LBUTTONUP if app.moving.is_some() => {
+            app.drag_to();
+            app.dropped();
+            let _ = ReleaseCapture();
+        }
         WM_LBUTTONUP if app.drag.take().is_some() => {
             let _ = ReleaseCapture();
         }
-        WM_CAPTURECHANGED => app.drag = None,
+        WM_CAPTURECHANGED => {
+            app.drag = None;
+            app.dropped();
+        }
         WM_RBUTTONDOWN => {
             // правый щелчок по числу убирает границу
             let p = at(lp);
@@ -1906,7 +2059,11 @@ pub fn run() {
             drag: None,
             clicked: None,
             tracking: false,
-            moving: false,
+            moving: None,
+            place: Place { right: false, x: 0, y: 0 },
+            kept: std::fs::read_to_string(place_file()).ok().and_then(|s| Place::load(&s)),
+            frame: (0, 0, 0, 0),
+            sorting: false,
             hunted: vec![],
             warned: false,
             from_game: false,

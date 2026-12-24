@@ -14,6 +14,7 @@ mod png;
 mod price;
 mod scan;
 mod settings;
+mod stay;
 mod tags;
 #[cfg(test)]
 mod tests;
