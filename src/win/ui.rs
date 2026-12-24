@@ -64,6 +64,8 @@ pub enum Act {
     Refresh,
     /// Искать мягче, чем отмечено: только по просьбе игрока.
     Similar,
+    /// Искать и осквернённые, и обычные вещи.
+    Any,
     /// Список: 0 — валюта цены, 1 — кто продаёт, 2 — когда выставлено.
     Pick(u8),
     /// Раскрыть лот.
@@ -504,6 +506,20 @@ impl Panel {
     }
 
     fn row(&mut self, c: &mut Canvas, r: &Row, i: usize, x0: f32, y: f32, ru: bool) -> f32 {
+        // «Осквернён» видно сразу, а рядом написано, что при этом ищется: пометка сама по себе ничего не отсекает
+        let stained = r.target == Target::Corrupted && self.item.as_ref().is_some_and(|i| i.corrupted);
+        let said = stained.then(|| Row {
+            text: format!("{}:", r.text),
+            val: match (r.on, ru) {
+                (false, true) => "искать любые",
+                (true, true) => "только осквернённые",
+                (false, _) => "search any",
+                _ => "corrupted only",
+            }
+            .into(),
+            ..r.clone()
+        });
+        let r = said.as_ref().unwrap_or(r);
         let known = r.target != Target::Unknown;
         let (tx, tw) = (x0 + 44.0, MAIN - 94.0);
         let line = if r.val.is_empty() { r.text.clone() } else { format!("{} {}", r.text, r.val) };
@@ -522,12 +538,16 @@ impl Panel {
         } else if hot {
             c.fill(mark, 4.0, Color(0xFFFFFF, 0.07));
         }
+        if stained {
+            c.stroke(mark, 4.0, 1.0, Color(BAD.0, 0.6));
+        }
         let own = match r.sect {
+            Sect::State if stained => BAD,
             Sect::Rune => RUNE,
             Sect::Info | Sect::Sockets | Sect::Props | Sect::Total | Sect::State => DIM,
             _ => MOD,
         };
-        let ink = if r.on || r.is_sum() { TEXT } else if r.merged { Color(own.0, 0.5) } else { Color(own.0, 0.85) };
+        let ink = if stained { BAD } else if r.on || r.is_sum() { TEXT } else if r.merged { Color(own.0, 0.5) } else { Color(own.0, 0.85) };
         if r.val.is_empty() {
             c.text(&r.text, f_row, Rect::new(tx, y, tw, h), Align::Center, true, ink);
         } else {
@@ -618,6 +638,14 @@ impl Panel {
     /// Точных лотов меньше трёх, а мягче без спроса не ищем.
     fn lonely(&self) -> bool {
         !self.dirty && self.plan.as_ref().is_some_and(|p| p.strict()) && matches!(&self.state, State::Done(f, _) if f.total < 3)
+    }
+
+    /// Искали только осквернённые, и не нашлось ни одной.
+    fn spotless(&self) -> bool {
+        !self.dirty
+            && matches!(&self.state, State::Done(f, _) if f.total == 0)
+            && self.item.as_ref().is_some_and(|i| i.corrupted)
+            && self.plan.as_ref().is_some_and(|p| p.rows.iter().any(|r| r.on && r.target == Target::Corrupted))
     }
 
     // ------------------------------------------------------------------ кнопка поиска
@@ -738,7 +766,9 @@ impl Panel {
                 }
             }
             State::Done(f, None) => {
-                let (a, b) = if self.lonely() && f.total == 0 {
+                let (a, b) = if self.spotless() {
+                    (t("Осквернённых таких вещей на продаже нет", "No corrupted items like this for sale"), t("Нажми «Искать любые», чтобы добавить неосквернённые", "Press Search any to include uncorrupted ones"))
+                } else if self.lonely() && f.total == 0 {
                     (t("Точно таких вещей на продаже нет", "Nothing exactly like this for sale"), t("Сними пару строк, уменьши числа или нажми «Показать похожие»", "Untick a few lines, lower the numbers or press Show similar"))
                 } else if f.total == 0 && self.item.as_ref().is_some_and(crate::eval::on_exchange) {
                     (t("На бирже этой вещи нет", "Not on the exchange"), t("За последние сутки цены на неё нет, отдельных лотов тоже не нашлось.", "No price for the last day and no listings either."))
@@ -845,12 +875,13 @@ impl Panel {
         c.text(how, F_SMALL, web, Align::Center, false, if hot { GOLD } else { DIM });
         c.line((web.x + 6.0, y + 19.0), (web.x + 6.0 + w, y + 19.0), 1.0, if hot { GOLD } else { LINE });
         // строки выбрал игрок, а таких вещей почти нет: похожие — только по его просьбе
-        if self.lonely() {
+        let spotless = self.spotless();
+        if spotless || self.lonely() {
             let r = Rect::new(x0 + width - 130.0, y, 120.0, 22.0);
             let ready = self.wait() == 0;
-            let hot = ready && self.hit(r, Act::Similar);
+            let hot = ready && self.hit(r, if spotless { Act::Any } else { Act::Similar });
             c.fill(r, 5.0, if hot { CARD_HOT } else { CARD });
-            c.text(t("Показать похожие", "Show similar"), F_SMALL, r, Align::Center, false, if ready { GOLD } else { FAINT });
+            c.text(if spotless { t("Искать любые", "Search any") } else { t("Показать похожие", "Show similar") }, F_SMALL, r, Align::Center, false, if ready { GOLD } else { FAINT });
         }
         y += 28.0;
 

@@ -989,6 +989,13 @@ impl App {
                 }
                 self.press();
             }
+            Act::Any => {
+                for r in self.panel.plan.iter_mut().flat_map(|p| &mut p.rows).filter(|r| r.target == eval::Target::Corrupted) {
+                    r.on = false;
+                }
+                self.changed(true);
+                self.press();
+            }
             Act::Update => return self.upgrade(),
             Act::Prices => self.hunt(),
             Act::Pick(n) => return self.ask_menu(2 + n as usize),
