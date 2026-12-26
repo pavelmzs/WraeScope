@@ -1431,26 +1431,120 @@ mod updating {
     #[test]
     fn release_is_read_strictly() {
         let (url, sum) = ("https://github.com/someone/WraeScope/releases/download/v0.10.0/WraeScope.exe", format!("sha256:{}", "ab".repeat(32)));
-        let r = newer(&src(), &body("v0.10.0", url, &sum), [0, 9, 9]).unwrap().unwrap();
-        assert_eq!((r.version, r.size, r.sha), ([0, 10, 0], 5, [0xab; 32]));
-        assert_eq!(newer(&src(), &body("v0.10.0", url, &sum), [0, 10, 0]), Ok(None));
-        assert_eq!(newer(&src(), &body("v0.9.0", url, &sum), [0, 10, 0]), Ok(None));
-        assert!(newer(&src(), &body("v0.10.0", "https://github.com/other/WraeScope/releases/download/a/WraeScope.exe", &sum), [0, 1, 0]).is_err());
-        assert!(newer(&src(), &body("v0.10.0", url, "md5:12"), [0, 1, 0]).is_err());
-        assert!(newer(&src(), &body("v0.10.0", url, &format!("sha256:{}", "я".repeat(32))), [0, 1, 0]).is_err());
-        assert!(newer(&src(), &body("свежая", url, &sum), [0, 1, 0]).is_err());
-        assert!(newer(&src(), b"<html>", [0, 1, 0]).is_err());
-        assert!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [0, 1, 0]) == Err(SOON.into()));
-        assert_eq!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, [9, 0, 0]), Ok(None));
+        let r = newer(&src(), &body("v0.10.0", url, &sum), ver(0, 9, 9)).unwrap().unwrap();
+        assert_eq!((r.version, r.size, r.sha), (ver(0, 10, 0), 5, [0xab; 32]));
+        assert_eq!(newer(&src(), &body("v0.10.0", url, &sum), ver(0, 10, 0)), Ok(None));
+        assert_eq!(newer(&src(), &body("v0.9.0", url, &sum), ver(0, 10, 0)), Ok(None));
+        assert!(newer(&src(), &body("v0.10.0", "https://github.com/other/WraeScope/releases/download/a/WraeScope.exe", &sum), ver(0, 1, 0)).is_err());
+        assert!(newer(&src(), &body("v0.10.0", url, "md5:12"), ver(0, 1, 0)).is_err());
+        assert!(newer(&src(), &body("v0.10.0", url, &format!("sha256:{}", "я".repeat(32))), ver(0, 1, 0)).is_err());
+        assert!(newer(&src(), &body("свежая", url, &sum), ver(0, 1, 0)).is_err());
+        assert!(newer(&src(), b"<html>", ver(0, 1, 0)).is_err());
+        assert!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, ver(0, 1, 0)) == Err(SOON.into()));
+        assert_eq!(newer(&src(), br#"{"tag_name":"v9.0.0","assets":[]}"#, ver(9, 0, 0)), Ok(None));
         for bad in ["", "http://github.com/a/b", "https://github.com/a", "https://github.com/a/b/c", "https://evil.com/a/b"] {
             assert!(Source::github(bad).is_none(), "{bad}");
         }
     }
 
     #[test]
+    fn dual_channels_and_asset_selection() {
+        let s = src();
+        assert_eq!(s.api_for(Channel::Stable), "https://api.github.com/repos/someone/WraeScope/releases/latest");
+        assert_eq!(s.api_for(Channel::Beta), "https://api.github.com/repos/someone/WraeScope/releases?per_page=15");
+
+        // порядок версий: 0.5.15 < 0.5.16-beta < 0.5.16-beta.1 < 0.5.16-beta.2 < 0.5.16
+        let ord = ["v0.5.15", "v0.5.16-beta", "v0.5.16-beta.1", "v0.5.16-beta2", "v0.5.16"];
+        let parsed: Vec<Version> = ord.iter().map(|x| version(x).expect(x)).collect();
+        assert!(parsed.windows(2).all(|w| w[0] < w[1]), "{parsed:?}");
+        assert_eq!(show(parsed[0]), "0.5.15");
+        assert_eq!(show(parsed[1]), "0.5.16-beta");
+        assert_eq!(show(parsed[2]), "0.5.16-beta.1");
+        assert!(version("v0.5.16-").is_none() && version("v0.5.16-123").is_none());
+
+        let sum = |b: &str| format!("sha256:{}", b.repeat(32));
+        let dl = |tag: &str, name: &str| format!("https://github.com/someone/WraeScope/releases/download/{tag}/{name}");
+        let asset = |tag: &str, name: &str, hex: &str| {
+            serde_json::json!({"name": name, "size": 4096, "digest": sum(hex), "browser_download_url": dl(tag, name)})
+        };
+        let feed = serde_json::json!([
+            {"tag_name": "v0.9.0-beta.1", "draft": true, "prerelease": true, "assets": [asset("v0.9.0-beta.1", "WraeScope_beta.exe", "ff")]},
+            {"tag_name": "v0.6.0-beta.2", "draft": false, "prerelease": true, "assets": [
+                asset("v0.6.0-beta.2", "WraeScope.exe", "11"),
+                asset("v0.6.0-beta.2", "WraeScope_beta.exe", "22")
+            ]},
+            {"tag_name": "v0.6.0-beta.1", "draft": false, "prerelease": true, "assets": [asset("v0.6.0-beta.1", "WraeScope.exe", "33")]},
+            {"tag_name": "v0.5.16", "draft": false, "prerelease": false, "assets": [
+                asset("v0.5.16", "WraeScope.exe", "44"),
+                asset("v0.5.16", "WraeScope_stable.exe", "55"),
+                asset("v0.5.16", "WraeScope_beta.exe", "99")
+            ]}
+        ])
+        .to_string()
+        .into_bytes();
+
+        // Stable никогда не берёт prerelease (даже с большим номером) и предпочитает WraeScope_stable.exe
+        let st = newer_for(&s, &feed, Channel::Stable, ver(0, 5, 15)).unwrap().unwrap();
+        assert_eq!((st.version, st.sha, st.url), (ver(0, 5, 16), [0x55; 32], dl("v0.5.16", "WraeScope_stable.exe")));
+        assert_eq!(newer_for(&s, &feed, Channel::Stable, ver(0, 5, 16)), Ok(None));
+
+        // Beta смотрит только prerelease (не draft), берёт свежайший beta.2 и выбирает WraeScope_beta.exe
+        let bt = newer_for(&s, &feed, Channel::Beta, beta_ver(0, 6, 0, 1)).unwrap().unwrap();
+        assert_eq!((bt.version, bt.sha, bt.url), (beta_ver(0, 6, 0, 2), [0x22; 32], dl("v0.6.0-beta.2", "WraeScope_beta.exe")));
+        assert_eq!(newer_for(&s, &feed, Channel::Beta, beta_ver(0, 6, 0, 2)), Ok(None));
+
+        // Запасной выбор WraeScope.exe, если в выпуске лежит только один общий файл
+        let fallback_beta = serde_json::json!([
+            {"tag_name": "v0.5.15-beta.1", "draft": false, "prerelease": true, "assets": [
+                asset("v0.5.15-beta.1", "WraeScope_stable.exe", "aa"),
+                asset("v0.5.15-beta.1", "WraeScope.exe", "bb")
+            ]}
+        ])
+        .to_string()
+        .into_bytes();
+        let fb = latest_for(&s, &fallback_beta, Channel::Beta).unwrap().unwrap();
+        assert_eq!((fb.version, fb.sha, fb.url), (beta_ver(0, 5, 15, 1), [0xbb; 32], dl("v0.5.15-beta.1", "WraeScope.exe")));
+        assert_eq!(latest_for(&s, &fallback_beta, Channel::Stable), Ok(None));
+
+        // Определение канала по имени файла и плавный перенос старого WraeScope.exe в слот
+        assert_eq!(detect_channel(std::path::Path::new("WraeScope_stable.exe"), "0.5.15", None), Some(Channel::Stable));
+        assert_eq!(detect_channel(std::path::Path::new("WraeScope_beta.exe"), "0.5.15", None), Some(Channel::Beta));
+        assert_eq!(detect_channel(std::path::Path::new("WraeScope.exe"), "0.5.16-beta.1", None), Some(Channel::Beta));
+        assert_eq!(detect_channel(std::path::Path::new("WraeScope.exe"), "0.5.15", Some("beta")), Some(Channel::Beta));
+        assert_eq!(detect_channel(std::path::Path::new("WraeScope.exe"), "0.5.15", None), None);
+
+        let d = dir("channels");
+        let legacy = d.join("WraeScope.exe");
+        let mut pe = b"MZ".to_vec();
+        pe.resize(128, 7);
+        std::fs::write(&legacy, &pe).unwrap();
+        std::fs::write(d.join("WraeScope_beta.exe.tmp"), b"part").unwrap();
+        assert!(!has_channel_exe(&legacy, Channel::Stable) && !has_channel_exe(&legacy, Channel::Beta));
+        clean(&legacy);
+        assert!(!d.join("WraeScope_beta.exe.tmp").exists());
+        sync_slot(&legacy, Channel::Stable, false);
+        assert!(has_channel_exe(&legacy, Channel::Stable));
+        assert_eq!(std::fs::read(sibling_exe(&legacy, Channel::Stable)).unwrap(), pe);
+
+        // Безопасный откат переключения: битая сумма или нерабочий exe не оставляют мусора и сломанного файла
+        let beta_exe = sibling_exe(&legacy, Channel::Beta);
+        let mut bad_rel = Release { version: beta_ver(0, 6, 0, 1), url: String::new(), size: pe.len() as u64, sha: Sha256::digest(&pe).into() };
+        bad_rel.sha[0] ^= 1;
+        assert!(install_beside_in(&beta_exe, &pe, &bad_rel, std::time::Duration::from_millis(200)).is_err());
+        assert!(!beta_exe.exists() && !d.join("WraeScope_beta.exe.tmp").exists());
+        let broken_rel = Release { version: beta_ver(0, 6, 0, 1), url: String::new(), size: pe.len() as u64, sha: Sha256::digest(&pe).into() };
+        assert!(install_beside_in(&beta_exe, &pe, &broken_rel, std::time::Duration::from_millis(500)).is_err());
+        assert!(!beta_exe.exists() && !d.join("WraeScope_beta.exe.tmp").exists());
+        // При этом соседний Stable остался цел
+        assert_eq!(std::fs::read(sibling_exe(&legacy, Channel::Stable)).unwrap(), pe);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn exe_resource_has_the_same_version() {
         let rc = include_str!("../assets/app.rc");
-        assert!(rc.contains(&format!("\"{VERSION}\"")) && rc.matches(&format!("{},0\n", VERSION.replace('.', ","))).count() == 2);
+        let base = VERSION.split('-').next().unwrap();
+        assert!(rc.contains(&format!("\"{base}\"")) && rc.matches(&format!("{},0\n", base.replace('.', ","))).count() == 2);
     }
 
     fn dir(n: &str) -> PathBuf {
@@ -1491,7 +1585,7 @@ mod updating {
         let files = || std::fs::read_dir(&d).unwrap().count();
         let try_it = |new: &str, spoil: bool| {
             std::fs::write(&exe, "старая").unwrap();
-            let mut r = Release { version: [0, 5, 0], url: String::new(), size: new.len() as u64, sha: Sha256::digest(new).into() };
+            let mut r = Release { version: ver(0, 5, 0), url: String::new(), size: new.len() as u64, sha: Sha256::digest(new).into() };
             if spoil {
                 r.sha[0] ^= 1;
             }
@@ -2277,17 +2371,21 @@ fn in_person_price_is_not_shared() {
 
 #[test]
 fn settings_survive_any_notepad() {
-    use crate::settings::{decode, Config};
-    let mine = Config { hotkey: "Ctrl+D".into(), slack: 12.5, share: false, league: "Standard".into(), ..Default::default() };
+    use crate::settings::{decode, Channel, Config};
+    let mine = Config { hotkey: "Ctrl+D".into(), slack: 12.5, share: false, league: "Standard".into(), channel: Channel::Beta, ..Default::default() };
     let text = mine.text();
+    assert!(text.contains("channel = beta"));
     assert_eq!(Config::parse(&decode(text.as_bytes())), mine);
     let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     assert_eq!(Config::parse(&decode(&wide)), mine);
     // Блокнот в кодировке ANSI: русские буквы одним байтом
     let ansi: Vec<u8> = text.chars().filter_map(|c| match c as u32 { n @ 0..=127 => Some(n as u8), n @ 0x410..=0x44F => Some((n - 0x410 + 0xC0) as u8), _ => None }).collect();
     assert_eq!(Config::parse(&decode(&ansi)), mine);
-    // прежняя строка про личный обмен больше ничего не значит, запятая в числе подходит
-    assert_eq!(Config::parse("instant = нет\nslack = 12,5\nscale = 1,2\n"), Config { slack: 12.5, scale: 1.2, ..Default::default() });
+    for (raw, want) in [("channel = beta", Channel::Beta), ("channel = Modded", Channel::Beta), ("channel = бета", Channel::Beta), ("channel = stable", Channel::Stable), ("channel = ???", Channel::Stable), ("", Channel::Stable)] {
+        assert_eq!(Config::parse(raw).channel, want, "{raw}");
+    }
+    // прежняя строка про личный обмен больше ничего не значит, запятая в числе подходит, канал по умолчанию — Stable
+    assert_eq!(Config::parse("instant = нет\nslack = 12,5\nscale = 1,2\n"), Config { slack: 12.5, scale: 1.2, channel: Channel::Stable, ..Default::default() });
 }
 
 #[test]

@@ -151,6 +151,8 @@ struct App {
     /// Цены прямо на наградах и то, по чему их пересчитать.
     marks: marks::Marks,
     spot: Spot,
+    /// Активный канал текущего запущенного файла (Stable или Beta).
+    channel: crate::settings::Channel,
     /// Найденная новая версия программы.
     release: Option<crate::update::Release>,
     /// Запущенная новая версия: ждёт, пока закроется эта.
@@ -205,6 +207,11 @@ fn is_game(h: HWND) -> bool {
 impl App {
     fn scale(&self) -> f32 {
         self.dpi / 96.0
+    }
+
+    fn refresh_channel_state(&mut self) {
+        self.panel.channel = self.channel;
+        self.panel.other_ready = std::env::current_exe().ok().is_some_and(|e| crate::update::has_channel_exe(&e, self.channel.other()));
     }
 
     // ------------------------------------------------------------------ цены
@@ -810,6 +817,7 @@ impl App {
         if fresh && self.kept.is_some() && self.from_game && self.panel.item.is_some() && self.covers((cur.x, cur.y, 1, 1)) {
             self.place = Place::usual(self.frame, cur.x);
         }
+        self.refresh_channel_state();
         self.redraw();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_REST);
@@ -1146,6 +1154,14 @@ impl App {
                 self.press();
             }
             Act::Update => return self.upgrade(),
+            Act::ChannelBar => {
+                self.panel.show_channels = !self.panel.show_channels;
+                if !self.panel.show_channels && matches!(self.panel.switching, ui::Switch::Failed(..)) {
+                    self.panel.switching = ui::Switch::Idle;
+                }
+                self.refresh_channel_state();
+            }
+            Act::Channel(ch) => return self.switch_channel(ch),
             Act::Prices => self.hunt(),
             Act::Pick(n) => return self.ask_menu(2 + n as usize),
             Act::Lot(i) => self.panel.open = if self.panel.open == Some(i) { None } else { Some(i) },
@@ -1570,14 +1586,22 @@ impl App {
     }
 
     fn reload(&mut self) {
+        let mut wanted_channel = None;
         self.cfg = match Config::load() {
             // файл занят: остаёмся с тем, что было
             c if c.unread => {
                 self.balloon("Настройки не прочитались", "Файл settings.ini занят другой программой. Закрой её и нажми «Перечитать настройки».");
                 Config { unread: true, ..self.cfg.clone() }
             }
-            c => c,
+            mut c => {
+                if c.channel != self.channel {
+                    wanted_channel = Some(c.channel);
+                    c.channel = self.channel;
+                }
+                c
+            }
         };
+        self.refresh_channel_state();
         unsafe {
             if self.hot {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOT_CHECK);
@@ -1594,6 +1618,9 @@ impl App {
         self.switched();
         self.refresh_prices(true);
         self.redraw();
+        if let Some(ch) = wanted_channel {
+            self.switch_channel(ch);
+        }
     }
 
     // ------------------------------------------------------------------ трей
@@ -1607,7 +1634,7 @@ impl App {
                     *a = b
                 }
             };
-            put(&mut n.szTip, &format!("WraeScope: {} над предметом", self.cfg.hotkey));
+            put(&mut n.szTip, &format!("WraeScope ({}): {} над предметом", self.channel.short(), self.cfg.hotkey));
             if let Some((t, b)) = text {
                 n.uFlags |= NIF_INFO;
                 put(&mut n.szInfoTitle, t);
@@ -1638,13 +1665,30 @@ impl App {
             }
             if !leagues_only {
                 if crate::update::source().is_none() {
-                    let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, &HSTRING::from(format!("Версия {}", crate::update::named())));
+                    let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, &HSTRING::from(format!("Версия {}", crate::update::named_channel(self.channel))));
                 } else if self.panel.fresh == Fresh::Busy {
                     let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, w!("Обновляю…"));
                 } else if let Some(r) = &self.release {
-                    let _ = AppendMenuW(m, MF_STRING, 7, &HSTRING::from(format!("Обновить до {}", crate::update::show(r.version))));
+                    let _ = AppendMenuW(m, MF_STRING, 7, &HSTRING::from(format!("Обновить {} до {}", self.channel.short(), crate::update::show(r.version))));
                 } else {
-                    let _ = AppendMenuW(m, MF_STRING, 8, &HSTRING::from(format!("Проверить обновления (сейчас {})", crate::update::named())));
+                    let _ = AppendMenuW(m, MF_STRING, 8, &HSTRING::from(format!("Проверить обновления ({})", crate::update::named_channel(self.channel))));
+                }
+                let exe = std::env::current_exe().ok();
+                let busy = self.panel.fresh == Fresh::Busy || matches!(self.panel.switching, ui::Switch::Busy(..));
+                for (id, ch) in [(9usize, crate::settings::Channel::Stable), (10usize, crate::settings::Channel::Beta)] {
+                    let active = self.channel == ch;
+                    let note = match &self.panel.switching {
+                        ui::Switch::Busy(t, true) if *t == ch => "скачиваю (~2 МБ)…",
+                        ui::Switch::Busy(t, false) if *t == ch => "переключаю…",
+                        _ if active => "активна",
+                        _ if exe.as_deref().is_some_and(|e| crate::update::has_channel_exe(e, ch)) => "скачана — переключится сразу",
+                        _ => "будет скачана (~2 МБ)",
+                    };
+                    let mut flags = on(active);
+                    if busy && !active {
+                        flags |= MF_GRAYED;
+                    }
+                    let _ = AppendMenuW(m, flags, id, &HSTRING::from(format!("Канал: {} — {note}", ch.title(true))));
                 }
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(m, MF_STRING, 1, w!("Проверить предмет из буфера"));
@@ -1652,7 +1696,8 @@ impl App {
                 let done = ALL.iter().filter(|c| self.store.get(&cur, c).is_some_and(|c| c.fresh(net::now(), self.game_stamp))).count();
                 let _ = AppendMenuW(m, on(self.sweep > 0), 6, &HSTRING::from(format!("Изучить рынок целиком (готово {done} из {})", ALL.len())));
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(m, MF_STRING, 2, w!("Открыть настройки"));
+                let _ = AppendMenuW(m, MF_STRING, 11, w!("Переключатель канала (в окне)…"));
+                let _ = AppendMenuW(m, MF_STRING, 2, w!("Открыть настройки (settings.ini)"));
                 let _ = AppendMenuW(m, MF_STRING, 3, w!("Перечитать настройки"));
                 let _ = AppendMenuW(m, on(autostart(None)), 4, w!("Запускать вместе с Windows"));
                 let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1676,7 +1721,23 @@ impl App {
                 4 => drop(autostart(Some(!autostart(None)))),
                 5 => drop(PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))),
                 7 => self.upgrade(),
-                8 => upgrade::check(self.hwnd, true),
+                8 => upgrade::check(self.hwnd, self.channel, true),
+                9 => self.switch_channel(crate::settings::Channel::Stable),
+                10 => self.switch_channel(crate::settings::Channel::Beta),
+                11 => {
+                    self.panel.show_channels = true;
+                    self.refresh_channel_state();
+                    if !self.visible {
+                        self.from_game = false;
+                        self.panel.pinned = true;
+                        if self.panel.item.is_none() && self.panel.ritual.is_none() && self.panel.scan.is_none() && self.panel.message.is_none() {
+                            self.panel.message = Some("Оба канала лежат рядом и используют одни и те же настройки, кэш и папку icons/.".into());
+                        }
+                        self.show();
+                    } else {
+                        self.redraw();
+                    }
+                }
                 6 => {
                     let now = net::now();
                     let need: Vec<&str> = ALL.iter().copied().filter(|c| !self.store.get(&cur, c).is_some_and(|c| c.fresh(now, self.game_stamp))).collect();
@@ -1798,17 +1859,21 @@ fn open(what: &str) {
     }
 }
 
+fn set_autostart_exe(path: &std::path::Path) -> bool {
+    unsafe {
+        let exe = format!("\"{}\"", path.display());
+        let v: Vec<u16> = exe.encode_utf16().chain([0]).collect();
+        RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("WraeScope"), REG_SZ.0, Some(v.as_ptr() as *const _), v.len() as u32 * 2).is_ok()
+    }
+}
+
 /// Автозапуск: None — узнать, Some — включить или выключить.
 fn autostart(set: Option<bool>) -> bool {
     unsafe {
         let name = w!("WraeScope");
         match set {
             None => RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, name, RRF_RT_REG_SZ, None, None, None).is_ok(),
-            Some(true) => {
-                let exe = format!("\"{}\"", std::env::current_exe().unwrap_or_default().display());
-                let v: Vec<u16> = exe.encode_utf16().chain([0]).collect();
-                RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, name, REG_SZ.0, Some(v.as_ptr() as *const _), v.len() as u32 * 2).is_ok()
-            }
+            Some(true) => std::env::current_exe().ok().is_some_and(|p| set_autostart_exe(&p)),
             Some(false) => RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, name).is_ok(),
         }
     }
@@ -1858,8 +1923,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_TIMER if wp.0 == T_BUSY => app.tick(),
         WM_TIMER if wp.0 == T_UPDATE => {
             let _ = KillTimer(Some(h), T_UPDATE);
-            if app.panel.fresh != Fresh::Busy {
-                upgrade::check(h, false);
+            if app.panel.fresh != Fresh::Busy && !matches!(app.panel.switching, ui::Switch::Busy(..)) {
+                upgrade::check(h, app.channel, false);
             }
         }
         WM_TIMER if wp.0 == T_LIMIT => {
@@ -1969,6 +2034,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_TIMER if wp.0 == T_WATCH => app.watch(),
         WM_DESTROY => {
+            if app.hot {
+                let _ = UnregisterHotKey(Some(h), HOT_CHECK);
+                app.hot = false;
+            }
+            app.free_esc();
+            app.digits(false);
+            app.marks.clear();
             app.tray(NIM_DELETE, None);
             PostQuitMessage(0);
         }
@@ -1983,6 +2055,20 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 pub fn run() {
     unsafe {
         let updated = std::env::args().any(|a| a == crate::update::FLAG);
+        let switched = std::env::args().any(|a| a == crate::update::SWITCH_FLAG);
+        let cur_exe = std::env::current_exe().ok();
+        let detected = cur_exe.as_deref().and_then(crate::update::runtime_channel);
+        if !updated && !switched && detected.is_none() {
+            if let Some(exe) = &cur_exe {
+                let cfg = Config::load();
+                if cfg.channel == crate::settings::Channel::Beta && crate::update::has_channel_exe(exe, crate::settings::Channel::Beta) {
+                    let beta = crate::update::sibling_exe(exe, crate::settings::Channel::Beta);
+                    if std::process::Command::new(&beta).spawn().is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
         let mut pack = None;
         if updated {
             // старая версия ещё работает: показать ей, что эта запускается, и дождаться её выхода
@@ -1992,20 +2078,25 @@ pub fn run() {
             }
             crate::update::greet();
         }
-        // второй запуск просто закрывается; после обновления прежняя версия может выходить пару мгновений
-        if !upgrade::single(w!("WraeScopeSingle"), if updated { 10 } else { 0 }) {
+        // второй запуск просто закрывается; после обновления или смены канала прежний процесс выходит мгновенно
+        let Some(single_guard) = upgrade::single(w!("WraeScopeSingle"), if updated { 10 } else { 0 }) else {
             return;
-        }
+        };
+        let active_channel = detected.unwrap_or(crate::settings::Channel::Stable);
         let was = upgrade::close_former();
         crash::watch();
-        log(&format!("запуск {}", crate::update::named()));
+        log(&format!("запуск {}", crate::update::named_channel(active_channel)));
         input::release_leftover();
         if !was {
             log("PoE2 Overlay не закрылся, клавиша может быть занята");
         }
         upgrade::move_autostart();
-        if let Ok(e) = std::env::current_exe() {
-            let _ = std::thread::Builder::new().name("clean".into()).stack_size(256 << 10).spawn(move || crate::update::clean(&e));
+        if let Some(e) = cur_exe {
+            let sync_legacy = updated && !switched;
+            let _ = std::thread::Builder::new().name("clean".into()).stack_size(256 << 10).spawn(move || {
+                crate::update::clean(&e);
+                crate::update::sync_slot(&e, active_channel, sync_legacy);
+            });
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let inst = GetModuleHandleW(None).unwrap_or_default();
@@ -2015,7 +2106,11 @@ pub fn run() {
             return;
         };
         let pack: &'static Pack = Box::leak(Box::new(pack.unwrap_or_else(Pack::load)));
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        if cfg.channel != active_channel {
+            cfg.channel = active_channel;
+            cfg.save();
+        }
         let (site_league, market) = league::load(&std::fs::read(config::dir().join("prices.cache")).unwrap_or_default());
         let app = Box::into_raw(Box::new(App {
             hwnd,
@@ -2069,6 +2164,7 @@ pub fn run() {
             from_game: false,
             marks: marks::Marks::new(),
             spot: Spot::None,
+            channel: active_channel,
             release: None,
             next: None,
         }));
@@ -2082,7 +2178,14 @@ pub fn run() {
             a.ask_affixes();
             a.ask_quotes();
         }
-        a.balloon(&if updated { format!("WraeScope обновлён до {}", crate::update::VERSION) } else { format!("WraeScope {} запущен", crate::update::named()) }, &format!("Наведи курсор на предмет, книгу экспедиции или пустую клетку ритуала и нажми {}.", a.cfg.hotkey));
+        let hello = if switched {
+            format!("Включён канал {}", crate::update::named_channel(active_channel))
+        } else if updated {
+            format!("WraeScope ({}) обновлён до {}", active_channel.short(), crate::update::VERSION)
+        } else {
+            format!("WraeScope ({}) запущен", crate::update::named_channel(active_channel))
+        };
+        a.balloon(&hello, &format!("Наведи курсор на предмет, книгу экспедиции или пустую клетку ритуала и нажми {}.", a.cfg.hotkey));
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetTimer(Some(hwnd), T_GAME, 1000, None);
         SetTimer(Some(hwnd), T_UPDATE, 3000, None);
@@ -2110,5 +2213,8 @@ pub fn run() {
         }
         input::release();
         log("выход"); // нет этой строки перед следующим запуском — программу оборвали
+        // сначала освобождаем mutex, и только потом закрываем stdin дочернего процесса
+        drop(single_guard);
+        drop((*app).next.take());
     }
 }

@@ -10,6 +10,7 @@ use crate::lot::{Lot, Part};
 use crate::pack::Pack;
 use crate::parse::{Item, Kind, Rarity};
 use crate::price::{estimate, money, pretty, Estimate, Market, BASIS};
+use crate::settings::Channel;
 use crate::trade::Found;
 use std::time::Instant;
 
@@ -77,6 +78,10 @@ pub enum Act {
     Update,
     /// Найти цены вещей ритуала, которых нет в базе.
     Prices,
+    /// Показать или скрыть переключатель канала версии.
+    ChannelBar,
+    /// Переключить канал версии (Stable / Beta).
+    Channel(Channel),
 }
 
 /// Поиск цен для списка ритуала, по кнопке под ним.
@@ -121,8 +126,21 @@ pub enum Fresh {
     Failed,
 }
 
+/// Состояние переключения канала версии (Stable / Beta).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Switch {
+    Idle,
+    /// Целевой канал и скачивается ли он сейчас с GitHub.
+    Busy(Channel, bool),
+    Failed(Channel, String),
+}
+
 pub struct Panel {
     pub fresh: Fresh,
+    pub channel: Channel,
+    pub other_ready: bool,
+    pub show_channels: bool,
+    pub switching: Switch,
     pub item: Option<Item>,
     pub plan: Option<Plan>,
     pub state: State,
@@ -186,6 +204,10 @@ impl Panel {
     pub fn new() -> Self {
         Panel {
             fresh: Fresh::None,
+            channel: Channel::Stable,
+            other_ready: false,
+            show_channels: false,
+            switching: Switch::Idle,
             item: None,
             plan: None,
             state: State::Idle,
@@ -286,10 +308,21 @@ impl Panel {
         // ---------------------------------------------------------- полоса окна
         let bar = Rect::new(x0, y, width, 30.0);
         self.hits.push((bar, Act::Drag));
-        c.text("WraeScope", F_SMALL, Rect::new(x0 + 14.0, y, 90.0, 30.0), Align::Left, false, FAINT);
+        c.text("WraeScope", F_SMALL, Rect::new(x0 + 14.0, y, 68.0, 30.0), Align::Left, false, FAINT);
+        let ch_name = self.channel.short();
+        let cw = c.measure(ch_name, F_TINY, 80.0, false).0 + 12.0;
+        let cr = Rect::new(x0 + 80.0, y + 6.0, cw, 18.0);
+        let ch_hot = self.hit(cr, Act::ChannelBar);
+        let ch_open = self.show_channels || !matches!(self.switching, Switch::Idle);
+        let ch_accent = if self.channel == Channel::Beta { RUNE } else { GOLD };
+        c.fill(cr, 4.0, if ch_open || ch_hot { Color(ch_accent.0, 0.22) } else { CARD });
+        c.stroke(cr, 4.0, 1.0, if ch_open || ch_hot { ch_accent } else if self.channel == Channel::Beta { Color(RUNE.0, 0.55) } else { LINE });
+        c.text(ch_name, F_TINY, cr, Align::Center, false, if ch_open || ch_hot { TEXT } else if self.channel == Channel::Beta { RUNE } else { DIM });
         let league = if self.league.is_empty() { t("лига не выбрана", "no league").to_string() } else { self.league.clone() };
-        let lw = c.measure(&league, F_SMALL, 260.0, false).0;
-        let lr = Rect::new(x0 + 100.0, y + 3.0, lw + 14.0, 24.0);
+        let lx = cr.x + cr.w + 6.0;
+        let max_lw = (width - 96.0 - lx - 14.0).max(60.0);
+        let lw = c.measure(&league, F_SMALL, max_lw, false).0.min(max_lw);
+        let lr = Rect::new(lx, y + 3.0, lw + 14.0, 24.0);
         let hot = self.hit(lr, Act::League);
         c.text(&league, F_SMALL, lr, Align::Center, false, if hot { GOLD } else { DIM });
         c.line((lr.x + 7.0, lr.y + 20.0), (lr.x + 7.0 + lw, lr.y + 20.0), 1.0, if hot { GOLD } else { LINE });
@@ -321,13 +354,18 @@ impl Panel {
         }
         y += 30.0;
 
+        // ---------------------------------------------------------- переключатель канала версии
+        if ch_open {
+            y = self.channel_box(c, x0, y, width, ru);
+        }
+
         // ---------------------------------------------------------- новая версия программы
         if self.fresh != Fresh::None {
             let r = Rect::new(x0 + 10.0, y, width - 20.0, 26.0);
             let hot = self.fresh != Fresh::Busy && self.hit(r, Act::Update);
             c.fill(r, 7.0, Color(0xE0AE4F, if hot { 0.34 } else { 0.2 }));
             let s = match self.fresh {
-                Fresh::Ready(v) => format!("{} {}", t("Обновить WraeScope до", "Update WraeScope to"), crate::update::show(v)),
+                Fresh::Ready(v) => format!("{} ({}) {} {}", t("Обновить WraeScope", "Update WraeScope"), self.channel.short(), t("до", "to"), crate::update::show(v)),
                 Fresh::Busy => t("Обновляю, программа перезапустится сама…", "Updating, the program will restart itself…").into(),
                 _ => t("Обновить не удалось. Повторить", "Update failed. Retry").to_string(),
             };
@@ -343,6 +381,7 @@ impl Panel {
             Some(i) => (i.base.clone(), rarity_color(i)),
             None if self.ritual.is_some() => (t("Награды ритуала", "Ritual rewards").to_string(), TEXT),
             None if self.scan.is_some() => (t("Награды экспедиции", "Expedition rewards").to_string(), TEXT),
+            None if ch_open => (format!("WraeScope  ·  {}", crate::update::named_channel(self.channel)), TEXT),
             None => (t("Предмет не прочитан", "Item not read").to_string(), TEXT),
         };
         let base = self.plan.as_ref().and_then(|p| p.rows.iter().position(|r| r.target == Target::Base).map(|i| (i, p.rows[i].on, p.category.is_some())));
@@ -431,6 +470,58 @@ impl Panel {
         }
         c.stroke(full, 10.0, 1.0, LINE);
         content + body.y + 8.0 + MARGIN
+    }
+
+    fn channel_box(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32, ru: bool) -> f32 {
+        let t = |r: &'static str, e: &'static str| if ru { r } else { e };
+        let other = self.channel.other();
+        let busy = matches!(self.switching, Switch::Busy(..));
+        let (status, s_col) = match &self.switching {
+            Switch::Busy(ch, true) => (
+                if ru { format!("Скачиваю {} (~2 МБ) с GitHub и проверяю…", ch.short()) } else { format!("Downloading {} (~2 MB) from GitHub…", ch.short()) },
+                GOLD,
+            ),
+            Switch::Busy(ch, false) => (
+                if ru { format!("Переключаю на {}…", ch.short()) } else { format!("Switching to {}…", ch.short()) },
+                GOLD,
+            ),
+            Switch::Failed(ch, e) => (format!("{}: {e}", ch.short()), BAD),
+            Switch::Idle if self.other_ready => (format!("{}: {}", other.short(), t("скачана — переключится сразу", "downloaded — switches immediately")), GOOD),
+            Switch::Idle => (format!("{}: {}", other.short(), t("будет скачана (~2 МБ)", "will be downloaded (~2 MB)")), DIM),
+        };
+        let inner_w = width - 20.0;
+        let sh = c.measure(&status, F_SMALL, inner_w - 20.0, true).1.max(16.0);
+        let box_h = 35.0 + sh + 6.0;
+        let box_r = Rect::new(x0 + 10.0, y, inner_w, box_h);
+        c.fill(box_r, 7.0, CARD);
+        c.stroke(box_r, 7.0, 1.0, LINE);
+        let bw = (inner_w - 18.0) / 2.0;
+        for (idx, ch) in [Channel::Stable, Channel::Beta].into_iter().enumerate() {
+            let br = Rect::new(box_r.x + 6.0 + idx as f32 * (bw + 6.0), y + 6.0, bw, 24.0);
+            let active = self.channel == ch;
+            let hot = !busy && !active && self.hit(br, Act::Channel(ch));
+            let accent = if ch == Channel::Beta { RUNE } else { GOLD };
+            if active {
+                c.fill(br, 5.0, Color(accent.0, 0.22));
+                c.stroke(br, 5.0, 1.0, Color(accent.0, 0.7));
+            } else if hot {
+                c.fill(br, 5.0, CARD_HOT);
+                c.stroke(br, 5.0, 1.0, FAINT);
+            } else {
+                c.stroke(br, 5.0, 1.0, LINE);
+            }
+            let (dx, dy) = (br.x + 11.0, br.y + 12.0);
+            c.dot(dx, dy, 4.8, if active { accent } else if hot { TEXT } else { FAINT });
+            c.dot(dx, dy, 3.6, Color(if active { CARD.0 } else { BG.0 }, 1.0));
+            if active {
+                c.dot(dx, dy, 2.1, accent);
+            }
+            let label = ch.title(ru);
+            let lf = if c.measure(label, F_SMALL, 500.0, false).0 > bw - 22.0 { F_TINY } else { F_SMALL };
+            c.text(label, lf, Rect::new(br.x + 19.0, br.y, br.w - 22.0, br.h), Align::Left, false, if active || hot { TEXT } else { DIM });
+        }
+        c.text(&status, F_SMALL, Rect::new(box_r.x + 10.0, y + 33.0, inner_w - 20.0, sh), Align::Center, true, s_col);
+        y + box_h + 6.0
     }
 
     // ------------------------------------------------------------------ предмет

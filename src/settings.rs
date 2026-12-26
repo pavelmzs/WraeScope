@@ -1,5 +1,59 @@
 //! Содержимое settings.ini: разбор и запись. Сам файл читает `win/config.rs`.
 
+/// Канал обновлений и сборок: основная эталонная версия или экспериментальная.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Channel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl Channel {
+    pub fn parse(s: &str) -> Channel {
+        match s.trim().to_lowercase().as_str() {
+            "beta" | "modded" | "experimental" | "бета" => Channel::Beta,
+            _ => Channel::Stable,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Beta => "beta",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Channel::Stable => "Stable",
+            Channel::Beta => "Beta",
+        }
+    }
+
+    pub fn title(self, ru: bool) -> &'static str {
+        match (self, ru) {
+            (Channel::Stable, true) => "Stable (основная)",
+            (Channel::Stable, false) => "Stable (main)",
+            (Channel::Beta, true) => "Beta (экспериментальная)",
+            (Channel::Beta, false) => "Beta (experimental)",
+        }
+    }
+
+    pub fn other(self) -> Channel {
+        match self {
+            Channel::Stable => Channel::Beta,
+            Channel::Beta => Channel::Stable,
+        }
+    }
+
+    pub fn exe_name(self) -> &'static str {
+        match self {
+            Channel::Stable => "WraeScope_stable.exe",
+            Channel::Beta => "WraeScope_beta.exe",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub hotkey: String,
@@ -13,13 +67,15 @@ pub struct Config {
     pub share: bool,
     /// Цены прямо на наградах ритуала и рядом со строками книги.
     pub labels: bool,
+    /// Выбранный канал версии: Stable или Beta.
+    pub channel: Channel,
     /// Файл есть, но прочитать его не вышло: здесь значения по умолчанию, и писать их поверх настроек игрока нельзя.
     pub unread: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { hotkey: "Alt+E".into(), league: String::new(), site: "https://wraeclast-market.onrender.com".into(), slack: 10.0, scale: 1.0, only_in_game: true, share: true, labels: true, unread: false }
+        Config { hotkey: "Alt+E".into(), league: String::new(), site: "https://wraeclast-market.onrender.com".into(), slack: 10.0, scale: 1.0, only_in_game: true, share: true, labels: true, channel: Channel::Stable, unread: false }
     }
 }
 
@@ -31,7 +87,7 @@ pub fn decode(b: &[u8]) -> String {
         [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
         _ => match std::str::from_utf8(b) {
             Ok(s) => s.trim_start_matches('\u{feff}').to_string(),
-            // нужны только буквы «да» и «нет», остальное в значениях латиницей
+            // нужны только буквы «да», «нет», «бета», остальное в значениях латиницей
             Err(_) => b.iter().map(|&c| if c >= 0xC0 { char::from_u32(0x410 + c as u32 - 0xC0).unwrap_or('?') } else if c < 0x80 { c as char } else { '?' }).collect(),
         },
     }
@@ -54,6 +110,7 @@ impl Config {
                 "only_in_game" => c.only_in_game = yes,
                 "share" => c.share = yes,
                 "labels" => c.labels = yes,
+                "channel" => c.channel = Channel::parse(v),
                 _ => {} // и прежнее «instant»: личный обмен теперь выбирают в окне, на один предмет
             }
         }
@@ -71,7 +128,8 @@ impl Config {
              # Размер окна: 1 = обычный, 1.2 = крупнее\r\nscale = {}\r\n\r\n\
              # Клавиша работает только в окне игры\r\nonly_in_game = {}\r\n\r\n\
              # Добавлять цены проверенных уникальных вещей в общую базу сайта: только лига, название и цена\r\nshare = {}\r\n\r\n\
-             # Писать цены прямо на наградах ритуала и рядом со строками книги экспедиции\r\nlabels = {}\r\n",
+             # Писать цены прямо на наградах ритуала и рядом со строками книги экспедиции\r\nlabels = {}\r\n\r\n\
+             # Канал версии: stable (основная) или beta (экспериментальная)\r\nchannel = {}\r\n",
             self.hotkey,
             if self.league.is_empty() { "auto" } else { &self.league },
             self.site,
@@ -79,7 +137,8 @@ impl Config {
             self.scale,
             b(self.only_in_game),
             b(self.share),
-            b(self.labels)
+            b(self.labels),
+            self.channel.code()
         )
     }
 }

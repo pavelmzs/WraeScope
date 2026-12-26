@@ -1,9 +1,23 @@
-# Собирает WraeScope.exe и показывает выпуск только вместе с готовым файлом. Отсюда его берут кнопка обновления и мини-сайт.
-# Обычный путь: Actions -> release -> Run workflow, номер берётся из Cargo.toml.
-# Выпуск, созданный на сайте GitHub вручную, на время сборки прячется в предварительные: последним остаётся прежний.
+# Собирает WraeScope для каналов Stable (Latest) и Beta (Pre-release).
+# - Метка без дефиса (v0.5.16) или ручной запуск stable из main -> обычный выпуск Latest (WraeScope.exe + WraeScope_stable.exe).
+# - Метка с дефисом (v0.5.16-beta.1) или ручной запуск beta -> предварительный выпуск Pre-release (WraeScope_beta.exe + WraeScope.exe), Latest остаётся за Stable.
 name: release
 on:
   workflow_dispatch:
+    inputs:
+      channel:
+        description: "Канал выпуска (stable = Latest, beta = Pre-release)"
+        required: false
+        default: "stable"
+        type: choice
+        options:
+          - stable
+          - beta
+      beta_tag:
+        description: "Метка для beta (например, v0.5.16-beta.1; пусто — v<Cargo.toml>-beta.1)"
+        required: false
+        default: ""
+        type: string
   push:
     tags: ["v*"]
 permissions:
@@ -23,16 +37,49 @@ jobs:
             gh release edit "$GITHUB_REF_NAME" --prerelease
           fi
       - uses: actions/checkout@v5
-      - name: Номер версии
+      - name: Номер версии и канал
         run: |
-          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          cargo_ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          cargo_base="${cargo_ver%%-*}"
           if [ "$GITHUB_EVENT_NAME" = push ]; then
-            [ "$tag" = "$GITHUB_REF_NAME" ] || { echo "::error::Метка $GITHUB_REF_NAME, а в Cargo.toml $tag"; exit 1; }
+            tag="$GITHUB_REF_NAME"
+            case "$tag" in
+              *-*)
+                is_beta=1
+                tag_base="${tag#v}"
+                tag_base="${tag_base%%-*}"
+                [ "v$cargo_ver" = "$tag" ] || [ "$cargo_base" = "$tag_base" ] || { echo "::error::Метка $tag не совпадает с версией $cargo_ver в Cargo.toml"; exit 1; }
+                ;;
+              *)
+                is_beta=0
+                [ "v$cargo_ver" = "$tag" ] || { echo "::error::Метка $tag, а в Cargo.toml v$cargo_ver"; exit 1; }
+                ;;
+            esac
           else
-            [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Выпуск делается только из main"; exit 1; }
-            if gh release view "$tag" >/dev/null 2>&1; then echo "::error::Выпуск $tag уже есть, подними версию"; exit 1; fi
+            if [ "${{ inputs.channel }}" = "beta" ]; then
+              is_beta=1
+              if [ -n "${{ inputs.beta_tag }}" ]; then
+                tag="${{ inputs.beta_tag }}"
+              elif [ "$cargo_ver" != "$cargo_base" ]; then
+                tag="v$cargo_ver"
+              else
+                tag="v${cargo_base}-beta.1"
+              fi
+            else
+              is_beta=0
+              [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Stable-выпуск делается только из main"; exit 1; }
+              [ "$cargo_ver" = "$cargo_base" ] || { echo "::error::Для Stable убери суффикс -beta из Cargo.toml ($cargo_ver)"; exit 1; }
+              tag="v$cargo_ver"
+            fi
+            if gh release view "$tag" >/dev/null 2>&1; then echo "::error::Выпуск $tag уже есть, подними версию или номер beta"; exit 1; fi
           fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "IS_BETA=$is_beta" >> "$GITHUB_ENV"
+          if [ "$is_beta" = 1 ]; then
+            echo "WRAESCOPE_CHANNEL=beta" >> "$GITHUB_ENV"
+          else
+            echo "WRAESCOPE_CHANNEL=stable" >> "$GITHUB_ENV"
+          fi
       - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - run: cargo test --locked
@@ -40,11 +87,25 @@ jobs:
       - name: Выпуск
         # create с файлами сначала делает черновик, загружает файлы и только потом публикует
         run: |
-          files="target/x86_64-pc-windows-gnu/release/WraeScope.exe NOTICE.md"
-          title="WraeScope ${TAG#v}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" $files --clobber
-            gh release edit "$TAG" --title "$title" --notes-file RELEASE.md --prerelease=false --latest
+          out="target/x86_64-pc-windows-gnu/release"
+          if [ "$IS_BETA" = 1 ]; then
+            cp "$out/WraeScope.exe" "$out/WraeScope_beta.exe"
+            files="$out/WraeScope_beta.exe $out/WraeScope.exe NOTICE.md"
+            title="WraeScope ${TAG#v} (Beta)"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" $files --clobber
+              gh release edit "$TAG" --title "$title" --notes-file RELEASE.md --prerelease --latest=false
+            else
+              gh release create "$TAG" $files --target "$GITHUB_SHA" --title "$title" --notes-file RELEASE.md --prerelease --latest=false
+            fi
           else
-            gh release create "$TAG" $files --target "$GITHUB_SHA" --title "$title" --notes-file RELEASE.md --latest
+            cp "$out/WraeScope.exe" "$out/WraeScope_stable.exe"
+            files="$out/WraeScope.exe $out/WraeScope_stable.exe NOTICE.md"
+            title="WraeScope ${TAG#v}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" $files --clobber
+              gh release edit "$TAG" --title "$title" --notes-file RELEASE.md --prerelease=false --latest
+            else
+              gh release create "$TAG" $files --target "$GITHUB_SHA" --title "$title" --notes-file RELEASE.md --latest
+            fi
           fi
