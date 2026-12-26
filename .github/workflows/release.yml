@@ -77,8 +77,6 @@ jobs:
           echo "IS_BETA=$is_beta" >> "$GITHUB_ENV"
           if [ "$is_beta" = 1 ]; then
             echo "WRAESCOPE_CHANNEL=beta" >> "$GITHUB_ENV"
-          else
-            echo "WRAESCOPE_CHANNEL=stable" >> "$GITHUB_ENV"
           fi
       - run: rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64

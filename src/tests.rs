@@ -1511,6 +1511,7 @@ mod updating {
         assert_eq!(detect_channel(std::path::Path::new("WraeScope_beta.exe"), "0.5.15", None), Some(Channel::Beta));
         assert_eq!(detect_channel(std::path::Path::new("WraeScope.exe"), "0.5.16-beta.1", None), Some(Channel::Beta));
         assert_eq!(detect_channel(std::path::Path::new("WraeScope.exe"), "0.5.15", Some("beta")), Some(Channel::Beta));
+        assert_eq!(detect_channel(std::path::Path::new("WraeScope.exe"), "0.5.15", Some("stable")), None);
         assert_eq!(detect_channel(std::path::Path::new("WraeScope.exe"), "0.5.15", None), None);
 
         let d = dir("channels");

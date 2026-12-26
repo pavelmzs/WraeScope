@@ -233,8 +233,8 @@ pub fn newer(src: &Source, body: &[u8], mine: Version) -> Result<Option<Release>
     newer_for(src, body, Channel::Stable, mine)
 }
 
-/// Определяет канал запущенного файла по его имени (`*_stable.exe` / `*_beta.exe`) или метке сборки.
-/// `None` — нейтральное имя `WraeScope.exe` без метки беты.
+/// Определяет канал запущенного файла по его имени (`*_stable.exe` / `*_beta.exe`) или метке беты.
+/// `None` — нейтральное имя `WraeScope.exe` обычной сборки: работает как Stable, но уважает `channel = beta` при запуске со старого ярлыка.
 pub fn detect_channel(exe: &Path, version_str: &str, env_channel: Option<&str>) -> Option<Channel> {
     let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     if stem.ends_with("_beta") {
@@ -245,7 +245,6 @@ pub fn detect_channel(exe: &Path, version_str: &str, env_channel: Option<&str>) 
     }
     match env_channel.map(str::trim) {
         Some(s) if s.eq_ignore_ascii_case("beta") || s.eq_ignore_ascii_case("modded") => Some(Channel::Beta),
-        Some(s) if s.eq_ignore_ascii_case("stable") => Some(Channel::Stable),
         _ if version_str.contains('-') => Some(Channel::Beta),
         _ => None,
     }
