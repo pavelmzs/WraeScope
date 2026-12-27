@@ -26,6 +26,10 @@ impl Resp {
 
 pub trait Http {
     fn send(&self, method: &str, host: &str, path: &str, body: Option<&str>) -> Result<Resp, String>;
+
+    fn send_many(&self, reqs: &[(&str, &str, &str, Option<&str>)]) -> Vec<Result<Resp, String>> {
+        reqs.iter().map(|&(m, h, p, b)| self.send(m, h, p, b)).collect()
+    }
 }
 
 /// Повторяет правила сервера (`x-rate-limit-*`): не больше max запросов за window секунд.
@@ -33,11 +37,13 @@ pub struct Limiter {
     rules: Vec<(usize, u64)>,
     hits: Vec<Instant>,
     blocked: Option<Instant>,
+    /// Получали ли уже настоящие правила от сервера (после старта или reset — ещё нет).
+    learned: bool,
 }
 
 impl Limiter {
     pub fn new(rules: &[(usize, u64)]) -> Self {
-        Limiter { rules: rules.to_vec(), hits: vec![], blocked: None }
+        Limiter { rules: rules.to_vec(), hits: vec![], blocked: None, learned: false }
     }
 
     /// Сколько ждать до следующего разрешённого запроса.
@@ -54,12 +60,40 @@ impl Limiter {
     }
 
     pub fn spare(&self, now: Instant) -> bool {
-        self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 2 < max)
+        self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.used(now, win) * 2 < max)
     }
 
-    /// Занято две трети правила на минуту или на 5 минут: запас пора беречь.
+    pub fn is_blocked(&self, now: Instant) -> bool {
+        self.blocked.is_some_and(|b| b > now)
+    }
+
+    /// Хватает ли свободных слотов сразу на `n` запросов во всех окнах без нарушения лимита.
+    pub fn can_fit(&self, n: usize, now: Instant) -> bool {
+        !self.is_blocked(now)
+            && !self.rules.is_empty()
+            && self.rules.iter().all(|&(max, win)| max > 0 && self.used(now, win) + n <= max)
+    }
+
+    fn used(&self, now: Instant, win: u64) -> usize {
+        self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count()
+    }
+
+    /// Критичный остаток в длинных окнах (минута, 5 минут, 6 часов): оставляем ~10% (2 из 15, 3 из 30, 10 из 600)
+    /// на ручной поиск, чтобы автопоиск не уводил в долгий блок. Короткое окно (5 за 10 с) не триггерит кнопку.
     pub fn tight(&self, now: Instant) -> bool {
-        self.rules.iter().filter(|r| (60..=600).contains(&r.1)).any(|&(max, win)| self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() * 3 >= max * 2)
+        self.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| {
+            let reserve = max.div_ceil(10).clamp(1, 10);
+            max > 0 && self.used(now, win) + reserve >= max
+        })
+    }
+
+    /// Предельный остаток для серий однотипных предметов и однозапросных проверок (карты, уники):
+    /// пропускаем автопоиск почти до конца лимита, оставляя последний слот на ручную кнопку.
+    pub fn critical(&self, now: Instant) -> bool {
+        self.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| {
+            let reserve = if max >= 100 { 5 } else { 1 };
+            max > 0 && self.used(now, win) + reserve >= max
+        })
     }
 
     pub fn hit(&mut self, now: Instant) {
@@ -88,7 +122,8 @@ impl Limiter {
                 self.foreign(seen, now);
             }
             if !rules.is_empty() {
-                self.rules = rules
+                self.rules = rules;
+                self.learned = true;
             }
         }
         if r.status == 429 {
@@ -117,6 +152,13 @@ impl Limiter {
     fn block(&mut self, now: Instant, secs: u64) {
         let t = now + Duration::from_secs(secs.min(3600));
         self.blocked = Some(self.blocked.map_or(t, |b| b.max(t)));
+    }
+
+    /// Сбросить накопленную историю запросов и активную блокировку (например, после смены IP).
+    pub fn reset(&mut self) {
+        self.hits.clear();
+        self.blocked = None;
+        self.learned = false;
     }
 }
 
@@ -252,32 +294,87 @@ pub struct Desk {
     pub client: Client,
     recent: Recent,
     hold: Option<Instant>,
-    /// Когда были последние поиски игрока, дошедшие до trade2.
-    runs: Vec<Instant>,
+    /// Когда был последний поиск игрока, дошедший до trade2.
+    last_run: Option<Instant>,
+    /// Серия однотипных предметов подряд: категория, время последнего и число подряд.
+    streak: Option<(String, Instant, usize)>,
     /// Последний ответ взят из памяти.
     pub cached: bool,
 }
 
 impl Desk {
-    /// После стольких поисков за `CALM` новый предмет сам не ищется. Сайт даёт пять за 10 секунд, один остаётся кнопке.
-    pub const BURST: usize = 4;
-    pub const CALM: Duration = Duration::from_secs(60);
     /// Столько после поиска игрока фон не трогает trade2: на пять поисков в 10 секунд нужны все места.
     const QUIET: Duration = Duration::from_secs(11);
+    /// Пока проверки одной категории идут с паузой не дольше этого, считаем их серией (например, пачка карт).
+    const SERIES: Duration = Duration::from_secs(45);
+    /// Короткая пауза короткого окна (5 за 10 с), которую поток пережидает сам без ошибки и без кнопки.
+    pub const PACE_MAX: Duration = Duration::from_secs(12);
 
-    /// Можно ли начать поиск без кнопки.
-    fn free(&self, now: Instant) -> bool {
-        self.runs.iter().filter(|t| now.duration_since(**t) < Self::CALM).count() < Self::BURST && !self.client.tight(now)
+    /// Однозапросный предмет (карта/путевой камень, уник, точный план) или серия однотипных вещей подряд.
+    fn is_series(&self, plan: &Plan, it: &Item, now: Instant) -> bool {
+        plan.levels() == 1
+            || !it.category.is_empty()
+                && self.streak.as_ref().is_some_and(|(cat, t, _)| *cat == it.category && now.duration_since(*t) <= Self::SERIES)
+    }
+
+    fn record_streak(&mut self, it: &Item, now: Instant) {
+        if it.category.is_empty() {
+            self.streak = None;
+            return;
+        }
+        self.streak = match &self.streak {
+            Some((cat, t, n)) if *cat == it.category && now.duration_since(*t) <= Self::SERIES => Some((cat.clone(), now, n + 1)),
+            _ => Some((it.category.clone(), now, 1)),
+        };
+    }
+
+    /// Есть ли уже свежий ответ в памяти (такой не тратит лимит и не ждёт).
+    pub fn has_cached(&self, league: &str, plan: &Plan, it: &Item, shop: &Shop, how: How) -> bool {
+        how != How::Fresh && self.recent.get(&Recent::key(league, plan, it, shop), Instant::now()).is_some()
+    }
+
+    /// Можно ли начать автопоиск без кнопки.
+    pub fn can_auto(&self, plan: &Plan, it: &Item, now: Instant) -> bool {
+        if self.hold.is_some() {
+            return false;
+        }
+        if self.is_series(plan, it, now) {
+            !self.client.critical(now)
+        } else {
+            !self.client.tight(now)
+        }
+    }
+
+    /// Короткая пауза из-за быстрого окна (5 за 10 с): если она <= `PACE_MAX` и сервер не выдавал бан,
+    /// поток может мягко переждать её (с мгновенной отменой при новом предмете) вместо срабатывания лимита.
+    pub fn pace(&self, now: Instant) -> Option<Duration> {
+        if self.hold.is_some()
+            || self.client.search.is_blocked(now)
+            || self.client.fetch.is_blocked(now)
+            || self.client.fetch.wait(now) > Duration::from_secs(4)
+        {
+            return None;
+        }
+        let w = self.client.search.wait(now);
+        (!w.is_zero() && w <= Self::PACE_MAX).then_some(w)
     }
 
     /// Игрок только что искал: фоновое изучение рынка ждёт.
     pub fn busy(&self, now: Instant) -> bool {
-        self.runs.last().is_some_and(|t| now.duration_since(*t) < Self::QUIET)
+        self.last_run.is_some_and(|t| now.duration_since(t) < Self::QUIET)
     }
 
     /// Ждём игрока: фоновое изучение рынка тоже стоит, чтобы не съедать освободившийся лимит.
     pub fn held(&self) -> bool {
         self.hold.is_some()
+    }
+
+    /// Вручную снять блокировку и счётчики лимитов (например, если сменился IP или лимит снялся раньше).
+    pub fn reset_limit(&mut self) {
+        self.client.reset_limits();
+        self.hold = None;
+        self.last_run = None;
+        self.streak = None;
     }
 
     fn trouble(&mut self, e: String) -> Trouble {
@@ -290,29 +387,45 @@ impl Desk {
     #[allow(clippy::too_many_arguments)]
     pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, how: How) -> Result<Found, Trouble> {
         self.client.status = 0;
+        self.client.fetch_warn = None;
         self.cached = false;
+        let now = Instant::now();
         let click = how != How::Auto;
-        if click && self.hold.is_some_and(|t| Instant::now() >= t) {
+        if click && self.hold.is_some_and(|t| now >= t) {
             self.hold = None;
-            self.runs.clear();
         }
         let key = Recent::key(league, plan, it, shop);
-        if let Some(f) = self.recent.get(&key, Instant::now()).filter(|_| how != How::Fresh) {
+        if let Some(f) = self.recent.get(&key, now).filter(|_| how != How::Fresh).cloned() {
+            self.record_streak(it, now);
             self.cached = true;
-            return Ok(f.clone());
+            return Ok(f);
         }
-        match self.hold {
-            Some(t) => return Err(Trouble::Limit(t)),
-            None if !click && !self.free(Instant::now()) => return Err(Trouble::Ask),
-            None => {}
+        if let Some(t) = self.hold {
+            return Err(Trouble::Limit(t));
         }
-        self.runs.retain(|t| t.elapsed() < Self::CALM);
-        self.runs.push(Instant::now());
-        let mut f = self.client.first(http, league, plan, it, shop).map_err(|e| self.trouble(e))?;
+        let fw = self.client.fetch.wait(now);
+        if self.client.fetch.is_blocked(now) || fw > Duration::from_secs(4) {
+            let t = now + fw;
+            self.hold = Some(t);
+            return Err(Trouble::Limit(t));
+        }
+        if !click && !self.can_auto(plan, it, now) {
+            return Err(Trouble::Ask);
+        }
+        self.record_streak(it, now);
+        self.last_run = Some(now);
+        // По «Показать похожие» не тратим лишний слот лимита на повторный level 0, если его пустой/малый ответ уже свежий.
+        let (start, fallback) = if plan.similar && plan.levels() > 1 {
+            let exact_key = format!("{league}\n{}", plan.query(it, shop, 0));
+            match self.recent.get(&exact_key, now).filter(|f| f.relaxed == 0 && f.list.len() < 3).cloned() {
+                Some(f0) => (1, Some(f0)),
+                None => (0, None),
+            }
+        } else {
+            (0, None)
+        };
+        let mut f = self.client.first_from(http, league, plan, it, shop, start, fallback, true).map_err(|e| self.trouble(e))?;
         f.at = Some(Instant::now());
-        if f.more() {
-            let _ = self.client.page(http, &mut f); // не вышло — хватит и десяти
-        }
         if f.relaxed == 0 && !plan.strict() {
             // точный ответ годится и тогда, когда игрок потом сам вернёт те же строки
             let mut exact = plan.clone();
@@ -335,6 +448,7 @@ impl Desk {
     /// Условия те же, что у сайта в unique_market.py: цены должны совпадать.
     pub fn named(&mut self, http: &dyn Http, league: &str, name: &str) -> Result<Found, Trouble> {
         self.hold = None; // список ищет только кнопка, а она снимает прошедшую паузу
+        self.client.fetch_warn = None;
         let mut q = json!({"query": {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": []}]}, "sort": {"price": "asc"}});
         match crate::uniq::gem(name) {
             Some((gem, level)) => {
@@ -358,6 +472,7 @@ impl Desk {
 
     /// Ещё десять лотов по кнопке под таблицей.
     pub fn more(&mut self, http: &dyn Http, mut f: Found) -> Result<Found, Trouble> {
+        self.client.fetch_warn = None;
         if let Some(t) = self.hold {
             return Err(Trouble::Limit(t));
         }
@@ -396,12 +511,14 @@ pub struct Client {
     asked: Option<Instant>,
     /// Лимиты поиска словами сервера, для журнала.
     pub state: String,
+    /// Предупреждение по лимиту /fetch (только при ошибке или остатке <= 2 слотов), для журнала.
+    pub fetch_warn: Option<String>,
 }
 
 impl Default for Client {
     fn default() -> Self {
         // Осторожные значения до первого ответа сервера, потом берутся настоящие.
-        Client { search: Limiter::new(&[(5, 10), (15, 60), (30, 300)]), fetch: Limiter::new(&[(12, 4), (16, 12)]), host: 0, until: None, limited: None, part: None, status: 0, asked: None, state: String::new() }
+        Client { search: Limiter::new(&[(5, 10), (15, 60), (30, 300)]), fetch: Limiter::new(&[(12, 4), (16, 12)]), host: 0, until: None, limited: None, part: None, status: 0, asked: None, state: String::new(), fetch_warn: None }
     }
 }
 
@@ -450,6 +567,79 @@ impl Client {
         self.search.tight(now)
     }
 
+    fn critical(&self, now: Instant) -> bool {
+        self.search.critical(now)
+    }
+
+    /// Заблокирован ли сейчас лимитер загрузки лотов (`/fetch`).
+    pub fn fetch_blocked(&self, now: Instant) -> bool {
+        self.fetch.is_blocked(now)
+    }
+
+    /// Сбросить лимиты поиска и загрузки лотов, а также отложенный незавершённый поиск.
+    pub fn reset_limits(&mut self) {
+        self.search.reset();
+        self.fetch.reset();
+        self.limited = None;
+        self.asked = None;
+        self.part = None;
+        self.state.clear();
+        self.fetch_warn = None;
+    }
+
+    fn is_refused_without_api_error(r: &Resp) -> bool {
+        (r.status == 403 || r.status >= 500) && serde_json::from_slice::<SearchBody>(&r.body).map_or(true, |b| b.error.is_none())
+    }
+
+    fn parse_fetch(r: &Resp) -> Result<Vec<Listing>, String> {
+        let b: FetchBody = serde_json::from_slice(&r.body).map_err(|_| trouble(r.status, None))?;
+        if b.error.is_some() || r.status != 200 {
+            return Err(trouble(r.status, b.error));
+        }
+        Ok(read_all(&b.result))
+    }
+
+    /// Записать предупреждение по лимиту `/fetch`, если ответ не 200 или осталось <= 2 слотов.
+    /// Более серьёзное предупреждение (`status != 200`) не затирается мягким.
+    fn record_fetch_warn(slot: &mut Option<String>, r: &Resp) {
+        let mut parts = Vec::new();
+        if let Some(names) = r.header("x-rate-limit-rules") {
+            for n in names.split(',').map(str::trim) {
+                let limit = r.header(&format!("x-rate-limit-{n}")).unwrap_or("");
+                let state = r.header(&format!("x-rate-limit-{n}-state")).unwrap_or("");
+                for (l, s) in limit.split(',').zip(state.split(',').chain(std::iter::repeat(""))) {
+                    let v: Vec<u64> = l.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+                    let st: Vec<u64> = s.split(':').filter_map(|x| x.trim().parse().ok()).collect();
+                    let [max, win, ..] = v[..] else { continue };
+                    let used = st.first().copied().unwrap_or(0);
+                    let pen = st.get(2).copied().unwrap_or(0);
+                    if r.status != 200 || max.saturating_sub(used) <= 2 || pen > 0 {
+                        if pen > 0 {
+                            parts.push(format!("{used}/{max} за {win}с (бан {pen}с)"));
+                        } else {
+                            parts.push(format!("{used}/{max} за {win}с"));
+                        }
+                    }
+                }
+            }
+        }
+        if r.status == 200 && parts.is_empty() {
+            return;
+        }
+        let msg = if r.status != 200 {
+            let mut head = format!("status={}", r.status);
+            if let Some(ra) = r.header("retry-after") {
+                head.push_str(&format!(", retry-after={}с", ra.trim()));
+            }
+            if parts.is_empty() { head } else { format!("{head}, {}", parts.join(", ")) }
+        } else {
+            parts.join(", ")
+        };
+        if r.status != 200 || !slot.as_deref().is_some_and(|w| w.starts_with("status=")) {
+            *slot = Some(msg);
+        }
+    }
+
     fn call(&mut self, http: &dyn Http, search: bool, method: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
         self.status = 0;
         self.limited = None;
@@ -476,13 +666,15 @@ impl Client {
             }
             match http.send(method, HOSTS[k].0, &format!("{}{path}", HOSTS[k].1), body) {
                 // отказ без объяснения от самого trade2: до него запрос не дошёл
-                Ok(r) if refused.is_none() && (r.status == 403 || r.status >= 500) && serde_json::from_slice::<SearchBody>(&r.body).map_or(true, |b| b.error.is_none()) => refused = Some(r),
+                Ok(r) if refused.is_none() && Self::is_refused_without_api_error(&r) => refused = Some(r),
                 Ok(r) => {
                     self.host = k;
                     self.status = r.status;
                     lim.learn(&r, Instant::now());
                     if search {
                         self.state = format!("{} из {}", r.header("x-rate-limit-ip-state").unwrap_or("?"), r.header("x-rate-limit-ip").unwrap_or("?"));
+                    } else {
+                        Self::record_fetch_warn(&mut self.fetch_warn, &r);
                     }
                     if r.status == 429 {
                         let w = lim.wait(Instant::now());
@@ -527,39 +719,43 @@ impl Client {
     /// Поиск вместе со второй страницей: двадцать лотов дают более ровную оценку.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn search(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop) -> Result<Found, String> {
-        let mut f = self.first(http, league, plan, it, shop)?;
-        if f.more() {
-            let _ = self.page(http, &mut f);
-        }
-        Ok(f)
+        self.first_from(http, league, plan, it, shop, 0, None, true)
     }
 
     /// Поиск с первой страницей лотов: точный, а если лотов меньше трёх — всё мягче, пока не найдутся похожие.
     /// Если строки выбрал игрок, поиск только точный.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn first(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop) -> Result<Found, String> {
+        self.first_from(http, league, plan, it, shop, 0, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn first_from(&mut self, http: &dyn Http, league: &str, plan: &Plan, it: &Item, shop: &Shop, start: u8, fallback: Option<Found>, fetch_two: bool) -> Result<Found, String> {
         let mut best: Option<(u8, SearchBody)> = None;
         let mut sent = String::new();
         let key = Recent::key(league, plan, it, shop);
-        let mut from = 0;
+        let mut from = start;
         if let Some(mut p) = self.part.take().filter(|p| p.key == key && p.when.elapsed() < PART) {
             from = p.level;
             if let Some(f) = &mut p.found {
-                match self.page(http, f) {
+                let res = if fetch_two { self.pages2(http, f) } else { self.page(http, f) };
+                match res {
                     Ok(()) => return Ok(std::mem::take(f)),
                     Err(e) if self.limited.is_some() => {
                         self.part = Some(p);
                         return Err(e);
                     }
-                    Err(_) => from = 0, // номер поиска устарел: ищем заново
+                    Err(_) => from = start, // номер поиска устарел: ищем заново
                 }
             }
         }
         if from > 0 {
             sent = plan.query(it, shop, from - 1).to_string();
         }
+        let floor = fallback.as_ref().map_or(0, |f| f.list.len());
         for level in from..plan.levels() {
             // Поиск по одному имени даёт цену худших экземпляров. Пара лотов с похожими значениями ближе к правде.
-            if level == 2 && it.rarity == Rarity::Unique && best.as_ref().is_some_and(|x| !x.1.result.is_empty()) {
+            if level == 2 && it.rarity == Rarity::Unique && (best.as_ref().is_some_and(|x| !x.1.result.is_empty()) || floor > 0) {
                 break;
             }
             let q = plan.query(it, shop, level).to_string();
@@ -574,6 +770,7 @@ impl Client {
                 }
                 // мягкий поиск не удался, но точный уже что-то дал
                 Err(_) if best.as_ref().is_some_and(|x| !x.1.result.is_empty()) => break,
+                Err(_) if floor > 0 => return Ok(fallback.unwrap()),
                 Err(e) => {
                     if self.limited.is_some() {
                         self.part = Some(Part { key, when: Instant::now(), level, found: None });
@@ -586,10 +783,16 @@ impl Client {
                 break;
             }
         }
+        if let Some(fb) = fallback {
+            if best.as_ref().is_none_or(|(_, b)| b.result.len() <= fb.list.len()) {
+                return Ok(fb);
+            }
+        }
         let (relaxed, b) = best.ok_or("trade2 не ответил")?;
         let mut f = Found { id: b.id, total: b.total.max(b.result.len() as u64), list: vec![], relaxed, at: None, host: self.host, rest: b.result };
         if f.more() {
-            if let Err(e) = self.page(http, &mut f) {
+            let res = if fetch_two { self.pages2(http, &mut f) } else { self.page(http, &mut f) };
+            if let Err(e) = res {
                 if self.limited.is_some() {
                     self.part = Some(Part { key, when: Instant::now(), level: 0, found: Some(f) });
                 }
@@ -597,6 +800,152 @@ impl Client {
             }
         }
         Ok(f)
+    }
+
+    /// Догрузить следующие двадцать лотов двумя параллельными `GET /fetch` (если лимиты известны и есть 2 слота),
+    /// иначе безопасно откатиться на последовательную загрузку.
+    pub fn pages2(&mut self, http: &dyn Http, f: &mut Found) -> Result<(), String> {
+        self.host = f.host;
+        self.limited = None;
+        if f.rest.len() <= 10 {
+            return self.page(http, f);
+        }
+        let mut now = Instant::now();
+        let w = self.fetch.wait(now);
+        if self.fetch.is_blocked(now) || w > Duration::from_secs(4) {
+            self.limited = Some(now + w);
+            return Err(format!("Лимит запросов trade2. Подожди {} с.", w.as_secs() + 1));
+        }
+        if !w.is_zero() {
+            if self.until.is_some_and(|u| now + w >= u) {
+                return Err("trade2 не отвечает. Поиск занял слишком много времени. Проверь интернет или VPN и нажми «Повторить».".into());
+            }
+            std::thread::sleep(w);
+            now = Instant::now();
+        }
+        if self.until.is_some_and(|u| now >= u) {
+            return Err("trade2 не отвечает. Поиск занял слишком много времени. Проверь интернет или VPN и нажми «Повторить».".into());
+        }
+        if !self.fetch.learned || !self.fetch.can_fit(2, now) {
+            self.page(http, f)?;
+            if f.more() {
+                let _ = self.page(http, f);
+            }
+            self.status = 200;
+            return Ok(());
+        }
+        let n = f.rest.len().min(20);
+        let q = encode(&f.id);
+        let p1 = format!("{}/fetch/{}?query={q}", HOSTS[f.host].1, f.rest[..10].join(","));
+        let p2 = format!("{}/fetch/{}?query={q}", HOSTS[f.host].1, f.rest[10..n].join(","));
+        self.fetch.hit(now);
+        self.fetch.hit(now);
+        let mut results = http.send_many(&[("GET", HOSTS[f.host].0, &p1, None), ("GET", HOSTS[f.host].0, &p2, None)]);
+        if results.len() != 2 {
+            return Err("trade2 не отвечает. Неполный ответ сервера.".into());
+        }
+        let r2 = results.pop().unwrap();
+        let r1 = results.pop().unwrap();
+        let recv_now = Instant::now();
+        if let Ok(r) = &r1 {
+            self.fetch.learn(r, recv_now);
+            Self::record_fetch_warn(&mut self.fetch_warn, r);
+        }
+        if let Ok(r) = &r2 {
+            self.fetch.learn(r, recv_now);
+            Self::record_fetch_warn(&mut self.fetch_warn, r);
+        }
+        let p1_res = match &r1 {
+            Ok(r) if r.status != 429 => Some(Self::parse_fetch(r)),
+            _ => None,
+        };
+        let p2_res = match &r2 {
+            Ok(r) if r.status != 429 => Self::parse_fetch(r),
+            _ => Err(String::new()),
+        };
+        if let Some(Ok(got1)) = p1_res {
+            f.list.extend(got1);
+            if let Ok(got2) = p2_res {
+                f.list.extend(got2);
+                f.rest.drain(..n);
+            } else {
+                f.rest.drain(..10);
+            }
+            self.status = 200;
+            return Ok(());
+        }
+        // r1 не удался: сначала проверяем, не выставил ли блок 429 любой из двух ответов
+        let after = Instant::now();
+        let r1_is_429 = matches!(&r1, Ok(r) if r.status == 429);
+        let fw = self.fetch.wait(after);
+        if r1_is_429 || self.fetch.is_blocked(after) || fw > Duration::from_secs(4) {
+            self.limited = Some(after + fw);
+            if let Ok(r) = &r1 {
+                self.status = r.status;
+            }
+            return Err(format!("Лимит запросов trade2. Подожди {} с.", fw.as_secs() + 1));
+        }
+        let retryable = match &r1 {
+            Err(_) => true,
+            Ok(r) => Self::is_refused_without_api_error(r),
+        };
+        if retryable {
+            if self.until.is_some_and(|u| after + fw >= u) {
+                return Err("trade2 не отвечает. Поиск занял слишком много времени. Проверь интернет или VPN и нажми «Повторить».".into());
+            }
+            if !fw.is_zero() {
+                std::thread::sleep(fw);
+            }
+            let alt = 1 - f.host;
+            let alt_path = format!("{}/fetch/{}?query={q}", HOSTS[alt].1, f.rest[..10].join(","));
+            self.fetch.hit(Instant::now());
+            match http.send("GET", HOSTS[alt].0, &alt_path, None) {
+                Ok(r) => {
+                    let t = Instant::now();
+                    self.fetch.learn(&r, t);
+                    Self::record_fetch_warn(&mut self.fetch_warn, &r);
+                    if r.status == 429 {
+                        let w = self.fetch.wait(t);
+                        self.status = 429;
+                        self.limited = Some(t + w);
+                        return Err(format!("Лимит запросов trade2. Подожди {} с.", w.as_secs() + 1));
+                    }
+                    match Self::parse_fetch(&r) {
+                        Ok(got1) => {
+                            self.host = alt;
+                            f.host = alt;
+                            f.list.extend(got1);
+                            if let Ok(got2) = p2_res {
+                                f.list.extend(got2);
+                                f.rest.drain(..n);
+                            } else {
+                                f.rest.drain(..10);
+                            }
+                            self.status = 200;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            self.status = r.status;
+                            return Err(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(r) = &r1 {
+                        self.status = r.status;
+                        return Err(Self::parse_fetch(r).unwrap_err());
+                    }
+                    return Err(if e.contains("VPN") { e } else { format!("trade2 не отвечает. {e} Проверь интернет или VPN и нажми «Повторить».") });
+                }
+            }
+        }
+        match r1 {
+            Ok(r) => {
+                self.status = r.status;
+                Err(Self::parse_fetch(&r).unwrap_err())
+            }
+            Err(e) => Err(if e.contains("VPN") { e } else { format!("trade2 не отвечает. {e} Проверь интернет или VPN и нажми «Повторить».") }),
+        }
     }
 
     /// Догрузить следующие десять лотов.

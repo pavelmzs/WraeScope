@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
@@ -41,6 +41,8 @@ pub enum TradeJob {
     Learn { league: String, class: String, game: u64, urgent: bool },
     /// Выбрана эта лига: остальные из очереди изучения убрать.
     Only(String),
+    /// Вручную сбросить таймер и счётчики блокировки trade2 (например, после смены IP).
+    ResetLimit,
 }
 
 pub enum Reply {
@@ -49,6 +51,10 @@ pub enum Reply {
     Leagues(Vec<String>),
     /// Файл важности с сайта. None: сайт молчит или файла у него нет.
     Affixes(Option<Store>),
+    /// Поиск пережидает короткое окно лимита (`Desk::pace`), прежде чем отправить HTTP-запрос.
+    Waiting(u32, Duration),
+    /// Пауза `Desk::pace` закончилась, пошёл сам сетевой запрос.
+    Searching(u32),
     Search(u32, Result<Found, Trouble>),
     /// Лига, вещь из списка и её самые дешёвые лоты.
     Named(String, String, Result<Found, Trouble>),
@@ -70,6 +76,8 @@ pub enum Reply {
     Ritual(u32, Vec<crate::icons::Seen>, RECT),
     /// Цены уникальных вещей с сайта. None: сайт молчит или файла у него нет.
     Quotes(Option<crate::uniq::Quotes>),
+    /// Ответ фонового потока копирования предмета по горячей клавише.
+    Copied { seq: u32, text: Result<String, String>, book: bool, at: POINT, from_game: bool },
     Update(super::upgrade::News),
 }
 
@@ -122,6 +130,11 @@ impl WinHttp {
         WinHttp(RefCell::new(session()))
     }
 
+    /// Пересоздать сессию WinHTTP, чтобы не переиспользовать старые соединения после смены IP/VPN.
+    pub fn reset(&self) {
+        *self.0.borrow_mut() = session();
+    }
+
     pub fn get(&self, url: &str, limit: u64) -> Result<Resp, String> {
         let rest = url.trim_start_matches("https://").trim_start_matches("http://");
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -158,13 +171,17 @@ impl WinHttp {
                 Err(format!("Сервер {host} молчит дольше {} с.", limit.as_secs()))
             }),
         };
-        let short: String = path.chars().take(60).collect();
-        log(&match &r {
-            Ok(r) => format!("{method} {host}{short} -> {}, {} КБ, {:.1} с", r.status, r.body.len() >> 10, t.elapsed().as_secs_f32()),
-            Err(e) => format!("{method} {host}{short} -> {e} ({:.1} с)", t.elapsed().as_secs_f32()),
-        });
+        log_http(method, host, path, &r, t.elapsed());
         r
     }
+}
+
+fn log_http(method: &str, host: &str, path: &str, r: &Result<Resp, String>, elapsed: Duration) {
+    let short: String = path.chars().take(60).collect();
+    log(&match r {
+        Ok(r) => format!("{method} {host}{short} -> {}, {} КБ, {:.1} с", r.status, r.body.len() >> 10, elapsed.as_secs_f32()),
+        Err(e) => format!("{method} {host}{short} -> {e} ({:.1} с)", elapsed.as_secs_f32()),
+    });
 }
 
 fn raw(session: &Handle, method: &str, host: &str, path: &str, body: Option<&str>, tls: bool) -> Result<Resp, String> {
@@ -228,6 +245,76 @@ impl Http for WinHttp {
     fn send(&self, method: &str, host: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
         self.request(method, host, path, body, true, Duration::from_secs(9))
     }
+
+    fn send_many(&self, reqs: &[(&str, &str, &str, Option<&str>)]) -> Vec<Result<Resp, String>> {
+        if reqs.is_empty() {
+            return vec![];
+        }
+        if reqs.len() == 1 {
+            let (m, h, p, b) = reqs[0];
+            return vec![self.send(m, h, p, b)];
+        }
+        let limit = Duration::from_secs(9);
+        let started_at = Instant::now();
+        let deadline = started_at + limit;
+        let session_handle = self.0.borrow().clone();
+        let (tx, rx) = mpsc::channel::<(usize, Result<Resp, String>, Duration)>();
+        let mut results: Vec<Option<Result<Resp, String>>> = (0..reqs.len()).map(|_| None).collect();
+        let mut pending = 0usize;
+        for (i, &(method, host, path, body)) in reqs.iter().enumerate() {
+            let (s, m, h, p, b, tx_i) = (session_handle.clone(), method.to_string(), host.to_string(), path.to_string(), body.map(str::to_string), tx.clone());
+            match std::thread::Builder::new().name("request".into()).stack_size(512 << 10).spawn(move || {
+                let t = Instant::now();
+                let res = raw(&s, &m, &h, &p, b.as_deref(), true);
+                let _ = tx_i.send((i, res, t.elapsed()));
+            }) {
+                Ok(_) => pending += 1,
+                Err(e) => {
+                    let err = Err(format!("Не удалось начать запрос: {e}"));
+                    log_http(method, host, path, &err, Duration::ZERO);
+                    results[i] = Some(err);
+                }
+            }
+        }
+        drop(tx);
+        let mut timed_out = false;
+        while pending > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok((i, res, elapsed)) => {
+                    let (m, h, p, _) = reqs[i];
+                    log_http(m, h, p, &res, elapsed);
+                    results[i] = Some(res);
+                    pending -= 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    timed_out = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if timed_out {
+            *self.0.borrow_mut() = session();
+        }
+        let elapsed_all = started_at.elapsed();
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, slot)| {
+                slot.unwrap_or_else(|| {
+                    let (m, h, p, _) = reqs[i];
+                    let err = if timed_out {
+                        Err(format!("Сервер {h} молчит дольше {} с.", limit.as_secs()))
+                    } else {
+                        Err("Внутренний сбой сетевого потока.".into())
+                    };
+                    log_http(m, h, p, &err, elapsed_all);
+                    err
+                })
+            })
+            .collect()
+    }
 }
 
 pub fn now() -> u64 {
@@ -289,7 +376,6 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                     #[cfg(not(feature = "demo"))]
                     let r = prices(&http, pack, &site, &league, &guess);
                     post(target, Reply::Market(league, r));
-                    super::trim_memory();
                 }
                 PriceJob::Leagues { site } => {
                     if let Ok(r) = http.get(&format!("{}/api/leagues", site.trim_end_matches('/')), 20) {
@@ -348,20 +434,59 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
             // из накопившихся поисков нужен только последний: остальные игрок уже закрыл
             let mut work = None;
             let woken = first.is_some();
+            let mut take = |j: TradeJob, desk: &mut Desk, work: &mut Option<TradeJob>| match j {
+                TradeJob::Learn { league, class, game, urgent } => study.add(&league, &class, game, urgent),
+                TradeJob::Only(league) => study.only(&league),
+                TradeJob::Names { league, names: n } => (land, names) = (league, n.into()),
+                TradeJob::ResetLimit => {
+                    desk.reset_limit();
+                    study.resume();
+                    #[cfg(not(feature = "demo"))]
+                    http.reset();
+                    #[cfg(feature = "demo")]
+                    http.0.reset();
+                    log("таймер блокировки trade2 сброшен вручную");
+                }
+                j => *work = Some(j),
+            };
             for j in first.into_iter().chain(rx.try_iter()) {
-                match j {
-                    TradeJob::Learn { league, class, game, urgent } => study.add(&league, &class, game, urgent),
-                    TradeJob::Only(league) => study.only(&league),
-                    TradeJob::Names { league, names: n } => (land, names) = (league, n.into()),
-                    j => work = Some(j),
+                take(j, &mut desk, &mut work);
+            }
+            // Короткую паузу быстрого окна (5 за 10 с) пережидаем без блокировки очереди:
+            // если игрок перешёл к следующей карте/предмету, прошлую сразу отменяем и не тратим запрос.
+            let mut sent_wait_gen = None;
+            while let Some(TradeJob::Search { gen, ref league, ref plan, ref item, ref shop, until, how }) = work {
+                let now = Instant::now();
+                if desk.has_cached(league, plan, item, shop, how) || (how == How::Auto && !desk.can_auto(plan, item, now)) {
+                    break;
+                }
+                let Some(wait) = desk.pace(now) else { break };
+                if now + wait >= until {
+                    break;
+                }
+                if sent_wait_gen != Some(gen) {
+                    sent_wait_gen = Some(gen);
+                    post(target, Reply::Waiting(gen, wait));
+                }
+                match rx.recv_timeout(wait) {
+                    Ok(j) => {
+                        for j in std::iter::once(j).chain(rx.try_iter()) {
+                            take(j, &mut desk, &mut work);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
             }
             match work {
                 Some(TradeJob::Search { gen, league, plan, item, shop, until, how }) => {
+                    if sent_wait_gen == Some(gen) {
+                        post(target, Reply::Searching(gen));
+                    }
                     desk.client.until = Some(until);
                     let r = desk.search(&http, &league, &plan, &item, &shop, how);
                     desk.client.until = None;
-                    if r.is_ok() && desk.client.status != 0 {
+                    if r.is_ok() && desk.client.status == 200 && !desk.client.fetch_blocked(Instant::now()) {
                         study.resume();
                     }
                     log(&match &r {
@@ -374,10 +499,16 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                     if !desk.cached && desk.client.status != 0 {
                         log(&format!("лимит поиска: {}", desk.client.state));
                     }
+                    if let Some(w) = desk.client.fetch_warn.take() {
+                        log(&format!("лимит лотов: {w}"));
+                    }
                     post(target, Reply::Search(gen, r));
                 }
                 Some(TradeJob::More { gen, found }) => {
                     let r = desk.more(&http, found);
+                    if let Some(w) = desk.client.fetch_warn.take() {
+                        log(&format!("лимит лотов: {w}"));
+                    }
                     post(target, Reply::Search(gen, r));
                 }
                 _ if !names.is_empty() => {
@@ -390,6 +521,9 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                     } else {
                         desk.named(&http, &land, &names[0])
                     };
+                    if let Some(w) = desk.client.fetch_warn.take() {
+                        log(&format!("лимит лотов: {w}"));
+                    }
                     log(&match &r {
                         Ok(f) => format!("цена по кнопке, {}: найдено {}, загружено {}", names[0], f.total, f.list.len()),
                         Err(Trouble::Limit(t)) => format!("цены по кнопке: лимит trade2, ещё {} с", t.saturating_duration_since(Instant::now()).as_secs()),
@@ -412,7 +546,6 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                         Some(Progress::Done(c)) => {
                             log(&format!("рынок {}: дорогих {}, дешёвых {}, статов {}", c.name, c.hi, c.lo, c.stats.len()));
                             post(target, Reply::Learned(c));
-                            super::trim_memory();
                         }
                         Some(Progress::Paused(e, secs)) => {
                             log(&format!("рынок: {e} Продолжу через {secs} с, в очереди {}", study.len()));

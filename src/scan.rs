@@ -63,6 +63,42 @@ impl Priced {
     }
 }
 
+/// Быстрая (< 1 мс) проверка сырого BGRA-снимка области книги до запуска WinRT OCR:
+/// есть ли в правой текстовой части хотя бы одна светлая тёплая пергаментная полоса.
+/// Тёмный тайник (перекрывается с областью книги слева) отсекается мгновенно без запуска OCR.
+pub fn looks_like_book(bgra: &[u8], w: usize, h: usize) -> bool {
+    if w < 40 || h < 40 || bgra.len() < w * h * 4 {
+        return false;
+    }
+    let (x0, x1) = (w * 45 / 100, w * 96 / 100);
+    let span = x1.saturating_sub(x0);
+    if span < 16 {
+        return false;
+    }
+    let thick = (h / 50).max(3);
+    let mut run = 0usize;
+    for y in 0..h {
+        let mut warm = 0usize;
+        for x in x0..x1 {
+            let p = &bgra[(y * w + x) * 4..][..3];
+            let (b, g, r) = (p[0], p[1], p[2]);
+            // тёплая светлая бумага пергамента: R >= G >= B (с небольшим допуском на шум/сжатие)
+            if r >= 130 && g >= 115 && b >= 85 && r as i32 + 8 >= g as i32 && g as i32 + 8 >= b as i32 && (r as i32 - b as i32) <= 75 {
+                warm += 1;
+            }
+        }
+        if warm * 10 >= span * 4 {
+            run += 1;
+            if run >= thick {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 /// Тёмные буквы на светлой бумаге: контраст растягивается, пятна и рисунок пергамента уходят в белое.
 /// Мелкие экраны увеличиваются вдвое, иначе буквы слишком малы для распознавания.
 pub fn prepare(bgra: &[u8], w: usize, h: usize, max_side: usize) -> Gray {

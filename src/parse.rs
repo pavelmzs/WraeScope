@@ -64,6 +64,9 @@ pub struct Line {
     pub kind: Kind,
     pub tier: Option<u32>,
     pub suffix: Option<bool>,
+    /// Порядковый номер `{ ... }`-заголовка, из которого пришла строка (0 — заголовка не было).
+    /// У обеих строк гибридного аффикса номер одинаковый.
+    pub mod_id: u16,
     pub found: Option<Found>,
 }
 
@@ -93,6 +96,9 @@ pub struct Item {
     pub unidentified: bool,
     /// Игра показала разброс и тиры (Ctrl+Alt+C). Иначе не понять, какое число постоянное, а какое выпало.
     pub detailed: bool,
+    /// Сколько префиксов и суффиксов занято на предмете (только при Ctrl+Alt+C, по заголовкам `{ ... }`).
+    pub prefixes: Option<u8>,
+    pub suffixes: Option<u8>,
     pub phys: f32,
     pub ele: f32,
     pub chaos: f32,
@@ -505,6 +511,8 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         sanctified: false,
         unidentified: false,
         detailed: false,
+        prefixes: None,
+        suffixes: None,
         phys: 0.0,
         ele: 0.0,
         chaos: 0.0,
@@ -566,7 +574,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
             let skill = l.starts_with("Дарует умение") || l.starts_with("Grants Skill");
             if skill {
                 if let Some(f) = match_line(pack, l, Kind::Skill, &it) {
-                    it.lines.push(Line { text: l.to_string(), kind: Kind::Skill, tier: None, suffix: None, found: Some(f) });
+                    it.lines.push(Line { text: l.to_string(), kind: Kind::Skill, tier: None, suffix: None, mod_id: 0, found: Some(f) });
                 }
             }
             !skill
@@ -578,9 +586,16 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
     it.detailed = advanced;
     let moddable = !matches!(rarity, Rarity::Currency | Rarity::Gem) && !it.is_gem;
     if moddable {
-        for s in &rest {
-            let lines = section_lines(pack, s, &it, advanced);
+        let (mut p, mut s, mut next_id) = (0u8, 0u8, 0u16);
+        for sec in &rest {
+            let (lines, sp, ss) = section_lines(pack, sec, &it, advanced, &mut next_id);
             it.lines.extend(lines);
+            p = p.saturating_add(sp);
+            s = s.saturating_add(ss);
+        }
+        if advanced {
+            it.prefixes = Some(p);
+            it.suffixes = Some(s);
         }
     }
     Ok(it)
@@ -661,15 +676,27 @@ fn property(it: &mut Item, l: &str) -> bool {
     true
 }
 
-fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool) -> Vec<Line> {
+fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool, next_id: &mut u16) -> (Vec<Line>, u8, u8) {
     let mut out: Vec<Line> = vec![];
     let mut cur: Option<(Kind, Option<u32>, Option<bool>)> = None;
+    let mut cur_id = 0u16;
+    let (mut prefixes, mut suffixes) = (0u8, 0u8);
     let mut i = 0;
     let mut any = false;
     while i < sec.len() {
         let l = sec[i];
         if l.starts_with('{') {
-            cur = Some(mod_header(l));
+            let h = mod_header(l);
+            *next_id = next_id.saturating_add(1);
+            cur_id = *next_id;
+            if h.0.is_affix() {
+                match h.2 {
+                    Some(false) => prefixes = prefixes.saturating_add(1),
+                    Some(true) => suffixes = suffixes.saturating_add(1),
+                    None => {}
+                }
+            }
+            cur = Some(h);
             any = true;
             i += 1;
             continue;
@@ -703,7 +730,7 @@ fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool) -> Vec<Li
         match hit {
             Some((take, text, kind, f)) => {
                 any = true;
-                out.push(Line { text, kind, tier, suffix, found: Some(f) });
+                out.push(Line { text, kind, tier, suffix, mod_id: cur_id, found: Some(f) });
                 i += take;
             }
             None => {
@@ -711,14 +738,14 @@ fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool) -> Vec<Li
                 let known = cur.is_some() || mark.is_some();
                 any |= mark.is_some();
                 if known || !advanced {
-                    out.push(Line { text: clean(t), kind: mark.or(cur.map(|c| c.0)).unwrap_or(Kind::Explicit), tier, suffix, found: None });
+                    out.push(Line { text: clean(t), kind: mark.or(cur.map(|c| c.0)).unwrap_or(Kind::Explicit), tier, suffix, mod_id: cur_id, found: None });
                 }
                 i += 1;
             }
         }
     }
     // без пометок и совпадений это подпись или описание, а не свойства
-    if any { out } else { vec![] }
+    if any { (out, prefixes, suffixes) } else { (vec![], 0, 0) }
 }
 
 fn clean(l: &str) -> String {

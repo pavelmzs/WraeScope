@@ -59,6 +59,8 @@ pub enum Act {
     /// Общее меню (то же, что у значка в трее).
     Gear,
     Row(usize),
+    /// Переключить минимум свободных слотов (1..=open) на пилюле.
+    SlotMin(usize),
     Min(usize),
     Max(usize),
     Preset(Preset),
@@ -168,8 +170,12 @@ pub struct Panel {
     pub note: String,
     /// Лимит trade2: раньше искать нельзя, позже — только по кнопке. Живёт дольше предмета.
     pub limit: Option<Instant>,
-    /// Сколько секунд идёт поиск.
+    /// Сколько секунд идёт поиск (вместе с ожиданием окна лимита).
     pub waited: u64,
+    /// Сколько секунд идёт сам сетевой запрос (без паузы `Desk::pace`).
+    pub net_waited: u64,
+    /// До какого момента ждём короткое окно лимита (`Desk::pace`), прежде чем уйдёт HTTP-запрос.
+    pub pace_until: Option<Instant>,
     pub scroll: f32,
     pub max_scroll: f32,
     /// Поле, которое сейчас правят.
@@ -227,6 +233,8 @@ impl Panel {
             note: String::new(),
             limit: None,
             waited: 0,
+            net_waited: 0,
+            pace_until: None,
             scroll: 0.0,
             max_scroll: 0.0,
             edit: None,
@@ -277,9 +285,16 @@ impl Panel {
         let e = estimate(&f.list, f.total, f.relaxed);
         self.old = None;
         self.more = More::Ready;
+        self.pace_until = None;
+        self.net_waited = 0;
         self.state = State::Done(f, e);
         // условия могли поменять, пока шёл поиск
         self.dirty = self.stale();
+    }
+
+    fn pace_left(&self) -> u64 {
+        self.pace_until
+            .map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u64)
     }
 
     fn hot(&self, r: Rect) -> bool {
@@ -437,13 +452,13 @@ impl Panel {
             }
             if self.plan.as_ref().is_some_and(|p| p.searchable()) {
                 y = self.market_bar(c, x0, y, width, ru);
-                let (found, e, fresh) = match (&self.state, &self.old) {
-                    (State::Done(f, e), _) => (Some(f.clone()), *e, !self.dirty),
-                    (State::Busy | State::Limit | State::Ask, Some(f)) => (Some(f.clone()), None, false),
-                    _ => (None, None, true),
+                let (found, fresh) = match (&self.state, &self.old) {
+                    (State::Done(f, _), _) => (Some(f.clone()), !self.dirty),
+                    (State::Busy | State::Limit | State::Ask, Some(f)) => (Some(f.clone()), false),
+                    _ => (None, true),
                 };
                 if let Some(f) = found {
-                    y = self.table(c, pack, &f, e, x0, y, width, ru, fresh);
+                    y = self.table(c, pack, &f, x0, y, width, ru, fresh);
                 }
             }
         }
@@ -535,16 +550,36 @@ impl Panel {
             Sect::Rune => 3,
             Sect::Skill => 4,
             Sect::Implicit => 5,
-            Sect::Prefix | Sect::Suffix | Sect::Other => 6,
+            Sect::Prefix | Sect::Suffix | Sect::Other | Sect::Slots => 6,
             Sect::Total => 7,
             Sect::State => 8,
         };
         let mut last: Option<Sect> = None;
         let mut after = false; // только что была плашка итогов
         let mut heads = false;
+        let mut slots_drawn = false;
+        let mut seen_mods: Vec<u16> = vec![];
         let mut sums = plan.rows.iter().filter(|r| r.is_sum() && !r.hidden).count();
         for (i, r) in plan.rows.iter().enumerate() {
             if r.target == Target::Base || r.hidden {
+                continue;
+            }
+            if r.sect == Sect::Slots {
+                if !slots_drawn {
+                    slots_drawn = true;
+                    if let Some(l) = last {
+                        if group(l) != group(Sect::Slots) {
+                            y += 4.0;
+                            let m = x0 + MAIN / 2.0;
+                            c.line((m - 70.0, y), (m + 70.0, y), 1.0, Color(0xE0AE4F, 0.28));
+                            y += 4.0;
+                        } else {
+                            y += 5.0; // мягкий отступ сразу под префиксами и суффиксами
+                        }
+                    }
+                    y = self.slots_strip(c, plan, x0, y, ru);
+                    last = Some(Sect::Slots);
+                }
                 continue;
             }
             if r.is_sum() && sums > 0 {
@@ -575,7 +610,11 @@ impl Panel {
                 c.text(t("оценка", "score"), F_TINY, Rect::new(x0 + MAIN - 48.0, y - 13.0, 42.0, 14.0), Align::Center, false, FAINT);
             }
             last = Some(r.sect);
-            y = self.row(c, r, i, x0, y, ru);
+            let cont = r.mod_id != 0 && seen_mods.contains(&r.mod_id);
+            if r.mod_id != 0 && !cont {
+                seen_mods.push(r.mod_id);
+            }
+            y = self.row(c, r, i, x0, y, ru, cont);
         }
         if after {
             y += 6.0;
@@ -608,7 +647,74 @@ impl Panel {
         y + 4.0
     }
 
-    fn row(&mut self, c: &mut Canvas, r: &Row, i: usize, x0: f32, y: f32, ru: bool) -> f32 {
+    /// Одна компактная кнопка свободных аффиксов под префиксами и суффиксами (23 px, и 0 px если всё заполнено).
+    fn slots_strip(&mut self, c: &mut Canvas, plan: &Plan, x0: f32, y: f32, ru: bool) -> f32 {
+        let Some((i, r)) = plan.rows.iter().enumerate().find(|(_, r)| r.sect == Sect::Slots) else { return y };
+        let Some(sl) = plan.slots else { return y };
+        const H: f32 = 23.0;
+        let rect = Rect::new(x0 + 14.0, y, MAIN - 28.0, H);
+        let open = r.value.unwrap_or(1.0).round().max(1.0) as u8;
+        let min = r.min.unwrap_or(open as f32).round().clamp(1.0, open as f32) as u8;
+        let chip = r.on && open >= 2;
+        let (hot_body, hot_chip, text_r) = if chip {
+            let chip_w = 38.0;
+            let body_r = Rect::new(rect.x, rect.y, rect.w - chip_w, rect.h);
+            let chip_r = Rect::new(rect.x + rect.w - chip_w, rect.y, chip_w, rect.h);
+            let hb = self.hit(body_r, Act::Row(i));
+            let hc = self.hit(chip_r, Act::SlotMin(i));
+            c.fill(rect, 5.0, Color(GOLD.0, if hb { 0.30 } else { 0.20 }));
+            if hc {
+                c.fill(chip_r, 4.0, Color(GOLD.0, 0.22));
+            }
+            c.stroke(rect, 5.0, 1.0, Color(GOLD.0, if hb || hc { 0.80 } else { 0.55 }));
+            c.line((chip_r.x, rect.y + 4.0), (chip_r.x, rect.y + rect.h - 4.0), 1.0, Color(GOLD.0, 0.45));
+            c.text(&format!("≥{min}"), F_LABEL, chip_r, Align::Center, false, if hc { TEXT } else { GOLD });
+            (hb, hc, Rect::new(rect.x + 10.0, rect.y, body_r.w - 20.0, rect.h))
+        } else {
+            let hot = self.hit(rect, Act::Row(i));
+            if r.on {
+                c.fill(rect, 5.0, Color(GOLD.0, if hot { 0.30 } else { 0.20 }));
+                c.stroke(rect, 5.0, 1.0, Color(GOLD.0, if hot { 0.80 } else { 0.55 }));
+                let min_r = Rect::new(rect.x + rect.w - 34.0, rect.y, 28.0, rect.h);
+                c.text(&format!("≥{min}"), F_LABEL, min_r, Align::Center, false, GOLD);
+                (hot, false, Rect::new(rect.x + 10.0, rect.y, rect.w - 46.0, rect.h))
+            } else {
+                c.fill(rect, 5.0, if hot { CARD_HOT } else { Color(CARD.0, 0.75) });
+                c.stroke(rect, 5.0, 1.0, if hot { FAINT } else { Color(LINE.0, 0.75) });
+                (hot, false, Rect::new(rect.x + 10.0, rect.y, rect.w - 20.0, rect.h))
+            }
+        };
+        let label = if r.on {
+            if ru { "Свободные аффиксы".to_string() } else { "Open affixes".to_string() }
+        } else if ru {
+            format!("+{open} своб. {}", ru_open_affix(open))
+        } else {
+            format!("+{open} open {}", if open == 1 { "affix" } else { "affixes" })
+        };
+        let split_p = format!("P {}/{}", sl.used_p, sl.max_p);
+        let split_s = format!("S {}/{}", sl.used_s, sl.max_s);
+        let ink = if r.on || hot_body || hot_chip { TEXT } else { DIM };
+        let lw = c.measure(&label, F_SMALL, 500.0, false).0;
+        let sw = c.measure("  ·  ", F_TINY, 60.0, false).0;
+        let pw = c.measure(&split_p, F_TINY, 60.0, false).0;
+        let tw = c.measure(&split_s, F_TINY, 60.0, false).0;
+        let dot_w = c.measure(" · ", F_TINY, 40.0, false).0;
+        let total = lw + sw + pw + dot_w + tw;
+        let sx = text_r.x + ((text_r.w - total) / 2.0).max(0.0);
+        let alpha = if r.on { 0.85 } else { 0.55 };
+        c.text(&label, F_SMALL, Rect::new(sx, rect.y, lw + 4.0, rect.h), Align::Left, false, ink);
+        let mut x = sx + lw;
+        c.text("  ·  ", F_TINY, Rect::new(x, rect.y, sw + 2.0, rect.h), Align::Left, false, FAINT);
+        x += sw;
+        c.text(&split_p, F_TINY, Rect::new(x, rect.y, pw + 2.0, rect.h), Align::Left, false, Color(PREFIX.0, alpha));
+        x += pw;
+        c.text(" · ", F_TINY, Rect::new(x, rect.y, dot_w + 2.0, rect.h), Align::Left, false, FAINT);
+        x += dot_w;
+        c.text(&split_s, F_TINY, Rect::new(x, rect.y, tw + 4.0, rect.h), Align::Left, false, Color(SUFFIX.0, alpha));
+        y + H + 3.0
+    }
+
+    fn row(&mut self, c: &mut Canvas, r: &Row, i: usize, x0: f32, y: f32, ru: bool, cont: bool) -> f32 {
         // «Осквернён» видно сразу, а рядом написано, что при этом ищется: пометка сама по себе ничего не отсекает
         let stained = r.target == Target::Corrupted && self.item.as_ref().is_some_and(|i| i.corrupted);
         let said = stained.then(|| Row {
@@ -664,7 +770,7 @@ impl Panel {
             c.text(&r.val, f_val, Rect::new(sx + a, y, b + 4.0, h), Align::Left, false, if r.is_sum() { GOLD } else if r.on { TEXT } else { Color(TEXT.0, 0.82) });
         }
 
-        // тир: P — префикс, S — суффикс
+        // тир: P — префикс, S — суффикс (для второй строки гибрида не дублируем P/S, а рисуем тонкую связку)
         let left = Rect::new(x0 + 8.0, y, 34.0, h);
         if let Some((tier, _)) = r.tier {
             let (p, col) = match r.suffix {
@@ -672,7 +778,11 @@ impl Panel {
                 Some(true) => ("S", SUFFIX),
                 None => ("T", DIM),
             };
-            c.text(&format!("{p}{tier}"), F_BOLD, left, Align::Center, false, Color(col.0, if quiet { 0.55 } else if tier <= 3 { 1.0 } else { 0.6 }));
+            if cont {
+                c.line((x0 + 25.0, y + 3.0), (x0 + 25.0, y + h - 5.0), 1.5, Color(col.0, if quiet { 0.3 } else { 0.45 }));
+            } else {
+                c.text(&format!("{p}{tier}"), F_BOLD, left, Align::Center, false, Color(col.0, if quiet { 0.55 } else if tier <= 3 { 1.0 } else { 0.6 }));
+            }
         } else if r.sect == Sect::Rune {
             c.text(if ru { "руна" } else { "rune" }, F_TINY, left, Align::Center, false, FAINT);
         } else if r.kind == Kind::Enchant {
@@ -884,9 +994,16 @@ impl Panel {
         let line = |c: &mut Canvas, dy: f32, h: f32, s: &str, f: Font, col: Color| c.text(s, f, Rect::new(r.x + 14.0, r.y + dy, r.w - 28.0, h), Align::Center, true, col);
         match self.state.clone() {
             State::Busy => {
-                line(c, 14.0, 26.0, t("Ищу похожие вещи…", "Looking for similar items…"), font(16.0, true), TEXT);
-                let s = if self.waited >= 4 { format!("{} {} {}", t("trade2 отвечает медленно:", "trade2 is slow:"), self.waited, t("с", "s")) } else { t("Обычно пара секунд", "Usually a couple of seconds").into() };
-                line(c, 42.0, 20.0, &s, F_SMALL, DIM);
+                let left = self.pace_left();
+                if left > 0 {
+                    let title = if ru { format!("Жду окно лимита: {left} с") } else { format!("Waiting for rate limit: {left}s") };
+                    line(c, 14.0, 26.0, &title, font(16.0, true), TEXT);
+                    line(c, 42.0, 20.0, t("Слишком частые запросы — поиск пойдёт сам", "Too many requests — search will start automatically"), F_SMALL, DIM);
+                } else {
+                    line(c, 14.0, 26.0, t("Ищу похожие вещи…", "Looking for similar items…"), font(16.0, true), TEXT);
+                    let s = if self.net_waited >= 4 { format!("{} {} {}", t("trade2 отвечает медленно:", "trade2 is slow:"), self.net_waited, t("с", "s")) } else { t("Обычно пара секунд", "Usually a couple of seconds").into() };
+                    line(c, 42.0, 20.0, &s, F_SMALL, DIM);
+                }
             }
             State::Limit => {
                 let left = self.wait();
@@ -903,7 +1020,7 @@ impl Panel {
             State::Ask => {
                 let s = if ru { format!("Нажми «Искать» или ещё раз {}", self.hotkey) } else { format!("Press Search or {} again", self.hotkey) };
                 line(c, 10.0, 26.0, &s, font(16.0, true), TEXT);
-                line(c, 38.0, 34.0, t("Поисков подряд было много, берегу лимит trade2. Чуть позже новые предметы снова будут искаться сами", "Many searches in a row, saving the trade2 limit. A bit later new items will search by themselves again"), F_SMALL, DIM);
+                line(c, 38.0, 34.0, t("Лимит trade2 почти на исходе — оставил последний запас на ручной поиск. Чуть позже автопоиск вернётся сам", "trade2 limit is nearly spent — keeping the last reserve for manual search. Auto-search will resume shortly"), F_SMALL, DIM);
             }
             State::Fail(e) => {
                 line(c, 5.0, 20.0, t("Цена не получена", "No price"), F_BOLD, BAD);
@@ -1036,10 +1153,12 @@ impl Panel {
             let total = if f.total >= 10000 { "10000+".to_string() } else { f.total.to_string() };
             c.text(&format!("{} / {total}", f.list.len()), F_SMALL, Rect::new(x0 + 16.0, y, 80.0, 22.0), Align::Left, false, if self.dirty { FAINT } else { DIM });
         }
+        let open_slots = self.plan.as_ref().is_some_and(Plan::has_open_slots);
         let how = match &self.state {
-            State::Done(f, _) if f.relaxed == 1 => t("точных мало, это похожие — на сайте", "few exact, similar shown — site"),
+            State::Done(f, _) if open_slots && f.relaxed == 1 => t("со свободным слотом мало, без него — на сайте", "few with open slot, without it — site"),
+            State::Done(f, _) if f.relaxed == 1 || (open_slots && f.relaxed == 2) => t("точных мало, это похожие — на сайте", "few exact, similar shown — site"),
             State::Done(f, _) if f.relaxed == 2 && self.item.as_ref().is_some_and(|i| i.rarity == Rarity::Unique) => t("таких значений нет, цена только по имени — на сайте", "no such rolls, priced by name only — site"),
-            State::Done(f, _) if f.relaxed == 2 => t("только по двум главным строкам — на сайте", "two main lines only — site"),
+            State::Done(f, _) if f.relaxed >= 2 => t("только по двум главным строкам — на сайте", "two main lines only — site"),
             _ => t("Результаты на сайте trade2", "Results on the trade2 site"),
         };
         let w = c.measure(how, F_SMALL, 320.0, false).0;
@@ -1081,7 +1200,7 @@ impl Panel {
 
     /// Таблица: просмотр, цена, ilvl, УВС или защита, аккаунт, когда выставлено.
     #[allow(clippy::too_many_arguments)]
-    fn table(&mut self, c: &mut Canvas, pack: &Pack, f: &Found, e: Option<Estimate>, x0: f32, mut y: f32, width: f32, ru: bool, fresh: bool) -> f32 {
+    fn table(&mut self, c: &mut Canvas, pack: &Pack, f: &Found, x0: f32, mut y: f32, width: f32, ru: bool, fresh: bool) -> f32 {
         let t = |a: &'static str, b: &'static str| if ru { a } else { b };
         if f.list.is_empty() {
             return y;
@@ -1108,8 +1227,6 @@ impl Panel {
             if open || hot {
                 c.fill(line, 5.0, CARD);
             }
-            let bait = e.is_some_and(|e| l.ex.is_some_and(|x| x < e.bait * 0.999));
-            let ink = if bait { FAINT } else { TEXT };
             // уголок: лот раскрывается, внутри его свойства
             let (ax, ay) = (cx + 13.0, y + 13.5);
             let a = Color(if hot || open { GOLD.0 } else { FAINT.0 }, fade);
@@ -1121,26 +1238,25 @@ impl Panel {
                 c.line((ax + 2.0, ay), (ax - 2.0, ay + 4.0), 1.4, a);
             }
             let p = cols[0];
-            let dim = if bait { 0.45 } else { fade };
             let uw = if coin::ready(&l.currency) {
-                coin::draw(c, &l.currency, cx + p.0 + p.1 - 9.5, y + 13.5, 22.0, dim);
+                coin::draw(c, &l.currency, cx + p.0 + p.1 - 9.5, y + 13.5, 22.0, fade);
                 20.0
             } else {
                 // иконки нет: пишем название
                 let name = coin::short(&l.currency);
                 let w = c.measure(name, F_SMALL, 70.0, false).0.min(70.0);
-                c.text(name, F_SMALL, Rect::new(cx + p.0 + p.1 - w - 1.0, y, w + 3.0, 27.0), Align::Left, false, Color(GOLD.0, dim));
+                c.text(name, F_SMALL, Rect::new(cx + p.0 + p.1 - w - 1.0, y, w + 3.0, 27.0), Align::Left, false, Color(GOLD.0, fade));
                 w
             };
-            c.text(&money(l.amount), F_BOLD, Rect::new(cx + p.0, y, p.1 - uw - 5.0, 27.0), Align::Right, false, Color(ink.0, fade));
+            c.text(&money(l.amount), F_BOLD, Rect::new(cx + p.0, y, p.1 - uw - 5.0, 27.0), Align::Right, false, Color(TEXT.0, fade));
             if l.ilvl > 0 {
                 cell(c, 1, y, 27.0, &l.ilvl.to_string(), F_SMALL, DIM);
             }
             let v = [0.0, l.dps, l.defence][power];
             if v > 0.0 {
-                cell(c, 2, y, 27.0, &format!("{v:.0}"), F_SMALL, ink);
+                cell(c, 2, y, 27.0, &format!("{v:.0}"), F_SMALL, TEXT);
             }
-            cell(c, 3, y, 27.0, if bait { t("слишком дёшево", "too cheap") } else { l.seller.split('#').next().unwrap_or("") }, F_SMALL, DIM);
+            cell(c, 3, y, 27.0, l.seller.split('#').next().unwrap_or(""), F_SMALL, DIM);
             cell(c, 4, y, 27.0, &age(self.now.saturating_sub(l.indexed) / 60, ru), F_SMALL, DIM);
             y += 27.0;
             if open {
@@ -1366,6 +1482,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
         ink: Color,
         val_ink: Color,
         h: f32,
+        grouped: bool,
     }
     const SIDE: f32 = 86.0;
     let t = |a: &'static str, b: &'static str| if ru { a } else { b };
@@ -1377,7 +1494,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
     };
     // куски карточки, между ними черта
     let mut parts: Vec<Vec<Line>> = vec![];
-    let plain = |text: String, val: String, val_ink: Color| Line { tag: String::new(), text, val, ink: DIM, val_ink, h: 18.0 };
+    let plain = |text: String, val: String, val_ink: Color| Line { tag: String::new(), text, val, ink: DIM, val_ink, h: 18.0, grouped: false };
 
     let mut head = vec![];
     let class = l.class(pack, ru);
@@ -1420,7 +1537,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
                     Part::Rune => (t("руна", "rune").to_string(), RUNE),
                     _ => (m.tier.clone(), MOD),
                 };
-                Line { tag, text, val: String::new(), ink, val_ink: TEXT, h }
+                Line { tag, text, val: String::new(), ink, val_ink: TEXT, h, grouped: part == Part::Affix && m.text.contains('\n') }
             })
             .collect()
     };
@@ -1469,6 +1586,9 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
                     _ => FAINT,
                 };
                 c.text(&l.tag, if col.0 == FAINT.0 { F_TINY } else { F_LABEL }, Rect::new(x + 4.0, at, 46.0, l.h), Align::Center, false, col);
+                if l.grouped {
+                    c.line((x + 45.0, at + 4.0), (x + 45.0, at + l.h - 4.0), 1.5, Color(col.0, 0.45));
+                }
             }
             if l.val.is_empty() {
                 c.text(&l.text, F_SMALL, Rect::new(x + 52.0, at, w - 104.0, l.h), Align::Center, true, l.ink);
@@ -1498,7 +1618,7 @@ pub const LISTED: [(&str, &str, &str); 6] = [
 ];
 
 /// 75 -> «1:15»
-fn mmss(s: u64) -> String {
+pub fn mmss(s: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
@@ -1530,6 +1650,14 @@ fn clock(epoch: u64, now: u64) -> String {
     }
     let time = format!("{:02}:{:02}", l.wHour, l.wMinute);
     if now.saturating_sub(epoch) > 6 * 3600 { format!("{:02}.{:02} {time}", l.wDay, l.wMonth) } else { time }
+}
+
+fn ru_open_affix(n: u8) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, m) if m != 11 => "аффикс",
+        (2..=4, m) if !(12..=14).contains(&m) => "аффикса",
+        _ => "аффиксов",
+    }
 }
 
 fn rarity_color(i: &Item) -> Color {

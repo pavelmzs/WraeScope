@@ -24,6 +24,12 @@ pub struct Shot {
     px: Vec<u8>,
 }
 
+/// Источник снимка для фонового разбора: готовый кадр (когда окно оверлея прятали) или захват прямо в фоновом потоке.
+pub enum Source {
+    Ready(Shot),
+    Capture(RECT),
+}
+
 /// Где открывается книга: у левого края окна игры, размеры зависят только от его высоты.
 pub fn book(game: RECT) -> RECT {
     let h = (game.bottom - game.top) as f32;
@@ -150,12 +156,22 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
 /// Список открываем, только если курсор на самом окне ритуала или книге и не на вещи. `at` — место курсора
 /// на снимке, `book` — место книги, если курсор был над ней, `nothing` — что сказать в остальных случаях.
 #[allow(clippy::too_many_arguments)]
-pub fn start(hwnd: HWND, gen: u32, shot: Shot, at: (f32, f32), book: Option<RECT>, nothing: String, pack: &'static Pack, market: Market) {
+pub fn start(hwnd: HWND, gen: u32, source: Source, at: (f32, f32), book: Option<RECT>, nothing: String, pack: &'static Pack, market: Market) {
     let target = hwnd.0 as isize;
     let started = std::thread::Builder::new().name("ocr".into()).stack_size(1 << 20).spawn(move || {
         let t = Instant::now();
+        let shot = match source {
+            Source::Ready(s) => s,
+            Source::Capture(r) => match capture(r) {
+                Some(s) => s,
+                None => {
+                    post(target, Reply::Scan(gen, Err("Не удалось сделать снимок экрана.".into()), false));
+                    return;
+                }
+            },
+        };
         let frame = Frame { w: shot.w, h: shot.h, px: &shot.px };
-        let found = Icons::load().read(&frame);
+        let found = Icons::shared().read(&frame);
         let place = found.as_ref().map(|f| under(&frame, &f.0, at.0, at.1));
         if let Some(p) = place {
             log(&format!("окно ритуала видно, курсор: {p:?}"));
@@ -172,14 +188,22 @@ pub fn start(hwnd: HWND, gen: u32, shot: Shot, at: (f32, f32), book: Option<RECT
                 let bar = scan::bar(&shot.px, shot.w, shot.h);
                 let part = shot.cut(b);
                 drop(shot);
-                let r = part.ok_or_else(|| "Окно игры слишком маленькое.".to_string()).and_then(|s| work(s, pack, &market));
-                // книги нет: в этом месте мог быть тайник или описание вещи
-                let empty = matches!(&r, Ok(f) if f.is_empty());
-                post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r, bar) });
+                match part {
+                    None => post(target, Reply::Scan(gen, Err("Окно игры слишком маленькое.".into()), bar)),
+                    Some(s) if !scan::looks_like_book(&s.px, s.w, s.h) => {
+                        log("область книги: пергамент не найден, OCR пропущен");
+                        post(target, Reply::Nothing(gen, nothing));
+                    }
+                    Some(s) => {
+                        let r = work(s, pack, &market);
+                        // книги нет: в этом месте мог быть тайник или описание вещи
+                        let empty = matches!(&r, Ok(f) if f.is_empty());
+                        post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r, bar) });
+                    }
+                }
             }
             (None, None) => post(target, Reply::Nothing(gen, nothing)),
         }
-        super::trim_memory();
     });
     if let Err(e) = started {
         post(target, Reply::Scan(gen, Err(format!("Не удалось начать чтение экрана: {e}")), false));

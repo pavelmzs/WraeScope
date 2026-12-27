@@ -212,9 +212,7 @@ pub struct Estimate {
     pub ex: f32,
     pub low: f32,
     pub high: f32,
-    /// Лоты дешевле этой цены сочтены приманкой (0 — таких нет).
-    pub bait: f32,
-    /// Сколько разных продавцов в оценке, без приманок.
+    /// Сколько разных продавцов в оценке.
     pub sellers: usize,
     /// Продавцов меньше `FEW`: это не оценка, а просто цены нескольких лотов от `low` до `high`.
     pub few: bool,
@@ -237,8 +235,8 @@ fn quantile(s: &[f32], q: f32) -> f32 {
 
 /// Оценка по самым дешёвым лотам.
 /// 1. От одного продавца берём только самый дешёвый лот: иначе один человек задаёт цену.
-/// 2. Снизу отбрасываем до трёх лотов, оторванных от плотной группы цен: это приманки и ошибки.
-/// 3. Цена — четверть списка снизу: по ней вещь реально купят, а не будут держать неделями.
+/// 2. Цена — четверть списка снизу: по ней вещь реально купят, а не будут держать неделями.
+/// В PoE 2 мгновенный выкуп настоящий, поэтому дешёвые лоты не считаем приманкой.
 /// Диапазон — от десятой части до 40%.
 pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
     let mut seen: Vec<&str> = vec![];
@@ -255,10 +253,7 @@ pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
     if p.is_empty() {
         return None;
     }
-    // приманка — это провал в цене больше чем в 2,5 раза, за которым цены идут плотно;
-    // если цены просто разбросаны, дешёвые лоты настоящие
-    let skip = (1..=3).rev().find(|&i| p.len() >= i + 3 && p[i - 1] < p[i] * 0.4 && p[i + 2] <= p[i] * 2.0).unwrap_or(0);
-    let s = &p[skip..];
+    let s = &p[..];
     let few = s.len() < FEW;
     let (low, high) = if few { (s[0], s[s.len() - 1]) } else { (quantile(s, 0.1), quantile(s, 0.4)) };
     let spread = quantile(s, 0.6) / low.max(1e-6);
@@ -268,7 +263,7 @@ pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
         (5.., _) if spread <= 8.0 => 2,
         _ => 1,
     };
-    Some(Estimate { ex: quantile(s, 0.25), low, high, bait: if skip > 0 { s[0] } else { 0.0 }, sellers: s.len(), few, trust })
+    Some(Estimate { ex: quantile(s, 0.25), low, high, sellers: s.len(), few, trust })
 }
 
 /// 1234.5 -> "1235", 12.34 -> "12.3", 0.034 -> "0.034"

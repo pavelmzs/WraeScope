@@ -93,11 +93,23 @@ fn pair(v: &Value) -> Prop {
     Prop { name, value: clean(&value), up: list(&v["values"]).any(|x| x[1].as_u64() == Some(1)) }
 }
 
+/// Ключ конкретного аффикса из ответа trade2, чтобы объединять строки одного гибрида (например, `P7` урон + меткость).
+fn mod_key(bucket: &str, x: &Value) -> Option<(String, String, String, u64)> {
+    let name = x["name"].as_str().unwrap_or("").trim();
+    let tier = x["tier"].as_str().unwrap_or("").trim();
+    if name.is_empty() || tier.is_empty() || name.eq_ignore_ascii_case("of the Essence") || name.eq_ignore_ascii_case("Veiled") {
+        return None;
+    }
+    Some((bucket.to_string(), name.to_string(), tier.to_string(), x["level"].as_u64().unwrap_or(0)))
+}
+
 impl Lot {
     pub fn read(i: &Value) -> Lot {
         let text = |k: &str| i[k].as_str().unwrap_or("").to_string();
         let flag = |k: &str| i[k].as_bool().unwrap_or(false);
-        let mut mods = vec![];
+        let mut mods: Vec<Mod> = vec![];
+        let mut seen: Vec<(String, String, String, u64)> = vec![];
+        let mut single: Vec<((String, String, String, u64), usize)> = vec![];
         for (k, part) in [
             ("enchantMods", Part::Enchant),
             ("runeMods", Part::Rune),
@@ -109,10 +121,50 @@ impl Lot {
         ] {
             for m in list(&i[k]) {
                 let text = clean(m["description"].as_str().or(m.as_str()).unwrap_or(""));
-                if !text.is_empty() {
+                if text.is_empty() {
+                    continue;
+                }
+                if part != Part::Affix {
                     let tier = list(&m["mods"]).filter_map(|x| x["tier"].as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("+");
                     mods.push(Mod { part, tier, text });
+                    continue;
                 }
+                let raw: Vec<(&str, Option<(String, String, String, u64)>)> = list(&m["mods"])
+                    .filter_map(|x| {
+                        let t = x["tier"].as_str().filter(|t| !t.is_empty())?;
+                        Some((t, mod_key(k, x)))
+                    })
+                    .collect();
+                if raw.len() == 1 {
+                    if let Some(key) = &raw[0].1 {
+                        if let Some((_, idx)) = single.iter().find(|(sk, _)| sk == key) {
+                            mods[*idx].text.push('\n');
+                            mods[*idx].text.push_str(&text);
+                            continue;
+                        }
+                        if seen.iter().any(|sk| sk == key) {
+                            mods.push(Mod { part, tier: String::new(), text });
+                            continue;
+                        }
+                        seen.push(key.clone());
+                        single.push((key.clone(), mods.len()));
+                        mods.push(Mod { part, tier: raw[0].0.into(), text });
+                        continue;
+                    }
+                }
+                let mut tiers: Vec<&str> = vec![];
+                for (t, key) in raw {
+                    match key {
+                        Some(key) => {
+                            if !seen.iter().any(|sk| sk == &key) {
+                                seen.push(key);
+                                tiers.push(t);
+                            }
+                        }
+                        None => tiers.push(t),
+                    }
+                }
+                mods.push(Mod { part, tier: tiers.join("+"), text });
             }
         }
         let e = |k: &str| i["extended"][k].as_f64().unwrap_or(0.0) as f32;
@@ -147,14 +199,16 @@ impl Lot {
     pub fn sums(&self) -> (Option<f32>, Option<f32>) {
         let (mut res, mut attr) = ((0.0, 0), (0.0, 0));
         for m in &self.mods {
-            // «+38% to Cold Resistance» -> 38 и «#% to Cold Resistance»; у «Bonded: …» числа впереди нет
-            let end = m.text.char_indices().find(|(i, c)| !(c.is_ascii_digit() || *c == '.' || *i == 0 && matches!(c, '+' | '-'))).map_or(m.text.len(), |x| x.0);
-            let Ok(v) = m.text[..end].trim_start_matches('+').parse::<f32>() else { continue };
-            let form = format!("#{}", &m.text[end..]);
-            for (sum, k) in [(&mut res, ele_res(&form)), (&mut attr, attribute(&form))] {
-                if k > 0.0 {
-                    sum.0 += v * k;
-                    sum.1 += 1;
+            for text in m.text.lines() {
+                // «+38% to Cold Resistance» -> 38 и «#% to Cold Resistance»; у «Bonded: …» числа впереди нет
+                let end = text.char_indices().find(|(i, c)| !(c.is_ascii_digit() || *c == '.' || *i == 0 && matches!(c, '+' | '-'))).map_or(text.len(), |x| x.0);
+                let Ok(v) = text[..end].trim_start_matches('+').parse::<f32>() else { continue };
+                let form = format!("#{}", &text[end..]);
+                for (sum, k) in [(&mut res, ele_res(&form)), (&mut attr, attribute(&form))] {
+                    if k > 0.0 {
+                        sum.0 += v * k;
+                        sum.1 += 1;
+                    }
                 }
             }
         }
@@ -207,7 +261,14 @@ impl Lot {
     }
 
     pub fn say(pack: &Pack, s: &str, ru: bool) -> String {
-        if ru { translate(pack, s) } else { s.into() }
+        if !ru {
+            return s.into();
+        }
+        if s.contains('\n') {
+            s.lines().map(|l| translate(pack, l)).collect::<Vec<_>>().join("\n")
+        } else {
+            translate(pack, s)
+        }
     }
 
     /// Состояние вещи: осквернена, отражена и так далее.

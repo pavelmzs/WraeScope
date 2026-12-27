@@ -330,6 +330,12 @@ pub fn under(f: &Frame, g: &Grid, x: f32, y: f32) -> Under {
 }
 
 impl Icons {
+    /// Кэшированный на всё время жизни процесса экземпляр базы значков (распаковывается один раз).
+    pub fn shared() -> &'static Icons {
+        static SHARED: std::sync::OnceLock<Icons> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Icons::load)
+    }
+
     pub fn load() -> Icons {
         let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(PACKED, 16 << 20).expect("ritual");
         let mut p = &raw[..];

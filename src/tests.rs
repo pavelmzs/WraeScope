@@ -78,13 +78,16 @@ fn lots(v: &[(f32, &str)]) -> Vec<Listing> {
 }
 
 #[test]
-fn estimate_ignores_bait() {
-    // один лот за 1 при рынке около 50: приманка
+fn estimate_keeps_cheap_instant_buyouts() {
+    // В PoE 2 мгновенный выкуп настоящий: дешёвые лоты не отбрасываются как «приманка».
     let e = estimate(&lots(&[(1.0, "a"), (45.0, "b"), (50.0, "c"), (50.0, "d"), (60.0, "e"), (70.0, "f")]), 40, 0).unwrap();
-    assert!((e.ex, e.bait) == (50.0, 45.0), "{e:?}");
-    // один продавец не может задать цену сам
+    assert_eq!((e.low, e.sellers), (23.0, 6), "{e:?}");
+    // один продавец всё равно не может задать цену сам
     let e = estimate(&lots(&[(10.0, "a"), (10.0, "a"), (10.0, "a"), (30.0, "b"), (32.0, "c")]), 5, 0).unwrap();
     assert!(e.ex > 15.0, "{e:?}");
+    // даже при 7 продавцах с 3 дешёвыми лотами цена не задирается до 365 ex
+    let e = estimate(&lots(&[(1.0, "a"), (1.0, "b"), (30.0, "c"), (365.0, "d"), (365.0, "e"), (365.0, "f"), (365.0, "g")]), 7, 0).unwrap();
+    assert!(e.ex < 50.0 && e.sellers == 7, "{e:?}");
     assert_eq!(estimate(&lots(&[(5.0, "a")]), 1, 0).unwrap().trust, 1);
     assert_eq!(estimate(&[], 0, 0), None);
 }
@@ -319,9 +322,9 @@ fn estimate_like_reference() {
     let e = estimate(&mk(&seen), 17, 0).unwrap();
     println!("оценка {} диапазон {}..{} надёжность {}", e.ex, e.low, e.high, e.trust);
     assert!((20.0..40.0).contains(&e.ex) && (9.0..11.0).contains(&e.low) && e.trust < 3);
-    // две приманки перед плотной группой отбрасываются
+    // все дешёвые лоты остаются в оценке (оффлайн мгновенный выкуп в PoE 2 настоящий)
     let e = estimate(&mk(&[1.0, 1.0, 10.0, 10.0, 11.0, 12.0, 12.0]), 7, 0).unwrap();
-    assert!(e.ex >= 10.0 && e.bait > 0.0);
+    assert!(e.ex < 10.0 && e.sellers == 7);
 }
 
 /// Наш разбор PNG против эталона из Pillow; битые файлы не роняют программу.
@@ -1145,30 +1148,33 @@ fn stats_with_two_ids_share_one_group() {
     assert_eq!(shape(2), [(0, None), (4, Some(2))]);
 }
 
-/// Четыре поиска за минуту, и следующий новый предмет ждёт кнопку. Память кнопки не ждёт, после лимита клик возвращает автопоиск.
+/// Автопоиск не стопорится после четырёх вещей, а доходит до критичного остатка лимита;
+/// карты и серии однотипных предметов пропускаются вплоть до последнего резервного слота.
 #[test]
 fn many_searches_wait_for_the_button() {
     let p = Pack::load();
-    let it = parse(&p, SWORD).unwrap();
-    let (pl, shop) = (plan(&p, &it, 0.1, None), Shop::default());
+    let sword = parse(&p, SWORD).unwrap();
+    let (pl, shop) = (plan(&p, &sword, 0.1, None), Shop::default());
     let (h, mut d) = (Strict::new(), Desk::default());
-    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &it, &shop, again).map(|_| h.sent());
-    for (i, l) in ["A", "B", "C", "F"].into_iter().enumerate() {
+    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &sword, &shop, again).map(|_| h.sent());
+    // первые пять однотипных поисков (в рамках короткого окна 5/10) проходят автоматически без кнопки
+    for (i, l) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
         assert_eq!(go(l, How::Auto), Ok(3 * (i + 1)));
     }
-    assert_eq!(go("D", How::Auto), Err(Trouble::Ask));
-    assert_eq!(go("A", How::Auto), Ok(12));
-    // кнопка с новыми условиями: недавний ответ берём из памяти, незнакомое ищем
-    assert_eq!([go("A", How::Click), go("D", How::Click), go("D", How::Click)], [Ok(12), Ok(15), Ok(15)]);
-    assert_eq!(go("E", How::Auto), Err(Trouble::Ask));
+    assert_eq!(go("A", How::Auto), Ok(15)); // память отвечает мгновенно
+    // кнопка с новыми условиями: недавний ответ берём из памяти
+    assert_eq!(go("A", How::Click), Ok(15));
+    // заполненный 10-секундный слот даёт короткую паузу pace(), которую поток пережидает сам
+    assert!(d.pace(Instant::now()).is_some_and(|w| w <= Desk::PACE_MAX));
     // игрок переключил строку и вернул обратно: точный ответ уже есть
     let mut own = pl.clone();
     own.chosen = true;
     let n = h.sent();
-    assert!(d.search(&h, "A", &own, &it, &shop, How::Click).unwrap().at.is_some() && h.sent() == n);
-    // лимит: клик снимает паузу и снова включает автопоиск, хотя поисков за минуту уже много
+    assert!(d.search(&h, "A", &own, &sword, &shop, How::Click).unwrap().at.is_some() && h.sent() == n);
+
+    // лимит: клик после истечения снимает паузу и снова включает автопоиск
     let (h, mut d) = (Strict::new(), Desk::default());
-    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &it, &shop, again).map(|_| ());
+    let mut go = |league: &str, again: How| d.search(&h, league, &pl, &sword, &shop, again).map(|_| ());
     assert!(go("A", How::Auto).is_ok() && go("B", How::Auto).is_ok());
     h.wait.set(Some(0));
     assert!(matches!(go("C", How::Auto), Err(Trouble::Limit(_))));
@@ -1176,18 +1182,78 @@ fn many_searches_wait_for_the_button() {
     assert!(matches!(go("C", How::Auto), Err(Trouble::Limit(_))));
     assert_eq!([go("C", How::Fresh), go("D", How::Auto)], [Ok(()), Ok(())]);
     assert!(d.busy(Instant::now()) && !d.busy(Instant::now() + Duration::from_secs(12)));
+
+    // серия карт (однозапросные) и серия однотипных вещей проходят при 13/15, а разные редкие уже ждут кнопку;
+    // на 14/15 (остался последний слот) кнопка нужна всем, а клик всё ещё проходит.
+    let map = parse(&p, "Item Class: Waystones\nRarity: Rare\nTest\nWaystone (Tier 15)\n--------\nItem Rarity: +29% (augmented)\n--------\nItem Level: 80\n").unwrap();
+    let map_pl = plan(&p, &map, 0.1, None);
+    let ring = parse(&p, "Item Class: Rings\nRarity: Rare\nDoom Loop\nSapphire Ring\n--------\nItem Level: 81\n--------\n+90 to maximum Life\n").unwrap();
+    let ring_pl = plan(&p, &ring, 0.1, None);
+    let t = Instant::now() + Duration::from_secs(1000);
+    let state = |n: u32| Resp {
+        status: 200,
+        body: vec![],
+        headers: vec![
+            ("x-rate-limit-rules".into(), "Ip".into()),
+            ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,600:21600:3600".into()),
+            ("x-rate-limit-ip-state".into(), format!("1:10:0,{n}:60:0,{n}:300:0,{n}:21600:0")),
+        ],
+    };
+    let mut lim = Limiter::new(&[(5, 10), (15, 60), (30, 300)]);
+    lim.hit(t);
+    lim.learn(&state(13), t);
+    assert!(lim.tight(t) && !lim.critical(t));
+    // при 13/15 для нового разнотипного редкого предмета уже Ask, а для карты (levels==1) и серии однотипных — ещё авто
+    let mut d_crit = Desk::default();
+    struct StateHttp(u32, Strict);
+    impl Http for StateHttp {
+        fn send(&self, m: &str, h: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
+            let mut r = self.1.send(m, h, path, body)?;
+            if m == "POST" {
+                let n = self.0;
+                r.headers = vec![
+                    ("x-rate-limit-rules".into(), "Ip".into()),
+                    ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,600:21600:3600".into()),
+                    ("x-rate-limit-ip-state".into(), format!("1:10:0,{n}:60:0,{n}:300:0,{n}:21600:0")),
+                ];
+            }
+            Ok(r)
+        }
+    }
+    let sh13 = StateHttp(13, Strict::new());
+    // первый запрос — меч, получает состояние 13/15
+    assert!(d_crit.search(&sh13, "L1", &pl, &sword, &shop, How::Auto).is_ok());
+    // следом кольцо (другая категория, не серия) при 13/15 -> ждёт кнопку
+    assert_eq!(d_crit.search(&sh13, "L2", &ring_pl, &ring, &shop, How::Auto).err(), Some(Trouble::Ask));
+    // а вот второй меч подряд (серия однотипных) при 13/15 -> проходит автоматически!
+    assert!(d_crit.search(&sh13, "L2", &pl, &sword, &shop, How::Auto).is_ok());
+    // теперь 14/15 — остался последний слот, поэтому даже третий меч ждёт кнопку
+    assert_eq!(d_crit.search(&sh13, "L3", &pl, &sword, &shop, How::Auto).err(), Some(Trouble::Ask));
+    // и карта (однозапросная, levels == 1) при 13/15 проходит автоматически даже после другой категории!
+    let mut d_map = Desk::default();
+    assert!(d_map.search(&sh13, "L1", &pl, &sword, &shop, How::Auto).is_ok());
+    assert!(d_map.search(&sh13, "L2", &map_pl, &map, &shop, How::Auto).is_ok());
+    // на 14/15 остался последний слот — даже карта ждёт кнопку, но клик работает сразу
+    assert_eq!(d_map.search(&sh13, "L3", &map_pl, &map, &shop, How::Auto).err(), Some(Trouble::Ask));
+    assert!(d_map.search(&sh13, "L3", &map_pl, &map, &shop, How::Click).is_ok());
 }
 
 #[test]
 fn nearly_spent_limit_needs_the_button() {
-    let (mut l, t) = (Limiter::new(&[(5, 10), (15, 60)]), Instant::now());
-    for i in 0..9 {
-        l.hit(t + Duration::from_secs(i * 3));
+    let (mut l, t) = (Limiter::new(&[(5, 10), (15, 60), (30, 300), (600, 21600)]), Instant::now());
+    for i in 0..12 {
+        l.hit(t + Duration::from_secs(i * 2));
     }
-    let now = t + Duration::from_secs(27);
-    assert!(!l.tight(now));
+    let now = t + Duration::from_secs(24);
+    // 12 из 15: ещё не критично ни для обычных, ни для серий
+    assert!(!l.tight(now) && !l.critical(now));
+    // 13 из 15 (осталось 2 слота): критично для обычных редких, но серии карт ещё пропускаются
     l.hit(now);
-    assert!(l.tight(now) && !l.tight(t + Duration::from_secs(70)));
+    assert!(l.tight(now) && !l.critical(now));
+    // 14 из 15 (остался 1 слот): критично для всех, потом само отпускает
+    l.hit(now);
+    assert!(l.tight(now) && l.critical(now));
+    assert!(!l.tight(t + Duration::from_secs(90)) && !l.critical(t + Duration::from_secs(90)));
 }
 
 /// Режим меняет только числа. Какие строки выбраны, не меняет ни он, ни доизученный рынок.
@@ -1644,6 +1710,67 @@ fn lot_card_has_everything() {
     // картинку с чужого адреса не берём; пустой ответ ничего не роняет
     assert_eq!(Lot::read(&serde_json::json!({"icon": "https://example.com/gen/image/x.png"})).icon, "");
     assert!(Lot::read(&serde_json::Value::Null).mods.is_empty());
+}
+
+/// Гибридный аффикс с двумя строками (например, `P7`: `% физ. урона` + `меткость`) показывается как один `P7`,
+/// а не два — и в раскрытом лоте (`Lot`), и по `mod_id` в основной карточке предмета.
+#[test]
+fn hybrid_mods_show_single_tier_in_lot_and_plan() {
+    let p = Pack::load();
+    // 1. Клеймор со скриншота: один гибрид P7 (2 строки) + S2 + S3 -> ровно 3 аффикса и один P7
+    let claymore = serde_json::json!({
+        "baseType": "Claymore",
+        "rarity": "Rare",
+        "ilvl": 56,
+        "explicitMods": [
+            {"description": "23% increased [Physical] Damage", "mods": [{"name": "Squire's", "tier": "P7", "level": 11}]},
+            {"description": "+30 to [Accuracy|Accuracy] Rating", "mods": [{"name": "Squire's", "tier": "P7", "level": 11}]},
+            {"description": "30% reduced [Attributes|Attribute] Requirements", "mods": [{"name": "of the Skilled", "tier": "S2", "level": 52}]},
+            {"description": "Causes 59% increased [Stun|Stun] Buildup", "mods": [{"name": "of the Gladiator", "tier": "S3", "level": 58}]}
+        ]
+    });
+    let l = Lot::read(&claymore);
+    let tiers: Vec<&str> = l.mods.iter().map(|m| m.tier.as_str()).collect();
+    assert_eq!(tiers, ["P7", "S2", "S3"]);
+    assert_eq!(l.mods[0].text, "23% increased Physical Damage\n+30 to Accuracy Rating");
+    let ru = Lot::say(&p, &l.mods[0].text, true);
+    assert!(ru.contains('\n') && ru.contains("физического урона") && ru.contains("меткости"), "{ru}");
+
+    // 2. Реальные мечи из swords.json: разнесённый гибрид (exact[0]) и склеенные статы (exact[7], exact[8]) не плодят дубли P/S
+    let v: serde_json::Value = serde_json::from_str(SWORDS).unwrap();
+    let count_tags = |l: &Lot| -> (usize, usize) {
+        let mut ps = 0;
+        let mut ss = 0;
+        for m in l.mods.iter().filter(|m| m.part == crate::lot::Part::Affix) {
+            for t in m.tier.split('+').filter(|t| !t.is_empty()) {
+                if t.starts_with('P') { ps += 1; } else if t.starts_with('S') { ss += 1; }
+            }
+        }
+        (ps, ss)
+    };
+    for idx in [0usize, 7, 8] {
+        let l = Lot::read(&v["exact"]["result"][idx]["item"]);
+        assert_eq!(count_tags(&l), (3, 3), "exact[{idx}] tiers: {:?}", l.mods.iter().map(|m| (&m.tier, &m.text)).collect::<Vec<_>>());
+    }
+    // В exact[0] строки Emperor's объединены вместе под одним P2, хотя между ними стоял Tempered
+    let l0 = Lot::read(&v["exact"]["result"][0]["item"]);
+    assert!(l0.mods.iter().any(|m| m.tier == "P2" && m.text.contains("69% increased Physical Damage\n+163 to Accuracy Rating")));
+
+    // 3. Два разных свойства "of the Essence" не склеиваются друг с другом
+    let two_ess = serde_json::json!({
+        "explicitMods": [
+            {"description": "+3 to Level of all [Attack] Skills", "mods": [{"name": "of the Essence", "tier": "S1", "level": 72}]},
+            {"description": "20% chance to gain Onslaught on Killing Hits with this Weapon", "mods": [{"name": "of the Essence", "tier": "S1", "level": 72}]}
+        ]
+    });
+    assert_eq!(Lot::read(&two_ess).mods.len(), 2);
+
+    // 4. Основная карточка предмета (`parse` + `plan`): обе строки гибрида несут общий `mod_id`
+    let bow = parse(&p, samples(EN).into_iter().find(|(n, _)| *n == "RareItem").unwrap().1).unwrap();
+    let pl = plan(&p, &bow, 0.1, None);
+    let suf_ids: Vec<u16> = pl.rows.iter().filter(|r| r.sect == Sect::Suffix).map(|r| r.mod_id).collect();
+    assert_eq!(suf_ids.len(), 2);
+    assert!(suf_ids[0] != 0 && suf_ids[0] == suf_ids[1]);
 }
 
 /// «Неизвестно» рукописным шрифтом в список не попадает, а настоящие строки без цены остаются.
@@ -2628,15 +2755,59 @@ fn window_stays_where_it_was_put() {
 }
 
 #[test]
-fn clicks_on_stash_and_inventory_keep_the_window() {
-    use crate::stay::*;
-    for game in [(0, 0, 2560, 1440), (0, 0, 1920, 1080), (300, 100, 1600, 900), (0, 0, 3440, 1440)] {
-        let (l, r, m) = (game.0 + 50, game.0 + game.2 - 50, game.0 + game.2 / 2);
-        assert!(!closes(true, game, l) && !closes(true, game, r));
-        assert!(closes(true, game, m));
-        // тайник не открыт: закрывает любой щелчок по игре, как раньше
-        assert!(closes(false, game, l) && closes(false, game, r) && closes(false, game, m));
+fn trade_limit_reset_unblocks_immediately() {
+    let t = Instant::now();
+    let mut l = Limiter::new(&[(2, 10)]);
+    l.hit(t);
+    l.hit(t);
+    l.learn(&Resp { status: 429, headers: vec![("Retry-After".into(), "120".into())], body: vec![] }, t);
+    assert!(l.wait(t).as_secs() == 120 && !l.spare(t));
+    l.reset();
+    assert_eq!(l.wait(t), Duration::ZERO);
+    assert!(l.spare(t));
+
+    // Desk после 429 держит блокировку, но ручной сброс снимает её сразу вместе с счётчиками.
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    struct Gate(std::cell::Cell<bool>, Fake);
+    impl Http for Gate {
+        fn send(&self, m: &str, h: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
+            if self.0.get() {
+                Ok(Resp { status: 429, headers: vec![("Retry-After".into(), "180".into())], body: vec![] })
+            } else {
+                self.1.send(m, h, path, body)
+            }
+        }
     }
+    let http = Gate(std::cell::Cell::new(true), Fake::new(0));
+    let mut desk = Desk::default();
+    assert!(matches!(desk.search(&http, "L", &pl, &it, &Shop::default(), How::Auto), Err(Trouble::Limit(_))));
+    assert!(desk.held());
+    http.0.set(false);
+    // без сброса даже кнопка не пройдёт раньше срока
+    assert!(matches!(desk.search(&http, "L", &pl, &it, &Shop::default(), How::Fresh), Err(Trouble::Limit(_))));
+    // после сброса поиск идёт сразу, в том числе автоматически
+    desk.reset_limit();
+    assert!(!desk.held() && desk.next(Instant::now()).is_zero());
+    let f = desk.search(&http, "L", &pl, &it, &Shop::default(), How::Auto).unwrap();
+    assert_eq!(f.list.len(), 20);
+}
+
+/// Предфильтр книги экспедиции: узнаёт светлый пергамент и мгновенно отсекает тёмные экраны/тайник без WinRT OCR.
+#[test]
+fn looks_like_book_distinguishes_parchment_from_dark_ui() {
+    let to_bgra = |rgba: &[u8]| -> Vec<u8> {
+        rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
+    };
+    let book = crate::png::decode(include_bytes!("shots/book_one_row.png")).unwrap();
+    assert!(scan::looks_like_book(&to_bgra(&book.px), book.w as usize, book.h as usize));
+    for raw in [include_bytes!("shots/full_hd.png").as_slice(), include_bytes!("shots/plates.png").as_slice()] {
+        let dark = crate::png::decode(raw).unwrap();
+        assert!(!scan::looks_like_book(&to_bgra(&dark.px), dark.w as usize, dark.h as usize));
+    }
+    let black = vec![20u8; 400 * 600 * 4];
+    assert!(!scan::looks_like_book(&black, 400, 600));
 }
 
 /// В книге одна награда (24.12.2026, снимок игрока): целиком Windows такую страницу не читает, а вырезанную строку читает.
@@ -2709,3 +2880,1013 @@ fn runic_ward_is_a_row() {
     let it = parse(&p, &text("Броня", "Рунический барьер не восстанавливается", "Наряд аскета")).unwrap();
     assert_eq!((it.ward, it.lines.len()), (0.0, 0));
 }
+
+/// Подсчёт занятых слотов аффиксов по `{ ... }`-заголовкам: гибриды, дублирующиеся статы, расколотые/очернённые/ремесленные,
+/// нераскрытый `Veiled`, незнакомые моды нового патча и `None` при обычном `Ctrl+C`.
+#[test]
+fn affix_counts_handle_hybrids_fractured_desecrated_and_veiled() {
+    let p = Pack::load();
+    let by_name = |src: &'static str, name: &str| parse(&p, samples(src).into_iter().find(|(n, _)| *n == name).unwrap().1).unwrap();
+
+    // Гибрид Dictator's + десекрация + раскол: ровно 3P / 3S, открытых нет
+    let xbow = by_name(EN, "HighDamageRareItem");
+    assert_eq!((xbow.prefixes, xbow.suffixes), (Some(3), Some(3)));
+    let pl = plan(&p, &xbow, 0.1, None);
+    assert_eq!(pl.slots.map(|s| (s.open_p(), s.open_s())), Some((0, 0)));
+    assert!(!pl.rows.iter().any(|r| r.sect == Sect::Slots));
+
+    // Гибрид Hardened, склеивающийся с Impenetrable: ровно 3P / 3S
+    let chest = by_name(EN, "ArmourHighValueRareItem");
+    assert_eq!((chest.prefixes, chest.suffixes), (Some(3), Some(3)));
+
+    // Кольцо с имплиситом и гибридом of Warmth: 1P / 3S -> 2 открытых префикса, 0 суффиксов
+    let ring = by_name(EN, "RareWithImplicit");
+    assert_eq!((ring.prefixes, ring.suffixes), (Some(1), Some(3)));
+    let pl = plan(&p, &ring, 0.1, None);
+    assert_eq!(pl.slots.map(|s| (s.open_p(), s.open_s())), Some((2, 0)));
+
+    // Жезл с Grants Skill и гибридом of the Hearth: 2P / 2S -> 1 открытый префикс и 1 суффикс
+    let wand = by_name(EN, "WandRareItem");
+    assert_eq!((wand.prefixes, wand.suffixes), (Some(2), Some(2)));
+    let pl = plan(&p, &wand, 0.1, None);
+    assert_eq!(pl.slots.map(|s| (s.open_p(), s.open_s())), Some((1, 1)));
+
+    // Нераскрытый очернённый префикс + незнакомый мод будущего патча оба занимают слот
+    let mixed = "\
+Item Class: Amulets
+Rarity: Rare
+Fate Torc
+Gold Amulet
+--------
+Item Level: 82
+--------
+{ Implicit Modifier }
+18(12-20)% increased Rarity of Items found
+--------
+{ Prefix Modifier \"Veiled\" }
+Desecrated Prefix
+{ Prefix Modifier \"Fecund\" (Tier: 1) — Life }
++110(100-119) to maximum Life
+{ Suffix Modifier \"of the Future\" (Tier: 1) }
+Adds 999 Quantum Frogs
+{ Desecrated Suffix Modifier \"of Amanamu\" (Tier: 1) — Elemental, Fire, Chaos, Resistance }
++17(13-17)% to Fire and Chaos Resistances";
+    let it = parse(&p, mixed).unwrap();
+    assert_eq!((it.prefixes, it.suffixes), (Some(2), Some(2)));
+    let pl = plan(&p, &it, 0.1, None);
+    assert_eq!(pl.slots.map(|s| (s.open_p(), s.open_s())), Some((1, 1)));
+
+    // Обычное Ctrl+C без `{ ... }`: слоты неизвестны, пилюли не показываются
+    let plain: String = mixed.lines().filter(|l| !l.starts_with('{')).map(|l| format!("{l}\n")).collect();
+    let it = parse(&p, &plain).unwrap();
+    assert!(!it.detailed && it.prefixes.is_none() && it.suffixes.is_none());
+    let pl = plan(&p, &it, 0.1, None);
+    assert!(pl.slots.is_none() && !pl.rows.iter().any(|r| r.sect == Sect::Slots));
+
+    // На всех эталонах EN и RU подсчёт занятых слотов совпадает
+    for ((n_en, t_en), (n_ru, t_ru)) in samples(EN).into_iter().zip(samples(RU)) {
+        assert_eq!(n_en, n_ru);
+        let (a, b) = (parse(&p, t_en).unwrap(), parse(&p, t_ru).unwrap());
+        assert_eq!((a.prefixes, a.suffixes), (b.prefixes, b.suffixes), "{n_en}");
+    }
+}
+
+/// Лимиты слотов по классам и базам: 3/3, 2/2 (самоцветы и плитки), 1/1 (синие), 4/2 на Dusk Ring (EN и RU),
+/// исключение неизменяемых/уников/карт и защита `open_total` на `sword.txt`.
+#[test]
+fn open_slots_respect_category_caps_and_dusk_ring() {
+    let p = Pack::load();
+
+    // Реальный Dusk Ring (EN): +1 Prefix / -1 Suffix Modifier allowed -> 4P / 2S
+    let dusk_en = "\
+Item Class: Rings
+Rarity: Rare
+Gloom Band
+Dusk Ring
+--------
+Requires: Level 64
+--------
+Item Level: 82
+--------
+{ Implicit Modifier }
++1 Prefix Modifier allowed
+{ Implicit Modifier }
+-1 Suffix Modifier allowed
+--------
+{ Prefix Modifier \"Fecund\" (Tier: 1) — Life }
++115(100-119) to maximum Life
+{ Prefix Modifier \"Glinting\" (Tier: 1) — Damage, Physical, Attack }
+Adds 14(12-16) to 26(23-29) Physical Damage to Attacks
+{ Prefix Modifier \"Flaming\" (Tier: 2) — Damage, Elemental, Fire, Attack }
+Adds 18(15-20) to 32(28-36) Fire damage to Attacks
+{ Suffix Modifier \"of the Rainbow\" (Tier: 1) — Elemental, Resistance }
++14(13-15)% to all Elemental Resistances";
+    let it = parse(&p, dusk_en).unwrap();
+    // Явно проверяем, что `-1` сохранился со знаком в `f.value`
+    let minus = it.lines.iter().find(|l| l.text.contains("Suffix Modifier allowed")).and_then(|l| l.found.as_ref()).unwrap();
+    assert_eq!(minus.value, Some(-1.0));
+    let plus = it.lines.iter().find(|l| l.text.contains("Prefix Modifier allowed")).and_then(|l| l.found.as_ref()).unwrap();
+    assert_eq!(plus.value, Some(1.0));
+    assert_eq!((it.prefixes, it.suffixes), (Some(3), Some(1)));
+    let pl = plan(&p, &it, 0.1, None);
+    let sl = pl.slots.unwrap();
+    assert_eq!((sl.used_p, sl.max_p, sl.used_s, sl.max_s), (3, 4, 1, 2));
+    assert_eq!((sl.open_p(), sl.open_s()), (1, 1));
+
+    // Реальный Сумеречное кольцо (RU): +1 допустимых свойств-префиксов / -1 допустимых свойств-суффиксов -> 4P / 2S
+    let dusk_ru = "\
+Класс предмета: Кольца
+Редкость: Редкий
+Сумрачная петля
+Сумеречное кольцо
+--------
+Уровень предмета: 82
+--------
+{ Собственное свойство }
++1 допустимых свойств-префиксов
+{ Собственное свойство }
+-1 допустимых свойств-суффиксов
+--------
+{ Префикс \"Fecund\" (Уровень: 1) }
++115(100-119) к максимуму здоровья
+{ Префикс \"Glinting\" (Уровень: 1) }
+Добавляет от 14(12-16) до 26(23-29) физического урона к атакам
+{ Префикс \"Flaming\" (Уровень: 2) }
+Добавляет от 18(15-20) до 32(28-36) урона от огня к атакам
+{ Суффикс \"of the Rainbow\" (Уровень: 1) }
++14(13-15)% к сопротивлению всем стихиям
+{ Суффикс \"of the Volcano\" (Уровень: 2) }
++38(36-40)% к сопротивлению огню";
+    let it = parse(&p, dusk_ru).unwrap();
+    let minus_ru = it.lines.iter().find(|l| l.text.contains("свойств-суффиксов")).and_then(|l| l.found.as_ref()).unwrap();
+    assert_eq!(minus_ru.value, Some(-1.0));
+    let pl = plan(&p, &it, 0.1, None);
+    let sl = pl.slots.unwrap();
+    assert_eq!((sl.used_p, sl.max_p, sl.used_s, sl.max_s), (3, 4, 2, 2));
+    assert_eq!((sl.open_p(), sl.open_s()), (1, 0));
+
+    // Волшебное Dusk Ring: 1+1 = 2P, 1-1 = 0S (никогда не уходит ниже нуля)
+    let dusk_magic = "\
+Item Class: Rings
+Rarity: Magic
+Fecund Dusk Ring
+--------
+Item Level: 82
+--------
+{ Implicit Modifier }
++1 Prefix Modifier allowed
+{ Implicit Modifier }
+-1 Suffix Modifier allowed
+--------
+{ Prefix Modifier \"Fecund\" (Tier: 1) — Life }
++115(100-119) to maximum Life";
+    let it = parse(&p, dusk_magic).unwrap();
+    let sl = plan(&p, &it, 0.1, None).slots.unwrap();
+    assert_eq!((sl.max_p, sl.max_s, sl.open_p(), sl.open_s()), (2, 0, 1, 0));
+
+    // Редкий самоцвет (2/2): 2P + 1S -> 0P / 1S
+    let jewel = "\
+Item Class: Jewels
+Rarity: Rare
+Spirit Shard
+Sapphire
+--------
+Item Level: 68
+--------
+{ Prefix Modifier \"A\" (Tier: 1) }
+18(15-20)% increased maximum Energy Shield
+{ Prefix Modifier \"B\" (Tier: 1) }
+Damage Penetrates 12(10-15)% Cold Resistance
+{ Suffix Modifier \"C\" (Tier: 1) }
+15(12-15)% increased Critical Hit Chance for Spells";
+    let it = parse(&p, jewel).unwrap();
+    let sl = plan(&p, &it, 0.1, None).slots.unwrap();
+    assert_eq!((sl.max_p, sl.max_s, sl.open_p(), sl.open_s()), (2, 2, 0, 1));
+
+    // Редкая плитка (2/2, неосквернённая): 1P + 2S -> 1P / 0S, автовыбор выключен
+    let tablet = "\
+Item Class: Tablet
+Rarity: Rare
+Planar Challenge
+Delirium Precursor Tablet
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Breeding\" (Tier: 1) }
+7(4-10)% increased Pack Size in Map
+{ Suffix Modifier \"of the Simulacrum\" (Tier: 1) }
+6(10-30)% increased Stack size of Simulacrum Splinters found in Map
+{ Suffix Modifier \"of Phobia\" (Tier: 1) }
+Delirium Encounters in Map are 5(10-30)% more likely to spawn Unique Bosses";
+    let it = parse(&p, tablet).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let sl = pl.slots.unwrap();
+    assert_eq!((sl.max_p, sl.max_s, sl.open_p(), sl.open_s()), (2, 2, 1, 0));
+    assert!(!pl.has_open_slots());
+
+    // Неизменяемые состояния (Corrupted / Mirrored / Sanctified / Unidentified) и уники/карты/флаконы/обереги: slots = None
+    for tail in ["Corrupted", "Mirrored", "Sanctified"] {
+        let locked = format!("{jewel}\n--------\n{tail}");
+        let it = parse(&p, &locked).unwrap();
+        let pl = plan(&p, &it, 0.1, None);
+        assert!(pl.slots.is_none() && !pl.rows.iter().any(|r| r.sect == Sect::Slots), "{tail}");
+    }
+    for name in ["NormalItem", "UniqueItem", "RareMap", "CharmQuality", "UnidentifiedBase", "HighCritWeapon"] {
+        let it = parse(&p, samples(EN).into_iter().find(|(n, _)| *n == name).unwrap().1).unwrap();
+        let pl = plan(&p, &it, 0.1, None);
+        assert!(!pl.rows.iter().any(|r| r.sect == Sect::Slots), "{name}");
+    }
+
+    // `sword.txt` (2P + 4S = 6 модов): защита по сумме `open_total` не даёт ложно открыть префикс
+    let sword = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &sword, 0.1, None);
+    assert_eq!(pl.slots.map(|s| (s.open_p(), s.open_s())), Some((0, 0)));
+    assert!(!pl.rows.iter().any(|r| r.sect == Sect::Slots));
+}
+
+/// Умный автовыбор свободных слотов: включается на сильных Magic-базах, топовых Rare-крафтах, 3-мод самоцветах
+/// и расколотых базах, но НЕ включается на обычных проходных рарниках и низком ilvl.
+#[test]
+fn smart_auto_pick_open_slots() {
+    let p = Pack::load();
+    let slot_state = |pl: &Plan| -> Option<(bool, f32)> {
+        pl.rows.iter().find(|r| r.sect == Sect::Slots).map(|r| {
+            assert_eq!(r.target, Target::Stat(vec!["pseudo.pseudo_number_of_empty_affix_mods".into()]));
+            (r.on, r.value.unwrap_or(0.0))
+        })
+    };
+
+    // 1. Проходные рарники из samples_en.txt: кнопка есть, но автовыбор ВЫКЛ
+    for name in ["RareItem", "RareWithImplicit", "WandRareItem", "TwoImplicitItem"] {
+        let it = parse(&p, samples(EN).into_iter().find(|(n, _)| *n == name).unwrap().1).unwrap();
+        let pl = plan(&p, &it, 0.1, None);
+        assert_eq!(pl.rows.iter().filter(|r| r.sect == Sect::Slots).count(), 1, "{name} должен иметь одну кнопку свободных аффиксов");
+        assert!(!pl.has_open_slots(), "{name} не должен включать свободные аффиксы автоматически");
+    }
+
+    // 2. Синий амулет ilvl 82 с одним +3 к умениям чар (0P/1S) -> авто Свободный префикс
+    let magic_amulet = "\
+Item Class: Amulets
+Rarity: Magic
+Gold Amulet of the Sorcerer
+--------
+Item Level: 82
+--------
+{ Suffix Modifier \"of the Sorcerer\" (Tier: 1) — Caster, Gem }
++3 to Level of all Spell Skills";
+    let pl = plan(&p, &parse(&p, magic_amulet).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 1.0)));
+
+    // 3. Синие сапоги ilvl 82 с 35% бега (1P/0S) -> авто Свободный суффикс
+    let magic_boots = "\
+Item Class: Boots
+Rarity: Magic
+Cheetah's Sekhema Sandals
+--------
+Energy Shield: 62
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Cheetah's\" (Tier: 1) — Speed }
+35% increased Movement Speed";
+    let pl = plan(&p, &parse(&p, magic_boots).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 1.0)));
+
+    // 4. Синий лук ilvl 82 с одним T1 Merciless %Phys (1P/0S) -> авто Свободный суффикс (через pDPS Prop)
+    let magic_bow = "\
+Item Class: Bows
+Rarity: Magic
+Merciless Obliterator Bow
+--------
+Physical Damage: 240-440 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.20
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Merciless\" (Tier: 1) — Damage, Physical, Attack }
+175(170-179)% increased Physical Damage";
+    let pl = plan(&p, &parse(&p, magic_bow).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 1.0)));
+
+    // 5. 5-мод endgame амулет ilvl 81 (2P/3S) -> авто Свободный префикс
+    let rare_amulet = "\
+Item Class: Amulets
+Rarity: Rare
+Spirit Collar
+Gold Amulet
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Sovereign\" (Tier: 1) }
++48(46-50) to Spirit
+{ Prefix Modifier \"Incanter's\" (Tier: 1) — Damage, Caster }
+29(27-30)% increased Spell Damage
+{ Suffix Modifier \"of the Sorcerer\" (Tier: 1) — Caster, Gem }
++3 to Level of all Spell Skills
+{ Suffix Modifier \"of Finesse\" (Tier: 2) — Caster, Speed }
+18(17-19)% increased Cast Speed
+{ Suffix Modifier \"of the Volcano\" (Tier: 3) — Elemental, Fire, Resistance }
++32(31-35)% to Fire Resistance";
+    let pl = plan(&p, &parse(&p, rare_amulet).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 1.0)));
+
+    // Тот же амулет, но ilvl 68 -> автовыбор выключен
+    let low_amulet = rare_amulet.replace("Item Level: 81", "Item Level: 68");
+    let pl = plan(&p, &parse(&p, &low_amulet).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((false, 1.0)));
+
+    // 6. 3-мод редкий самоцвет (даже ilvl 68!) -> авто Свободный суффикс
+    let jewel = "\
+Item Class: Jewels
+Rarity: Rare
+Spirit Shard
+Sapphire
+--------
+Item Level: 68
+--------
+{ Prefix Modifier \"A\" (Tier: 1) }
+18(15-20)% increased maximum Energy Shield
+{ Prefix Modifier \"B\" (Tier: 1) }
+Damage Penetrates 12(10-15)% Cold Resistance
+{ Suffix Modifier \"C\" (Tier: 1) }
+15(12-15)% increased Critical Hit Chance for Spells";
+    let pl = plan(&p, &parse(&p, jewel).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 1.0)));
+
+    // 7. 4-мод расколотый лук ilvl 82 (2P/2S) -> авто ОБЕ стороны
+    let fractured_bow = "\
+Item Class: Bows
+Rarity: Rare
+Viper String
+Obliterator Bow
+--------
+Physical Damage: 320-580 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.44 (augmented)
+--------
+Item Level: 82
+--------
+{ Fractured Prefix Modifier \"Flaring\" (Tier: 1) — Damage, Physical, Attack }
+Adds 38(26-39) to 64(44-66) Physical Damage
+{ Prefix Modifier \"Merciless\" (Tier: 1) — Damage, Physical, Attack }
+175(170-179)% increased Physical Damage
+{ Suffix Modifier \"of Infamy\" (Tier: 1) — Attack, Speed }
+25(23-25)% increased Attack Speed
+{ Suffix Modifier \"of Radiance\" (Tier: 5) — Attack }
++40(30-50) to Accuracy Rating";
+    let pl = plan(&p, &parse(&p, fractured_bow).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 2.0)));
+
+    // 8. 4-мод кольцо 2P/2S с 2 топовыми префиксами + 2 мусорных суффикса -> авто только Префикс
+    let ring_2p = "\
+Item Class: Rings
+Rarity: Rare
+Blood Coil
+Sapphire Ring
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Fecund\" (Tier: 1) — Life }
++115(100-119) to maximum Life
+{ Prefix Modifier \"Glinting\" (Tier: 1) — Damage, Physical, Attack }
+Adds 15(12-16) to 28(23-29) Physical Damage to Attacks
+{ Suffix Modifier \"of Steel Skin\" (Tier: 6) }
++80(73-97) to Stun Threshold
+{ Suffix Modifier \"of Radiance\" (Tier: 5) }
++45(30-50) to Accuracy Rating";
+    let pl = plan(&p, &parse(&p, ring_2p).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 2.0)));
+
+    // 9. Слитые 2×T1 физ-префиксы (Merciless + Dictator's, 2P/0S) -> авто Префикс (дополнительный T1 учтён!)
+    let phys_2p = "\
+Item Class: Bows
+Rarity: Rare
+Doom Bow
+Obliterator Bow
+--------
+Physical Damage: 310-560 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.20
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Merciless\" (Tier: 1) — Damage, Physical, Attack }
+175(170-179)% increased Physical Damage
+{ Prefix Modifier \"Dictator's\" (Tier: 1) — Damage, Physical, Attack }
+78(75-79)% increased Physical Damage
++190(175-200) to Accuracy Rating";
+    let pl = plan(&p, &parse(&p, phys_2p).unwrap(), 0.1, None);
+    assert_eq!(slot_state(&pl), Some((true, 4.0)));
+}
+
+/// Безопасное ослабление, сохранение `min` при смене режимов, клампинг в `Picks`/`keep`
+/// и проверка кнопки «Показать похожие» (`Act::Similar`) при ручном выборе через `Desk` и `Client`.
+#[test]
+fn open_slots_relax_first_picks_clamp_and_similar_button() {
+    let p = Pack::load();
+    let shop = Shop::default();
+    let amulet_text = "\
+Item Class: Amulets
+Rarity: Rare
+Spirit Collar
+Gold Amulet
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Sovereign\" (Tier: 1) }
++48(46-50) to Spirit
+{ Prefix Modifier \"Incanter's\" (Tier: 1) — Damage, Caster }
+29(27-30)% increased Spell Damage
+{ Suffix Modifier \"of the Sorcerer\" (Tier: 1) — Caster, Gem }
++3 to Level of all Spell Skills
+{ Suffix Modifier \"of Finesse\" (Tier: 2) — Caster, Speed }
+18(17-19)% increased Cast Speed
+{ Suffix Modifier \"of the Volcano\" (Tier: 3) — Elemental, Fire, Resistance }
++32(31-35)% to Fire Resistance";
+    let it = parse(&p, amulet_text).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    assert!(pl.has_open_slots() && pl.levels() == 4);
+
+    // Проверка 4 ступеней ослабления: level 1 снимает ТОЛЬКО свободный слот, сохраняя все реальные моды в `and`
+    let q0 = pl.query(&it, &shop, 0);
+    let q1 = pl.query(&it, &shop, 1);
+    let q2 = pl.query(&it, &shop, 2);
+    let q3 = pl.query(&it, &shop, 3);
+    let s0 = &q0["query"]["stats"][0];
+    let s1 = &q1["query"]["stats"][0];
+    let s2 = &q2["query"]["stats"][0];
+    let s3 = &q3["query"]["stats"][0];
+    assert_eq!(s0["type"], "and");
+    assert_eq!(s1["type"], "and");
+    assert_eq!(s2["type"], "count");
+    assert_eq!(s3["type"], "and");
+    assert!(q0.to_string().contains("pseudo_number_of_empty_affix_mods"));
+    for q in [&q1, &q2, &q3] {
+        assert!(!q.to_string().contains("pseudo_number_of_empty_affix_mods"));
+    }
+    let n0 = s0["filters"].as_array().unwrap().len();
+    let n1 = s1["filters"].as_array().unwrap().len();
+    assert_eq!(n0, n1 + 1); // ровно минус 1 пустой слот, все реальные статы сохранены
+    assert_eq!(s2["value"]["min"], (n1 - 1) as u64);
+    assert_eq!(s3["filters"].as_array().unwrap().len(), 2);
+
+    // 1-модовая синяя база: level 1 == level 2 == level 3 -> Client пропускает дубли и шлёт всего 2 POST
+    let magic_amulet = parse(&p, "Item Class: Amulets\nRarity: Magic\nGold Amulet of the Sorcerer\n--------\nItem Level: 82\n--------\n{ Suffix Modifier \"of the Sorcerer\" (Tier: 1) — Caster, Gem }\n+3 to Level of all Spell Skills\n").unwrap();
+    let mpl = plan(&p, &magic_amulet, 0.1, None);
+    assert_eq!(mpl.levels(), 4);
+    assert_eq!(mpl.query(&magic_amulet, &shop, 1), mpl.query(&magic_amulet, &shop, 2));
+    assert_eq!(mpl.query(&magic_amulet, &shop, 1), mpl.query(&magic_amulet, &shop, 3));
+    let hm = Fake::new(1);
+    let fm = Client::default().first(&hm, "L", &mpl, &magic_amulet, &shop).unwrap();
+    let posts: Vec<_> = hm.log.borrow().iter().filter(|x| x.0.starts_with("POST")).cloned().collect();
+    assert_eq!((fm.relaxed, posts.len()), (1, 2));
+    assert!(posts[0].1.contains("pseudo_number_of_empty_affix_mods"));
+    assert!(!posts[1].1.contains("pseudo_number_of_empty_affix_mods"));
+
+    // Смена режимов и восстановление из `Picks` / `keep`: по умолчанию `min == open` (а не 1!),
+    // ручное снижение сохраняется при смене пресета и клампится в `1..=open`
+    let ring = parse(&p, samples(EN).into_iter().find(|(n, _)| *n == "RareWithImplicit").unwrap().1).unwrap();
+    let mut rpl = plan(&p, &ring, 0.1, None); // open_total == 2
+    let idx = rpl.rows.iter().position(|r| r.sect == Sect::Slots).unwrap();
+    assert_eq!((rpl.rows[idx].value, rpl.rows[idx].min), (Some(2.0), Some(2.0)));
+    rpl.rows[idx].on = true;
+    for preset in [Preset::Exact, Preset::Wide, Preset::Quick] {
+        rpl.range(preset);
+        assert_eq!(rpl.rows[idx].min, Some(2.0), "{preset:?}");
+    }
+    rpl.rows[idx].min = Some(1.0);
+    for preset in [Preset::Exact, Preset::Wide, Preset::Quick] {
+        rpl.range(preset);
+        assert_eq!(rpl.rows[idx].min, Some(1.0), "{preset:?}");
+    }
+    let mut picks = Picks::default();
+    let now = Instant::now();
+    picks.settle("ring".into(), &mut rpl, now);
+    let mut restored = plan(&p, &ring, 0.1, None);
+    restored.rows[idx].min = Some(9.0);
+    restored.rows[idx].max = Some(9.0);
+    picks.settle("ring".into(), &mut restored, now + Duration::from_secs(10));
+    assert_eq!((restored.rows[idx].on, restored.rows[idx].min, restored.rows[idx].max), (true, Some(2.0), None));
+    let mut none_min = plan(&p, &ring, 0.1, None);
+    none_min.rows[idx].min = None;
+    picks.settle("ring".into(), &mut none_min, now + Duration::from_secs(15));
+    assert_eq!((none_min.rows[idx].on, none_min.rows[idx].min), (true, Some(2.0)));
+    let mut bad_old = restored.clone();
+    bad_old.rows[idx].min = Some(0.0);
+    let mut kept = plan(&p, &ring, 0.1, None);
+    kept.keep(&bad_old);
+    assert_eq!((kept.rows[idx].on, kept.rows[idx].min, kept.rows[idx].max), (true, Some(1.0), None));
+
+    // Реальный 2-модовый редкий посох (0P/2S -> 4 свободных): по умолчанию ищет `min: 4`, а не `min: 1`
+    let staff_2mod = "\
+Класс предмета: Посохи
+Редкость: Редкий
+Гипнотическое заклинание
+Освящённый посох
+--------
+Требуется: Уровень 60
+--------
+Уровень предмета: 82
+--------
+Дарует умение: Освящение 18 уровня
+--------
+{ Суффикс \"of the Blizzard\" (Уровень: 1) }
+77(75-85)% повышение скорости накопления шкалы заморозки
+{ Суффикс \"of the Mind\" (Уровень: 3) }
+69(60-74)% повышение скорости регенерации маны";
+    let staff = parse(&p, staff_2mod).unwrap();
+    let mut spl = plan(&p, &staff, 0.1, None);
+    let sidx = spl.rows.iter().position(|r| r.sect == Sect::Slots).unwrap();
+    assert_eq!((spl.slots.unwrap().open_total(), spl.rows[sidx].value, spl.rows[sidx].min), (4, Some(4.0), Some(4.0)));
+    spl.rows[sidx].on = true;
+    let sq = spl.query(&staff, &shop, 0);
+    let empty_f = sq["query"]["stats"][0]["filters"].as_array().unwrap().iter().find(|f| f["id"] == "pseudo.pseudo_number_of_empty_affix_mods").unwrap();
+    assert_eq!(empty_f["value"], serde_json::json!({"min": 4}));
+
+    // Кнопка «Показать похожие» (`Act::Similar`) при ручном выборе (`chosen == true`, `levels() == 1`)
+    // обходит лимит `Ask` и вызывает `level = 1` (снятие пустого слота с сохранением всех реальных статов)
+    struct CritHttp {
+        inner: Fake,
+    }
+    impl Http for CritHttp {
+        fn send(&self, m: &str, h: &str, path: &str, body: Option<&str>) -> Result<Resp, String> {
+            let mut r = self.inner.send(m, h, path, body)?;
+            if m == "POST" {
+                r.headers = vec![
+                    ("x-rate-limit-rules".into(), "Ip".into()),
+                    ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,600:21600:3600".into()),
+                    ("x-rate-limit-ip-state".into(), "1:10:0,14:60:0,14:300:0,14:21600:0".into()),
+                ];
+            }
+            Ok(r)
+        }
+    }
+    let mut manual = plan(&p, &it, 0.1, None);
+    manual.chosen = true;
+    assert_eq!((manual.strict(), manual.levels()), (true, 1));
+    // 1-й POST пустой (ручной level 0 -> 14/15), 2-й POST — «Показать похожие» сразу бьёт в level 1 (последний слот 15/15) и находит лоты!
+    let ch = CritHttp { inner: Fake::new(1) };
+    let mut desk = Desk::default();
+    let f0 = desk.search(&ch, "L", &manual, &it, &shop, How::Click).unwrap();
+    assert_eq!((f0.total, f0.relaxed), (0, 0));
+    // Теперь лимит 14/15: автопоиск упёрся бы в `Ask`
+    assert_eq!(desk.search(&ch, "L2", &manual, &it, &shop, How::Auto).err(), Some(Trouble::Ask));
+    // Игрок жмёт «Показать похожие» -> `similar = true`, `How::Fresh` -> обходит `Ask`, пропускает повторный level 0 и вызывает level 1!
+    manual.similar = true;
+    assert_eq!((manual.strict(), manual.levels()), (false, 4));
+    let f1 = desk.search(&ch, "L", &manual, &it, &shop, How::Fresh).unwrap();
+    assert_eq!((f1.relaxed, f1.total, f1.list.len()), (1, 141, 20));
+    let posts: Vec<_> = ch.inner.log.borrow().iter().filter(|x| x.0.starts_with("POST")).cloned().collect();
+    assert_eq!(posts.len(), 2);
+    assert!(posts[0].1.contains("pseudo_number_of_empty_affix_mods"));
+    assert!(!posts[1].1.contains("pseudo_number_of_empty_affix_mods"));
+    assert_eq!(posts[1].1, manual.query(&it, &shop, 1).to_string());
+}
+
+fn fetch_json(ids: &[u32]) -> Vec<u8> {
+    let items: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|&id| {
+            serde_json::json!({
+                "listing": {
+                    "price": {"amount": id as f64, "currency": "exalted"},
+                    "account": {"name": format!("seller_{id}")},
+                    "indexed": "2026-12-27T12:00:00Z"
+                },
+                "item": {"ilvl": 80, "extended": {}}
+            })
+        })
+        .collect();
+    serde_json::json!({"result": items}).to_string().into_bytes()
+}
+
+fn fetch_headers(state: &str) -> Vec<(String, String)> {
+    vec![
+        ("x-rate-limit-rules".into(), "Ip".into()),
+        ("x-rate-limit-ip".into(), "12:4:10,16:12:300".into()),
+        ("x-rate-limit-ip-state".into(), state.into()),
+    ]
+}
+
+fn parse_ids_from_path(path: &str) -> Vec<u32> {
+    let after = path.split("/fetch/").nth(1).unwrap_or("");
+    let list = after.split('?').next().unwrap_or("");
+    list.split(',').filter_map(|x| x.parse::<u32>().ok()).collect()
+}
+
+#[test]
+fn parallel_fetch_cold_then_warm_and_reset() {
+    use std::sync::{Arc, Barrier, Mutex};
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let shop = Shop::default();
+
+    struct ParHttp {
+        log: Mutex<Vec<String>>,
+        many_calls: Mutex<usize>,
+        barrier: Option<Arc<Barrier>>,
+        total_ids: usize,
+        fetch_state: &'static str,
+    }
+    impl Http for ParHttp {
+        fn send(&self, m: &str, h: &str, path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            self.log.lock().unwrap().push(format!("SEND {m} {h}{path}"));
+            if m == "POST" {
+                let ids: Vec<String> = (1..=self.total_ids).map(|i| i.to_string()).collect();
+                let body = serde_json::json!({"id": "P1", "result": ids, "total": self.total_ids}).to_string();
+                Ok(Resp { status: 200, headers: vec![], body: body.into_bytes() })
+            } else {
+                let ids = parse_ids_from_path(path);
+                Ok(Resp { status: 200, headers: fetch_headers(self.fetch_state), body: fetch_json(&ids) })
+            }
+        }
+
+        fn send_many(&self, reqs: &[(&str, &str, &str, Option<&str>)]) -> Vec<Result<Resp, String>> {
+            *self.many_calls.lock().unwrap() += 1;
+            let bar = self.barrier.clone();
+            let state = self.fetch_state;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = reqs
+                    .iter()
+                    .map(|&(m, h, path, _)| {
+                        self.log.lock().unwrap().push(format!("MANY {m} {h}{path}"));
+                        let bar = bar.clone();
+                        let ids = parse_ids_from_path(path);
+                        s.spawn(move || {
+                            if let Some(b) = bar {
+                                b.wait();
+                            }
+                            Ok(Resp { status: 200, headers: fetch_headers(state), body: fetch_json(&ids) })
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        }
+    }
+
+    let h = ParHttp {
+        log: Mutex::new(vec![]),
+        many_calls: Mutex::new(0),
+        barrier: Some(Arc::new(Barrier::new(2))),
+        total_ids: 25,
+        fetch_state: "1:4:0,1:12:0",
+    };
+    let mut desk = Desk::default();
+    // 1. Холодный старт: fetch-лимитер ещё не обучен -> идёт последовательно через send()
+    let f1 = desk.search(&h, "L1", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!(f1.list.len(), 20);
+    assert_eq!(*h.many_calls.lock().unwrap(), 0);
+    // 2. Тёплый поиск: лимитер обучен и хватает слотов -> идёт параллельно (Barrier(2) гарантирует одновременность!)
+    let f2 = desk.search(&h, "L2", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!(f2.list.len(), 20);
+    assert_eq!(*h.many_calls.lock().unwrap(), 1);
+    let amounts: Vec<u32> = f2.list.iter().map(|l| l.amount as u32).collect();
+    assert_eq!(amounts, (1..=20).collect::<Vec<_>>());
+    assert_eq!(f2.more(), true);
+
+    // 3. Неполная вторая пачка (14 IDs -> 10 + 4) и мало результатов (<= 10 -> один GET)
+    let h14 = ParHttp {
+        log: Mutex::new(vec![]),
+        many_calls: Mutex::new(0),
+        barrier: Some(Arc::new(Barrier::new(2))),
+        total_ids: 14,
+        fetch_state: "1:4:0,1:12:0",
+    };
+    let f14 = desk.search(&h14, "L3", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!((f14.list.len(), f14.more(), *h14.many_calls.lock().unwrap()), (14, false, 1));
+    let amounts14: Vec<u32> = f14.list.iter().map(|l| l.amount as u32).collect();
+    assert_eq!(amounts14, (1..=14).collect::<Vec<_>>());
+
+    let h7 = ParHttp {
+        log: Mutex::new(vec![]),
+        many_calls: Mutex::new(0),
+        barrier: None,
+        total_ids: 7,
+        fetch_state: "1:4:0,1:12:0",
+    };
+    let f7 = desk.search(&h7, "L4", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!((f7.list.len(), f7.more(), *h7.many_calls.lock().unwrap()), (7, false, 0));
+
+    // 4. Reset сбрасывает learned -> первый поиск после reset снова последовательный
+    desk.reset_limit();
+    let h_reset = ParHttp {
+        log: Mutex::new(vec![]),
+        many_calls: Mutex::new(0),
+        barrier: Some(Arc::new(Barrier::new(2))),
+        total_ids: 25,
+        fetch_state: "1:4:0,1:12:0",
+    };
+    let fr = desk.search(&h_reset, "L5", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!((fr.list.len(), *h_reset.many_calls.lock().unwrap()), (20, 0));
+}
+
+#[test]
+fn parallel_fetch_slot_fallback_and_r2_429_guards_next_search() {
+    use std::cell::RefCell;
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let shop = Shop::default();
+
+    struct StepHttp {
+        log: RefCell<Vec<String>>,
+        many_calls: RefCell<usize>,
+        mode: RefCell<&'static str>,
+    }
+    impl Http for StepHttp {
+        fn send(&self, m: &str, h: &str, path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            self.log.borrow_mut().push(format!("SEND {m} {h}{path}"));
+            if m == "POST" {
+                let ids: Vec<String> = (1..=25).map(|i| i.to_string()).collect();
+                return Ok(Resp { status: 200, headers: vec![], body: serde_json::json!({"id": "Q", "result": ids, "total": 25}).to_string().into_bytes() });
+            }
+            let ids = parse_ids_from_path(path);
+            let mode = *self.mode.borrow();
+            let st = if mode == "tight1" { "11:4:0,15:12:0" } else { "1:4:0,1:12:0" };
+            Ok(Resp { status: 200, headers: fetch_headers(st), body: fetch_json(&ids) })
+        }
+
+        fn send_many(&self, reqs: &[(&str, &str, &str, Option<&str>)]) -> Vec<Result<Resp, String>> {
+            *self.many_calls.borrow_mut() += 1;
+            let mode = *self.mode.borrow();
+            reqs.iter()
+                .enumerate()
+                .map(|(i, &(m, h, path, _))| {
+                    self.log.borrow_mut().push(format!("MANY[{i}] {m} {h}{path}"));
+                    let ids = parse_ids_from_path(path);
+                    if i == 1 && mode == "r2_429" {
+                        let mut hdrs = fetch_headers("12:4:60,16:12:60");
+                        hdrs.push(("retry-after".into(), "60".into()));
+                        Ok(Resp { status: 429, headers: hdrs, body: b"{}".to_vec() })
+                    } else if i == 1 && mode == "r2_503" {
+                        Ok(Resp { status: 503, headers: vec![], body: b"down".to_vec() })
+                    } else {
+                        Ok(Resp { status: 200, headers: fetch_headers("2:4:0,2:12:0"), body: fetch_json(&ids) })
+                    }
+                })
+                .collect()
+        }
+    }
+
+    let h = StepHttp { log: RefCell::new(vec![]), many_calls: RefCell::new(0), mode: RefCell::new("tight1") };
+    let mut desk = Desk::default();
+    // Прогреваем: первый поиск учит лимитер, оставляя ровно 1 свободный слот (11/12 и 15/16)
+    let _ = desk.search(&h, "L0", &pl, &it, &shop, How::Click).unwrap();
+    // Теперь остался 1 слот (can_fit(2) == false): не должно быть параллельного вызова!
+    let _ = desk.search(&h, "L1", &pl, &it, &shop, How::Click);
+    assert_eq!(*h.many_calls.borrow(), 0);
+
+    // Сброс и чистый прогрев для теста r2 = 503 и r2 = 429
+    desk.reset_limit();
+    *h.mode.borrow_mut() = "ok";
+    let _ = desk.search(&h, "L2", &pl, &it, &shop, How::Click).unwrap();
+
+    // r1 = 200, r2 = 503 -> возвращается 10 лотов, 10..20 остаются в f.rest, 3-го GET нет
+    h.log.borrow_mut().clear();
+    *h.mode.borrow_mut() = "r2_503";
+    let f503 = desk.search(&h, "L3", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!((f503.list.len(), f503.more()), (10, true));
+    assert_eq!(h.log.borrow().iter().filter(|l| l.contains("GET")).count(), 2);
+    assert!(desk.client.fetch_warn.as_deref().is_some_and(|w| w.contains("status=503")));
+
+    // r1 = 200, r2 = 429 -> возвращается 10 лотов, 3-го GET нет, fetch_warn содержит 429,
+    // pace() возвращает None, а следующий поиск НЕ тратит POST /search и сразу отдаёт Limit!
+    h.log.borrow_mut().clear();
+    *h.mode.borrow_mut() = "r2_429";
+    let f429 = desk.search(&h, "L4", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!((f429.list.len(), f429.more()), (10, true));
+    assert_eq!(h.log.borrow().iter().filter(|l| l.contains("GET")).count(), 2);
+    assert!(desk.client.fetch_warn.as_deref().is_some_and(|w| w.contains("status=429")));
+    assert!(desk.client.fetch_blocked(Instant::now()));
+    assert_eq!(desk.pace(Instant::now()), None);
+
+    h.log.borrow_mut().clear();
+    let next = desk.search(&h, "L5", &pl, &it, &shop, How::Auto);
+    assert!(matches!(next, Err(Trouble::Limit(_))));
+    assert!(h.log.borrow().is_empty(), "не должен тратить POST при заблокированном /fetch");
+}
+
+#[test]
+fn parallel_fetch_r1_failover_and_cross_batch_429_no_retry() {
+    use std::cell::RefCell;
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let shop = Shop::default();
+
+    struct CrossHttp {
+        log: RefCell<Vec<String>>,
+        mode: RefCell<&'static str>,
+    }
+    impl Http for CrossHttp {
+        fn send(&self, m: &str, h: &str, path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            self.log.borrow_mut().push(format!("SEND {m} {h}{path}"));
+            if m == "POST" {
+                let ids: Vec<String> = (1..=30).map(|i| i.to_string()).collect();
+                return Ok(Resp { status: 200, headers: vec![], body: serde_json::json!({"id": "X1", "result": ids, "total": 30}).to_string().into_bytes() });
+            }
+            let ids = parse_ids_from_path(path);
+            Ok(Resp { status: 200, headers: fetch_headers("1:4:0,1:12:0"), body: fetch_json(&ids) })
+        }
+
+        fn send_many(&self, reqs: &[(&str, &str, &str, Option<&str>)]) -> Vec<Result<Resp, String>> {
+            let mode = *self.mode.borrow();
+            reqs.iter()
+                .enumerate()
+                .map(|(i, &(m, h, path, _))| {
+                    self.log.borrow_mut().push(format!("MANY[{i}] {m} {h}{path}"));
+                    let ids = parse_ids_from_path(path);
+                    match (mode, i) {
+                        ("r1_503_r2_429", 0) => Ok(Resp { status: 503, headers: vec![], body: b"down".to_vec() }),
+                        ("r1_503_r2_429", 1) => {
+                            let mut hdrs = fetch_headers("12:4:60,16:12:60");
+                            hdrs.push(("retry-after".into(), "60".into()));
+                            Ok(Resp { status: 429, headers: hdrs, body: b"{}".to_vec() })
+                        }
+                        ("r1_503_r2_200", 0) => Ok(Resp { status: 503, headers: vec![], body: b"down".to_vec() }),
+                        ("r1_429_part", 0) => {
+                            let mut hdrs = fetch_headers("2:4:1,2:12:1");
+                            hdrs.push(("retry-after".into(), "1".into()));
+                            Ok(Resp { status: 429, headers: hdrs, body: b"{}".to_vec() })
+                        }
+                        _ => Ok(Resp { status: 200, headers: fetch_headers("2:4:0,2:12:0"), body: fetch_json(&ids) }),
+                    }
+                })
+                .collect()
+        }
+    }
+
+    let h = CrossHttp { log: RefCell::new(vec![]), mode: RefCell::new("warm") };
+    let mut desk = Desk::default();
+    let _ = desk.search(&h, "W0", &pl, &it, &shop, How::Click).unwrap();
+
+    // 1. r1 = 503, r2 = 200 -> повтор ТОЛЬКО ids1 на 1 - host, склейка всех 20 лотов по порядку, f.host обновлён
+    h.log.borrow_mut().clear();
+    *h.mode.borrow_mut() = "r1_503_r2_200";
+    let f = desk.search(&h, "W1", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!(f.list.len(), 20);
+    let amounts: Vec<u32> = f.list.iter().map(|l| l.amount as u32).collect();
+    assert_eq!(amounts, (1..=20).collect::<Vec<_>>());
+    let retries: Vec<_> = h.log.borrow().iter().filter(|l| l.starts_with("SEND GET")).cloned().collect();
+    assert_eq!(retries.len(), 1);
+    assert!(retries[0].contains("pathofexile2.com/api/trade/fetch/1,2,3,4,5,6,7,8,9,10"));
+    // «Показать ещё 10» тоже идёт сразу на рабочий второй хост
+    h.log.borrow_mut().clear();
+    let fm = desk.more(&h, f).unwrap();
+    assert_eq!(fm.list.len(), 30);
+    assert!(h.log.borrow()[0].contains("pathofexile2.com"));
+
+    // 2. r1 = 503, r2 = 429 -> НИКАКОГО повтора r1 поверх активного 429!
+    h.log.borrow_mut().clear();
+    *h.mode.borrow_mut() = "r1_503_r2_429";
+    let err = desk.search(&h, "W2", &pl, &it, &shop, How::Click);
+    assert!(matches!(err, Err(Trouble::Limit(_))));
+    assert_eq!(h.log.borrow().iter().filter(|l| l.starts_with("SEND GET")).count(), 0);
+
+    // 3. Истёкший self.until не пускает лишние запросы
+    desk.reset_limit();
+    *h.mode.borrow_mut() = "warm";
+    let _ = desk.search(&h, "W3", &pl, &it, &shop, How::Click).unwrap();
+    h.log.borrow_mut().clear();
+    desk.client.until = Some(Instant::now() - Duration::from_secs(1));
+    // проверяем через Desk::search с истёкшим until
+    let late = desk.search(&h, "W4", &pl, &it, &shop, How::Click);
+    assert!(matches!(late, Err(Trouble::Other(_))));
+    assert!(h.log.borrow().is_empty());
+
+    // 4. Part-восстановление в Desk::search после r1 = 429 -> без повторного POST, сразу 20 лотов
+    desk.client.until = None;
+    h.log.borrow_mut().clear();
+    *h.mode.borrow_mut() = "r1_429_part";
+    let r = desk.search(&h, "W5", &pl, &it, &shop, How::Click);
+    assert!(matches!(r, Err(Trouble::Limit(_))));
+    assert_eq!(h.log.borrow().iter().filter(|l| l.contains("POST")).count(), 1);
+    std::thread::sleep(Duration::from_millis(1100));
+    h.log.borrow_mut().clear();
+    *h.mode.borrow_mut() = "warm";
+    let ok = desk.search(&h, "W5", &pl, &it, &shop, How::Click).unwrap();
+    assert_eq!(ok.list.len(), 20);
+    assert_eq!(h.log.borrow().iter().filter(|l| l.contains("POST")).count(), 0);
+}
+
+#[test]
+fn parallel_fetch_short_wait_until_retry_and_warn_priority() {
+    use std::cell::RefCell;
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let shop = Shop::default();
+
+    struct EdgeHttp {
+        log: RefCell<Vec<String>>,
+        many_calls: RefCell<usize>,
+        short_gets: RefCell<usize>,
+        mode: RefCell<&'static str>,
+    }
+    impl Http for EdgeHttp {
+        fn send(&self, m: &str, h: &str, path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            self.log.borrow_mut().push(format!("SEND {m} {h}{path}"));
+            if m == "POST" {
+                let ids: Vec<String> = (1..=25).map(|i| i.to_string()).collect();
+                return Ok(Resp { status: 200, headers: vec![], body: serde_json::json!({"id": "E1", "result": ids, "total": 25}).to_string().into_bytes() });
+            }
+            let ids = parse_ids_from_path(path);
+            let mode = *self.mode.borrow();
+            let hdrs = if mode == "short_win" {
+                // Короткое окно 2 за 1 с: первый GET холодного старта длится 450 мс и возвращает 1:1:0,
+                // чтобы 2 последовательных хита действительно легли в разные моменты времени.
+                let n = {
+                    let mut g = self.short_gets.borrow_mut();
+                    *g += 1;
+                    *g
+                };
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+                let used = if n == 1 { 1 } else { 2 };
+                vec![
+                    ("x-rate-limit-rules".into(), "Ip".into()),
+                    ("x-rate-limit-ip".into(), "2:1:10,20:12:300".into()),
+                    ("x-rate-limit-ip-state".into(), format!("{used}:1:0,{n}:12:0")),
+                ]
+            } else {
+                fetch_headers("1:4:0,1:12:0")
+            };
+            Ok(Resp { status: 200, headers: hdrs, body: fetch_json(&ids) })
+        }
+
+        fn send_many(&self, reqs: &[(&str, &str, &str, Option<&str>)]) -> Vec<Result<Resp, String>> {
+            *self.many_calls.borrow_mut() += 1;
+            let mode = *self.mode.borrow();
+            if mode == "slow_r1_503" {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            reqs.iter()
+                .enumerate()
+                .map(|(i, &(m, h, path, _))| {
+                    self.log.borrow_mut().push(format!("MANY[{i}] {m} {h}{path}"));
+                    let ids = parse_ids_from_path(path);
+                    match (mode, i) {
+                        ("slow_r1_503", 0) => Ok(Resp { status: 503, headers: vec![], body: b"down".to_vec() }),
+                        ("r1_429_r2_low", 0) => {
+                            let mut hdrs = fetch_headers("2:4:60,2:12:60");
+                            hdrs.push(("retry-after".into(), "60".into()));
+                            Ok(Resp { status: 429, headers: hdrs, body: b"{}".to_vec() })
+                        }
+                        ("r1_429_r2_low", 1) => Ok(Resp { status: 200, headers: fetch_headers("11:4:0,15:12:0"), body: fetch_json(&ids) }),
+                        _ => Ok(Resp { status: 200, headers: vec![("x-rate-limit-rules".into(), "Ip".into()), ("x-rate-limit-ip".into(), "2:1:10,20:12:300".into()), ("x-rate-limit-ip-state".into(), "2:1:0,4:12:0".into())], body: fetch_json(&ids) }),
+                    }
+                })
+                .collect()
+        }
+    }
+
+    // 1. Короткий fetch-wait (<= 4 с):
+    //    1a) Последовательный холодный старт на окне 2:1 ставит 2 хита в разные моменты -> после сна wait()
+    //        освобождается 1 слот, can_fit(2) == false -> безопасный последовательный фолбэк без 429.
+    let h = EdgeHttp { log: RefCell::new(vec![]), many_calls: RefCell::new(0), short_gets: RefCell::new(0), mode: RefCell::new("short_win") };
+    let mut c = Client::default();
+    let f1 = c.search(&h, "S1", &pl, &it, &shop).unwrap();
+    assert_eq!(f1.list.len(), 20);
+    let t0 = Instant::now();
+    let f2 = c.search(&h, "S2", &pl, &it, &shop).unwrap();
+    assert_eq!(f2.list.len(), 20);
+    assert!(t0.elapsed() >= Duration::from_millis(900));
+    //    1b) После полного освобождения окна 2:1 (два параллельных хита из send_many с одной меткой времени)
+    //        следующий поиск пережидает короткий wait <= 4 с и снова уходит в send_many параллельно!
+    std::thread::sleep(Duration::from_millis(2100));
+    let f2a = c.search(&h, "S2a", &pl, &it, &shop).unwrap();
+    assert_eq!(f2a.list.len(), 20);
+    let many_after_2a = *h.many_calls.borrow();
+    assert_eq!(many_after_2a, 1);
+    let t1 = Instant::now();
+    let f2b = c.search(&h, "S2b", &pl, &it, &shop).unwrap();
+    assert_eq!(f2b.list.len(), 20);
+    assert!(t1.elapsed() >= Duration::from_millis(900));
+    assert_eq!(*h.many_calls.borrow(), 2);
+
+    // 2. Истёкший until прямо перед повтором r1 (r1 = 503 во время send_many, until истёк) -> 0 повторов SEND GET
+    c.reset_limits();
+    *h.mode.borrow_mut() = "warm";
+    let _ = c.search(&h, "S3", &pl, &it, &shop).unwrap();
+    h.log.borrow_mut().clear();
+    *h.mode.borrow_mut() = "slow_r1_503";
+    c.until = Some(Instant::now() + Duration::from_millis(100));
+    let err = c.search(&h, "S4", &pl, &it, &shop);
+    assert!(err.is_err());
+    assert_eq!(h.log.borrow().iter().filter(|l| l.starts_with("SEND GET")).count(), 0);
+
+    // 3. fetch_warn сохраняет более серьёзное предупреждение (r1 = 429 не затирается мягким r2 = 200 с остатком <= 2)
+    c.until = None;
+    c.fetch_warn = None;
+    *h.mode.borrow_mut() = "r1_429_r2_low";
+    let err = c.search(&h, "S5", &pl, &it, &shop);
+    assert!(err.is_err());
+    assert!(c.fetch_warn.as_deref().is_some_and(|w| w.starts_with("status=429")), "got {:?}", c.fetch_warn);
+}
+
+
+

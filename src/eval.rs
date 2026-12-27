@@ -35,8 +35,33 @@ pub enum Sect {
     Suffix,
     /// Свойства, у которых не известно, префикс это или суффикс (уникальные, обычное Ctrl+C).
     Other,
+    /// Свободные слоты префиксов и суффиксов.
+    Slots,
     Total,
     State,
+}
+
+/// Занятые и максимально допустимые слоты префиксов и суффиксов.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffixSlots {
+    pub used_p: u8,
+    pub max_p: u8,
+    pub used_s: u8,
+    pub max_s: u8,
+}
+
+impl AffixSlots {
+    pub fn open_total(&self) -> u8 {
+        self.max_p.saturating_add(self.max_s).saturating_sub(self.used_p.saturating_add(self.used_s))
+    }
+    #[cfg(test)]
+    pub fn open_p(&self) -> u8 {
+        self.max_p.saturating_sub(self.used_p).min(self.open_total())
+    }
+    #[cfg(test)]
+    pub fn open_s(&self) -> u8 {
+        self.max_s.saturating_sub(self.used_s).min(self.open_total())
+    }
 }
 
 /// Разброс, с которым свойство уникальной вещи выпадает: «56(50-70)%».
@@ -56,6 +81,8 @@ pub struct Row {
     pub kind: Kind,
     pub tier: Option<(u32, u32)>,
     pub suffix: Option<bool>,
+    /// Идентификатор `{ ... }`-аффикса (0 — без группировки): одинаковый у строк одного гибрида.
+    pub mod_id: u16,
     pub value: Option<f32>,
     /// Важность 0..100, на экране показана как 0–10. Отрицательная — оценки нет.
     pub score: f32,
@@ -89,7 +116,7 @@ pub const LUCKY: f32 = 0.75;
 
 impl Row {
     fn new(sect: Sect, text: String, target: Target) -> Row {
-        Row { sect, text, val: String::new(), target, kind: Kind::Explicit, tier: None, suffix: None, value: None, score: -1.0, lift: None, on: false, min: None, max: None, upper: false, roll: None, random: false, own: false, fixed: false, shaken: false, decimal: false, merged: false, hidden: false }
+        Row { sect, text, val: String::new(), target, kind: Kind::Explicit, tier: None, suffix: None, mod_id: 0, value: None, score: -1.0, lift: None, on: false, min: None, max: None, upper: false, roll: None, random: false, own: false, fixed: false, shaken: false, decimal: false, merged: false, hidden: false }
     }
 
     /// Сумма по всей вещи: сопротивления или характеристики.
@@ -180,6 +207,7 @@ pub enum Preset {
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub rows: Vec<Row>,
+    pub slots: Option<AffixSlots>,
     pub preset: Preset,
     pub category: Option<&'static str>,
     pub type_en: Option<String>,
@@ -477,6 +505,8 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     let (mut res_sum, mut attr_sum) = (0.0, 0.0);
     // оценка итогов, в которых сидят аффиксы: «Шанс блока» важен настолько, насколько важен его аффикс
     let mut lent: Vec<(&str, f32)> = vec![];
+    // дополнительные T1–T2 аффиксы, слившиеся в уже существующую строку (например, Merciless + Dictator's)
+    let (mut extra_top, mut extra_merged_top) = ((0u8, 0u8), (0u8, 0u8));
     for l in &it.lines {
         let sect = match (l.kind, l.suffix) {
             (Kind::Rune, _) => Sect::Rune,
@@ -487,7 +517,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             _ => Sect::Other,
         };
         let mut r = Row::new(sect, tidy(&l.text), Target::Unknown);
-        (r.kind, r.suffix, r.tier) = (l.kind, l.suffix, l.tier.map(|t| (t, 0)));
+        (r.kind, r.suffix, r.tier, r.mod_id) = (l.kind, l.suffix, l.tier.map(|t| (t, 0)), l.mod_id);
         let Some(f) = &l.found else {
             r.hidden = true;
             rows.push(r);
@@ -526,6 +556,16 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
                     old.value = Some(a + b);
                     old.text = sum_text(&old.text, a, a + b);
                     old.score = (old.score + 6.0).min(100.0);
+                    if !unique && l.tier.is_some_and(|t| t <= 2) {
+                        let target = if old.score >= 58.0 { Some(&mut extra_top) } else if old.merged { Some(&mut extra_merged_top) } else { None };
+                        if let Some(cnt) = target {
+                            match l.suffix {
+                                Some(false) => cnt.0 = cnt.0.saturating_add(1),
+                                Some(true) => cnt.1 = cnt.1.saturating_add(1),
+                                None => {}
+                            }
+                        }
+                    }
                     if unique {
                         // разброс складывается вместе с числами; у строки без разброса он нулевой
                         let (lo, hi) = old.roll.map_or((a, a), |r| (r.lo, r.hi));
@@ -645,6 +685,16 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
         r.value = Some(crafted as f32);
         rows.push(r);
     }
+    let slots = affix_slots(pack, it);
+    if let Some(sl) = slots {
+        let open = sl.open_total();
+        if open > 0 {
+            let mut r = Row::new(Sect::Slots, t("Свободные аффиксы", "Open affixes"), Target::Stat(vec!["pseudo.pseudo_number_of_empty_affix_mods".into()]));
+            r.value = Some(open as f32);
+            r.min = Some(open as f32);
+            rows.push(r);
+        }
+    }
     if gear || it.is_gem || unique {
         rows.push(Row::new(Sect::State, if it.corrupted { t("Осквернён", "Corrupted") } else { t("Можно изменить", "Modifiable") }, Target::Corrupted));
     }
@@ -653,12 +703,46 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     if unique && it.corrupted {
         rows.iter_mut().for_each(|r| r.shaken = r.own);
     }
-    let mut p = Plan { rows, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
+    let mut p = Plan { rows, slots, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
-    p.pick(it);
+    p.pick(it, extra_top, extra_merged_top);
     // у уникальных и путевых камней пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
     p.range(if unique || it.category == "Map" { Preset::Exact } else { Preset::Quick });
     p
+}
+
+/// Расклад занятых и свободных слотов для изменяемого волшебного или редкого предмета.
+fn affix_slots(pack: &Pack, it: &Item) -> Option<AffixSlots> {
+    if !it.detailed || it.corrupted || it.mirrored || it.sanctified || it.unidentified {
+        return None;
+    }
+    let (used_p, used_s) = (it.prefixes?, it.suffixes?);
+    trade_category(&it.category)?;
+    if by_type(&it.category) {
+        return None;
+    }
+    let (mut max_p, mut max_s) = match it.rarity {
+        Rarity::Magic => (1i32, 1i32),
+        Rarity::Rare if matches!(it.category.as_str(), "Jewel" | "TowerAugment" | "Relic") => (2i32, 2i32),
+        Rarity::Rare => (3i32, 3i32),
+        _ => return None,
+    };
+    for l in &it.lines {
+        let Some(f) = &l.found else { continue };
+        let Some(v) = f.value else { continue };
+        let ids = pack.stat_at(f.off).ids;
+        if ids.split(' ').any(|id| id.ends_with(".stat_3182714256")) {
+            max_p += v.round() as i32;
+        } else if ids.split(' ').any(|id| id.ends_with(".stat_718638445")) {
+            max_s += v.round() as i32;
+        }
+    }
+    Some(AffixSlots {
+        used_p,
+        max_p: max_p.clamp(0, u8::MAX as i32) as u8,
+        used_s,
+        max_s: max_s.clamp(0, u8::MAX as i32) as u8,
+    })
 }
 
 /// Дешёвые расходники ищем просто по типу, аффиксы почти не влияют на цену.
@@ -687,7 +771,7 @@ pub fn num(v: f32) -> String {
 
 impl Plan {
     /// Выбрать строки, по которым искать: самое ценное.
-    fn pick(&mut self, it: &Item) {
+    fn pick(&mut self, it: &Item, extra_top: (u8, u8), extra_merged_top: (u8, u8)) {
         let plain = matches!(it.rarity, Rarity::Normal | Rarity::Magic);
         let unique = it.rarity == Rarity::Unique;
         // вещи, у которых база сама по себе определяет, что это такое
@@ -735,8 +819,60 @@ impl Plan {
                 Target::Num(_, "map_tier") => it.base_en.is_empty(),
                 Target::Num("map_filters", _) => true, // и шанс выпадения: Overwolf его тоже отмечает (PoE Overlay II 1.47.0)
                 Target::Num(..) => best.contains(&i),
+                Target::Stat(_) if r.sect == Sect::Slots => false,
                 Target::Stat(_) => best.contains(&i),
             };
+        }
+        self.pick_slots(it, extra_top, extra_merged_top);
+    }
+
+    /// Умный автовыбор свободных аффиксов: только на реальных крафтовых базах и высокотировых полуготовых вещах.
+    fn pick_slots(&mut self, it: &Item, extra_top: (u8, u8), extra_merged_top: (u8, u8)) {
+        let Some(sl) = self.slots else { return };
+        if sl.open_total() == 0 || matches!(it.category.as_str(), "TowerAugment" | "Relic") {
+            return;
+        }
+        if it.category != "Jewel" && it.ilvl < 75 {
+            return;
+        }
+        let magic = it.rarity == Rarity::Magic;
+        let prop_floor = if magic { 55.0 } else { 60.0 };
+        let strong_prop = self.rows.iter().any(|r| {
+            r.on && r.score >= prop_floor
+                && (matches!(r.target, Target::Num("equipment_filters", "dps" | "pdps" | "edps" | "ar" | "ev" | "es" | "block" | "spirit")) || r.is_sum())
+        });
+        let mut top_mods = extra_top.0.saturating_add(extra_top.1);
+        if strong_prop {
+            top_mods = top_mods.saturating_add(extra_merged_top.0).saturating_add(extra_merged_top.1);
+        }
+        let mut good_fracture = false;
+        let mut active_picked = 0usize;
+        for r in &self.rows {
+            if r.on && r.sect != Sect::Slots && matches!(r.target, Target::Stat(_) | Target::Num(..)) {
+                active_picked += 1;
+            }
+            if !r.kind.is_affix() || r.sect == Sect::Slots || r.target == Target::Unknown {
+                continue;
+            }
+            let direct_top = r.score >= 58.0 && r.tier.is_none_or(|(t, _)| t <= 2);
+            let merged_top = r.merged && strong_prop && r.tier.is_some_and(|(t, _)| t <= 2);
+            let is_top = direct_top || merged_top;
+            if is_top {
+                top_mods = top_mods.saturating_add(1);
+            }
+            if r.kind == Kind::Fractured && (is_top || (r.tier.is_some_and(|(t, _)| t == 1) && (r.score >= 45.0 || r.merged))) {
+                good_fracture = true;
+            }
+        }
+        let auto = if magic {
+            sl.used_p.saturating_add(sl.used_s) == 1 && top_mods >= 1 && active_picked >= 1
+        } else {
+            (top_mods >= 2 || good_fracture) && active_picked >= 1
+        };
+        for r in &mut self.rows {
+            if r.sect == Sect::Slots {
+                r.on = auto;
+            }
         }
     }
 
@@ -751,11 +887,23 @@ impl Plan {
         };
         for r in &mut self.rows {
             match r.target {
-                // эти числа без запаса: гнёзда, уровни и качество либо есть, либо нет
+                // эти числа без запаса: гнёзда, уровни, качество и свободные слоты либо есть, либо нет
                 Target::Num(_, "ilvl" | "rune_sockets" | "gem_sockets" | "gem_level" | "quality" | "lvl" | "map_tier") => {}
+                _ if r.sect == Sect::Slots => {}
                 // у уникальной вещи умение своё, а уровень у экземпляров разный: он расширяется, как другие числа
                 _ if r.sect == Sect::Skill && !r.own => r.bound(0.0),
                 _ => r.bound(slack),
+            }
+        }
+    }
+
+    /// Удерживает `min` свободных слотов строго в пределах `1..=open` после восстановления выбора.
+    fn clamp_slots(&mut self) {
+        for r in &mut self.rows {
+            if r.sect == Sect::Slots {
+                let hi = r.value.unwrap_or(1.0).max(1.0);
+                r.min = Some(r.min.unwrap_or(hi).clamp(1.0, hi).round());
+                r.max = None;
             }
         }
     }
@@ -767,6 +915,7 @@ impl Plan {
     pub fn mark(&mut self, on: &[bool]) {
         if on.len() == self.rows.len() {
             self.rows.iter_mut().zip(on).for_each(|(r, on)| r.on = *on);
+            self.clamp_slots();
         }
     }
 
@@ -779,6 +928,7 @@ impl Plan {
             (r.on, r.min, r.max) = (o.on, o.min, o.max);
         }
         (self.preset, self.chosen, self.similar) = (old.preset, old.chosen, old.similar);
+        self.clamp_slots();
     }
 
     /// Искать ровно по отмеченному и мягче самим не делать.
@@ -799,14 +949,20 @@ impl Plan {
         self.name_en.is_some() || self.type_en.is_some() || (self.category.is_some() && self.active() > 0)
     }
 
-    /// Сколько ступеней мягкости разрешено этому поиску.
-    pub fn levels(&self) -> u8 {
-        if self.strict() { 1 } else { 3 }
+    /// Включён ли хотя бы один фильтр по свободным слотам аффиксов.
+    pub fn has_open_slots(&self) -> bool {
+        self.rows.iter().any(|r| r.on && r.sect == Sect::Slots)
     }
 
-    /// `level` — насколько мягко искать: 0 — всё как отмечено; 1 — можно без одного стата и без гнёзд, УВС и защита от 85%;
-    /// У уникальной вещи 1 — хотя бы половина её неслабых чисел, границы шире на четверть разброса.
-    /// 2 — только два главных стата, УВС и защита от 70%, а уникальная вещь — просто по имени, без значений.
+    /// Сколько ступеней мягкости разрешено этому поиску.
+    pub fn levels(&self) -> u8 {
+        if self.strict() { 1 } else if self.has_open_slots() { 4 } else { 3 }
+    }
+
+    /// `level` — насколько мягко искать: 0 — всё как отмечено; если включён свободный слот, 1 сначала снимает только его,
+    /// сохраняя все реальные статы в `and`; далее — можно без одного стата и без гнёзд, УВС и защита от 85%;
+    /// у уникальной вещи 1 — хотя бы половина её неслабых чисел, границы шире на четверть разброса;
+    /// последний шаг — только два главных стата, УВС и защита от 70%, а уникальная вещь — просто по имени, без значений.
     pub fn query(&self, it: &Item, shop: &Shop, level: u8) -> Value {
         let mut filters: Vec<Value> = vec![];
         // Стат, у которого несколько ID (одинаковый текст у местного и общего). Каждому своя группа «хотя бы один»,
@@ -820,13 +976,19 @@ impl Plan {
             f.entry(g).or_insert_with(|| json!({"filters": {}}))["filters"][k] = v;
         };
         let unique = it.rarity == Rarity::Unique;
+        let slot_step = self.has_open_slots();
+        let keep_slots = level == 0;
+        let eff_level = if slot_step { level.saturating_sub(1) } else { level };
         let mut rows: Vec<&Row> = self.rows.iter().filter(|r| r.on).collect();
-        if level == 2 {
+        if eff_level == 2 {
             rows.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
         for r in rows {
+            if r.sect == Sect::Slots && !keep_slots {
+                continue;
+            }
             let mut range = Map::new();
-            let (min, max) = if unique && level == 1 && matches!(r.target, Target::Stat(_)) {
+            let (min, max) = if unique && eff_level == 1 && matches!(r.target, Target::Stat(_)) {
                 let Some(b) = r.softer() else { continue };
                 b
             } else {
@@ -838,11 +1000,11 @@ impl Plan {
                 }
             }
             match &r.target {
-                Target::Num(..) if level > 0 && r.sect == Sect::Sockets && !it.is_gem => {}
-                Target::Num(g, k) if level > 0 && r.sect == Sect::Props && !it.is_gem => {
+                Target::Num(..) if eff_level > 0 && r.sect == Sect::Sockets && !it.is_gem => {}
+                Target::Num(g, k) if eff_level > 0 && r.sect == Sect::Props && !it.is_gem => {
                     // УВС и защиту не выбрасываем совсем: иначе к мечу на 700 подмешиваются мечи на 200
                     if let Some(v) = r.min {
-                        put(g, k, json!({"min": number(round_min(v * if level == 1 { 0.85 } else { 0.7 }, r.decimal))}));
+                        put(g, k, json!({"min": number(round_min(v * if eff_level == 1 { 0.85 } else { 0.7 }, r.decimal))}));
                     }
                 }
                 Target::Num(g, k) => {
@@ -850,13 +1012,13 @@ impl Plan {
                         put(g, k, Value::Object(range))
                     }
                 }
-                Target::Stat(_) if level == 2 && unique => {}
-                Target::Stat(_) if level == 2 && filters.len() + pairs >= 2 => {}
+                Target::Stat(_) if eff_level == 2 && unique => {}
+                Target::Stat(_) if eff_level == 2 && filters.len() + pairs >= 2 => {}
                 Target::Stat(ids) if ids.len() == 1 => filters.push(json!({"id": ids[0], "value": range})),
                 Target::Stat(ids) => {
                     pairs += 1;
                     let f = ids.iter().map(|i| json!({"id": i, "value": range}));
-                    if many || level == 1 {
+                    if many || eff_level == 1 {
                         either.extend(f);
                     } else {
                         groups.push(json!({"type": "count", "value": {"min": 1}, "filters": f.collect::<Vec<_>>()}));
@@ -866,7 +1028,7 @@ impl Plan {
             }
         }
         let all = filters.len() + pairs;
-        let stats = if level == 1 && all >= 2 {
+        let stats = if eff_level == 1 && all >= 2 {
             filters.append(&mut either);
             // у уникальной вещи отмечены все числа, и все сразу повторяются редко: хватит половины
             let need = if unique { all - all / 2 } else { all - 1 };
