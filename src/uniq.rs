@@ -696,7 +696,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         push_chip(&format!("Мало лотов ({total})"), &format!("Few lots ({total})"));
     }
     if !clean {
-        trust = if high > low * 3.0 { 1 } else { trust.min(2) };
+        trust = if high > low * 3.0 || high >= exp_thresh { 1 } else { trust.min(2) };
     }
     if snap_div > 0.0 && live_div > 0.0 {
         if !scale_ok {

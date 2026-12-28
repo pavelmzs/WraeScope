@@ -1148,7 +1148,7 @@ impl Panel {
                 let conf = format!("      {} ", t("Надёжность:", "Confidence:"));
                 let row = Rect::new(r.x, r.y + 56.0, r.w, 16.0);
                 if e.ceiling {
-                    flow(c, row, &[Bit::Text(t("Ориентир по T14", "T14 floor reference"), F_SMALL, DIM), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                    flow(c, row, &[Bit::Text(t("Ориентир по полу", "Floor reference"), F_SMALL, DIM), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
                 } else {
                     let ((lo, lu), (hi, hu)) = (pretty(e.low, e.divine), pretty(e.high, e.divine));
                     let range_lbl = format!("{} ", t("Диапазон:", "Range:"));

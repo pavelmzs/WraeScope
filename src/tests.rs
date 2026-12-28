@@ -4756,7 +4756,8 @@ fn golden_map_p2map2(when: u64) -> String {
     format!(
         "P2MAP2\n\
 M\tL\t{when}\t300\n\
-F\tL\t30,15,25,15,90\t1.6\n\
+F\tL\t50,30,45,25,115\t1.2\n\
+G\tL\t20,14,20,14,95\t1,0.45,1.05,1.15,0.3\t1.2\t0.55\n\
 A\tL\t14\trare\t1\t0\t{when}\t1\t0.9\t1.2\t15\t500\n\
 A\tL\t15\tnormal\t1\t0\t{when}\t17\t15.9\t17.6\t10\t844\n\
 A\tL\t15\tmagic\t1\t0\t{when}\t8\t6.9\t8\t10\t9526\n\
@@ -4815,8 +4816,10 @@ A\tBAD\t15\trare\t1\t0\t{}\tNaN\t1\t2\t10\t100\n",
     let st = crate::maps::Store::load(&raw);
     assert_eq!(st.len(), 2);
     assert_eq!(st.get("L").unwrap().anchors.len(), 9);
-    assert_eq!(st.get("L").unwrap().floor_caps, [30.0, 15.0, 25.0, 15.0, 90.0]);
-    assert!((st.get("L").unwrap().load_cap - 1.6).abs() < 1e-4);
+    assert_eq!(st.get("L").unwrap().floor_caps, [50.0, 30.0, 45.0, 25.0, 115.0]);
+    assert_eq!(st.get("L").unwrap().floor_base, [20.0, 14.0, 20.0, 14.0, 95.0]);
+    assert!((st.get("L").unwrap().load_cap - 1.2).abs() < 1e-4);
+    assert!((st.get("L").unwrap().load_cap_t16 - 0.55).abs() < 1e-4);
     assert!(st.get("BAD").is_none());
 
     let saved = st.save();
@@ -4839,31 +4842,48 @@ fn maps_honest_hybrid_floors_and_live_fallback() {
     let user_map = fake_map_item(&pack, 15, Rarity::Rare, false, true, [42.0, 6.0, 66.0, 13.0, 125.0]);
     assert!(crate::maps::estimate_map(&st, "L", &user_map, 360.0, now).is_none());
 
-    // Двойной предельный пол (30 + 90 -> load = 2.0 > 1.6) -> None
-    let dbl = fake_map_item(&pack, 15, Rarity::Rare, false, false, [30.0, 0.0, 0.0, 0.0, 90.0]);
-    assert!(crate::maps::estimate_map(&st, "L", &dbl, 300.0, now).is_none());
+    // Синергичные дорогие комбинации -> строго None (живой поиск!)
+    for juiced in [
+        [60.0, 0.0, 0.0, 0.0, 90.0],     // iir > 50
+        [0.0, 35.0, 0.0, 0.0, 90.0],     // pack > 30
+        [0.0, 0.0, 50.0, 0.0, 90.0],     // rare > 45
+        [0.0, 0.0, 0.0, 30.0, 90.0],     // eff > 25
+        [0.0, 0.0, 0.0, 0.0, 125.0],     // bonus > 115
+        [45.0, 0.0, 40.0, 0.0, 100.0],   // iir+rare (17-30 ex)
+        [40.0, 0.0, 0.0, 20.0, 80.0],    // iir+eff (17 ex)
+        [0.0, 0.0, 35.0, 20.0, 80.0],    // rare+eff (31 ex)
+        [45.0, 25.0, 35.0, 0.0, 100.0],  // 3-stat 2 div
+    ] {
+        assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, false, juiced), 300.0, now).is_none(), "{juiced:?}");
+    }
 
     // Все статы 0 на опознанной редкой (защита от сбоя парсинга) -> None
     let zero = fake_map_item(&pack, 15, Rarity::Rare, false, false, [0.0; 5]);
     assert!(crate::maps::estimate_map(&st, "L", &zero, 300.0, now).is_none());
 
-    // Слабый пол T15 clean vs corrupted -> точные раздельные якоря
-    let e_cln = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, false, [20.0, 0.0, 0.0, 0.0, 40.0]), 300.0, now).unwrap();
+    // Реальные мусорные 6-модовые T15 (1–5 ex) -> мгновенная оценка пола!
+    let user_1ex = fake_map_item(&pack, 15, Rarity::Rare, false, false, [37.0, 16.0, 18.0, 0.0, 100.0]);
+    let e_cln = crate::maps::estimate_map(&st, "L", &user_1ex, 300.0, now).unwrap();
     assert!((e_cln.ex - 5.0).abs() < 1e-3 && e_cln.trust == 3 && !e_cln.ceiling);
-    let e_cor = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, true, [20.0, 0.0, 0.0, 0.0, 40.0]), 300.0, now).unwrap();
+    let e_cor = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, true, [28.0, 9.0, 18.0, 13.0, 70.0]), 300.0, now).unwrap();
     assert!((e_cor.ex - 4.0).abs() < 1e-3 && e_cor.trust == 3);
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, false, [41.0, 15.0, 0.0, 13.0, 100.0]), 300.0, now).is_some());
 
-    // T16: corrupted=true оценивается, corrupted=false -> None
-    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, false, true, [10.0, 0.0, 0.0, 0.0, 30.0]), 300.0, now).is_some());
+    // T16: corrupted=true оценивается только для слабого пола (load <= 0.55), хорошая T16 -> None, corrupted=false -> None
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, false, true, [28.0, 9.0, 18.0, 13.0, 70.0]), 300.0, now).is_some());
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, false, true, [38.0, 15.0, 28.0, 13.0, 100.0]), 300.0, now).is_none());
     assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, false, false, [10.0, 0.0, 0.0, 0.0, 30.0]), 300.0, now).is_none());
-    // T14: corrupted=false оценивается, corrupted=true -> None
+    // T14: clean оценивается, corrupted rare / magic / normal -> ceiling ≤ T14
     assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 14, Rarity::Rare, false, false, [10.0, 0.0, 0.0, 0.0, 0.0]), 300.0, now).is_some());
-    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 14, Rarity::Rare, false, true, [10.0, 0.0, 0.0, 0.0, 0.0]), 300.0, now).is_none());
+    let e14_cor = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 14, Rarity::Rare, false, true, [28.0, 9.0, 18.0, 13.0, 70.0]), 300.0, now).unwrap();
+    assert!(e14_cor.ceiling && (e14_cor.ex - 1.0).abs() < 1e-3);
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 14, Rarity::Magic, false, false, [0.0; 5]), 300.0, now).unwrap().ceiling);
 
-    // T1..T13: чистая -> ceiling (trust = 2); осквернённая / устаревшая / Delirious -> None
+    // T1..T13: и чистая, и осквернённая (без Delirious/Abyss/mirrored) -> ceiling (trust = 2); устаревшая -> None
     let e10 = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, false, [0.0; 5]), 300.0, now).unwrap();
     assert!(e10.ceiling && e10.trust == 2 && (e10.ex - 1.0).abs() < 1e-3);
-    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, true, [0.0; 5]), 300.0, now).is_none());
+    let e10_cor = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, true, [0.0; 5]), 300.0, now).unwrap();
+    assert!(e10_cor.ceiling && e10_cor.trust == 2);
     let st_old = crate::maps::Store::load(&golden_map_p2map2(now - 20 * 3600));
     assert!(crate::maps::estimate_map(&st_old, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, false, [0.0; 5]), 300.0, now).is_none());
 
@@ -4880,9 +4900,10 @@ fn maps_honest_hybrid_floors_and_live_fallback() {
         assert!(crate::maps::estimate_map(&st, "L", &sanc, 300.0, now).is_none());
     }
 
-    // Normal / Magic clean T15 -> Some, corrupted -> None
-    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Normal, false, false, [0.0; 5]), 300.0, now).is_some());
-    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Magic, false, true, [0.0; 5]), 300.0, now).is_none());
+    // Normal / Magic clean T15 -> собственные якоря; corrupted T15 Magic -> ceiling ≤ T15 rare cor
+    assert!((crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Normal, false, false, [0.0; 5]), 300.0, now).unwrap().ex - 17.0).abs() < 1e-3);
+    let e15m_cor = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Magic, false, true, [0.0; 5]), 300.0, now).unwrap();
+    assert!(e15m_cor.ceiling && (e15m_cor.ex - 4.0).abs() < 1e-3);
 
     // Unidentified T15 clean vs corrupted, T16 corrupted vs clean
     assert!((crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, true, false, [0.0; 5]), 300.0, now).unwrap().ex - 2.0).abs() < 1e-3);

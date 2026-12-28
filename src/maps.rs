@@ -19,8 +19,11 @@ pub const EXPIRE: u64 = 36 * 3600;
 const HOUR: u64 = 3600;
 const FEW: u32 = 5;
 
-const DEFAULT_FLOOR_CAPS: [f32; 5] = [30.0, 15.0, 25.0, 15.0, 90.0];
-const DEFAULT_LOAD_CAP: f32 = 1.6;
+const DEFAULT_FLOOR_CAPS: [f32; 5] = [50.0, 30.0, 45.0, 25.0, 115.0];
+const DEFAULT_FLOOR_BASE: [f32; 5] = [20.0, 14.0, 20.0, 14.0, 95.0];
+const DEFAULT_FLOOR_WEIGHTS: [f32; 5] = [1.0, 0.45, 1.05, 1.15, 0.30];
+const DEFAULT_LOAD_CAP: f32 = 1.20;
+const DEFAULT_LOAD_CAP_T16: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapRarity {
@@ -77,7 +80,10 @@ pub struct Snapshot {
     pub when: u64,
     pub divine_ex: f32,
     pub floor_caps: [f32; 5],
+    pub floor_base: [f32; 5],
+    pub floor_weights: [f32; 5],
     pub load_cap: f32,
+    pub load_cap_t16: f32,
     pub anchors: Vec<Anchor>,
 }
 
@@ -88,7 +94,10 @@ impl Snapshot {
             when,
             divine_ex,
             floor_caps: DEFAULT_FLOOR_CAPS,
+            floor_base: DEFAULT_FLOOR_BASE,
+            floor_weights: DEFAULT_FLOOR_WEIGHTS,
             load_cap: DEFAULT_LOAD_CAP,
+            load_cap_t16: DEFAULT_LOAD_CAP_T16,
             anchors: vec![],
         }
     }
@@ -158,6 +167,19 @@ impl Store {
                     st.leagues[i].floor_caps.copy_from_slice(&vals);
                     st.leagues[i].load_cap = lc;
                 }
+                ["G", lg, base, weights, lc15, lc16] if !lg.is_empty() => {
+                    let bvals: Vec<f32> = base.split(',').filter_map(finite).collect();
+                    let wvals: Vec<f32> = weights.split(',').filter_map(finite).collect();
+                    let (Some(c15), Some(c16)) = (finite(lc15).filter(|v| *v > 0.0), finite(lc16).filter(|v| *v > 0.0)) else { continue };
+                    if bvals.len() != 5 || wvals.len() != 5 || bvals.iter().any(|v| *v < 0.0) || wvals.iter().any(|v| *v < 0.0) {
+                        continue;
+                    }
+                    let i = get_or(&mut st, lg);
+                    st.leagues[i].floor_base.copy_from_slice(&bvals);
+                    st.leagues[i].floor_weights.copy_from_slice(&wvals);
+                    st.leagues[i].load_cap = c15;
+                    st.leagues[i].load_cap_t16 = c16;
+                }
                 ["A", lg, tier, rar, id, cor, when, ex, lo, hi, sellers, total] if !lg.is_empty() => {
                     let (Some(tier), Some(rarity), Some(id), Some(cor), Some(when)) = (
                         tier.parse::<u8>().ok().filter(|t| (1..=16).contains(t)),
@@ -202,7 +224,10 @@ impl Store {
             }
             let _ = writeln!(o, "M\t{}\t{}\t{}", s.league, s.when, fmt_num(s.divine_ex, 3));
             let caps: Vec<String> = s.floor_caps.iter().map(|v| fmt_num(*v, 2)).collect();
+            let base: Vec<String> = s.floor_base.iter().map(|v| fmt_num(*v, 2)).collect();
+            let weights: Vec<String> = s.floor_weights.iter().map(|v| fmt_num(*v, 2)).collect();
             let _ = writeln!(o, "F\t{}\t{}\t{}", s.league, caps.join(","), fmt_num(s.load_cap, 2));
+            let _ = writeln!(o, "G\t{}\t{}\t{}\t{}\t{}", s.league, base.join(","), weights.join(","), fmt_num(s.load_cap, 2), fmt_num(s.load_cap_t16, 2));
             for a in &s.anchors {
                 let _ = writeln!(
                     o,
@@ -340,31 +365,40 @@ pub fn estimate_map(store: &Store, league: &str, it: &Item, live_divine: f32, no
         })
     };
 
-    // T1..T13: только чистые неосквернённые карты — ориентир по полу чистой T14 Rare.
+    // T1..T13 (чистые и осквернённые, без Enchant/Desecrated/mirrored/sanctified) -> ориентир по полу чистой T14 Rare.
     if tier <= 13 {
-        if it.corrupted {
-            return None;
-        }
         return finish(find(14, MapRarity::Rare, true, false)?, true);
     }
 
-    // Неопознанные T15 / T16 Rare (раздельно чистые и осквернённые).
+    // Неопознанные карты: T14 -> ≤ пол T14; T15 / T16 Rare -> раздельные якоря clean / corrupted.
     if it.unidentified {
+        if tier == 14 {
+            return finish(find(14, MapRarity::Rare, true, false)?, true);
+        }
         if rarity != MapRarity::Rare || !matches!(tier, 15 | 16) {
             return None;
         }
         return finish(find(tier, MapRarity::Rare, false, it.corrupted)?, false);
     }
 
-    // Чистые T15 Normal / Magic.
+    // Обычные и волшебные карты:
+    // - T14 -> ≤ пол T14;
+    // - чистые T15 Normal / Magic -> их собственные крафтовые якоря (15 ex / 6 ex);
+    // - осквернённые T15 Normal / Magic (крафтить уже нельзя) -> ≤ пол осквернённой T15 Rare.
     if matches!(rarity, MapRarity::Normal | MapRarity::Magic) {
-        if it.corrupted || tier != 15 {
+        if tier == 14 {
+            return finish(find(14, MapRarity::Rare, true, false)?, true);
+        }
+        if tier != 15 {
             return None;
+        }
+        if it.corrupted {
+            return finish(find(15, MapRarity::Rare, true, true)?, true);
         }
         return finish(find(15, rarity, true, false)?, false);
     }
 
-    // Опознанные T14 / T15 / T16 Rare — только если все 5 статов в жёстком коридоре пола.
+    // Опознанные T14 / T15 / T16 Rare — умный порог превышения над 1-модовым базовым фоном (`G` + `F`).
     if !matches!(tier, 14..=16) {
         return None;
     }
@@ -374,9 +408,19 @@ pub fn estimate_map(store: &Store, league: &str, it: &Item, live_divine: f32, no
     if (0..5).any(|k| it.map[k] > snap.floor_caps[k]) {
         return None;
     }
-    let load: f64 = (0..5).map(|k| it.map[k] as f64 / (snap.floor_caps[k] as f64).max(1.0)).sum();
-    if load > snap.load_cap as f64 {
+    let excess: f64 = (0..5)
+        .map(|k| {
+            let num = (it.map[k] - snap.floor_base[k]).max(0.0) as f64;
+            let den = ((snap.floor_caps[k] - snap.floor_base[k]).max(1.0)) as f64;
+            snap.floor_weights[k] as f64 * (num / den)
+        })
+        .sum();
+    let cap_load = if tier == 16 { snap.load_cap_t16 } else { snap.load_cap } as f64;
+    if excess > cap_load {
         return None;
+    }
+    if tier == 14 && it.corrupted {
+        return finish(find(14, MapRarity::Rare, true, false)?, true);
     }
     finish(find(tier, MapRarity::Rare, true, it.corrupted)?, false)
 }
