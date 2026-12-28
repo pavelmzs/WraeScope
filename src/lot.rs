@@ -60,6 +60,7 @@ pub struct Lot {
     pub mirrored: bool,
     pub sanctified: bool,
     pub unidentified: bool,
+    pub desecrated: bool,
 }
 
 /// «[Physical|Physical] Damage» -> «Physical Damage»
@@ -195,6 +196,7 @@ impl Lot {
             mirrored: flag("mirrored") || flag("duplicated"),
             sanctified: flag("sanctified"),
             unidentified: i["identified"].as_bool() == Some(false),
+            desecrated: list(&i["desecratedMods"]).next().is_some(),
         }
     }
 

@@ -7,6 +7,7 @@ mod field;
 mod icons;
 mod league;
 mod lot;
+mod maps;
 mod meta;
 mod pack;
 mod parse;

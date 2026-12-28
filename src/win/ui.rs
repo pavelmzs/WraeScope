@@ -105,6 +105,8 @@ pub enum State {
     Done(Found, Option<Estimate>),
     /// Биржевой товар: цена за штуку в ex.
     Exchange(f32),
+    /// Мгновенная примерная оценка карты (путевого камня) по данным сайта `/api/maps`.
+    Approx(crate::maps::MapEstimate),
     Fail(String),
     /// Упёрлись в лимит trade2; сколько ждать, лежит в `Panel::limit`.
     Limit,
@@ -904,7 +906,7 @@ impl Panel {
             c.stroke(r, 8.0, 1.0, Color(BAD.0, 0.7));
         }
         self.price(c, r, market, ru);
-        if self.dirty && matches!(self.state, State::Done(..)) {
+        if self.dirty && matches!(self.state, State::Done(..) | State::Approx(..)) {
             self.outdated(c, r, ru);
         }
         y += r.h + 8.0;
@@ -948,6 +950,7 @@ impl Panel {
             State::Busy => t("Ищу…", "Searching…").into(),
             State::Fail(_) if !self.dirty => t("Повторить", "Retry").into(),
             State::Exchange(_) => t("Найти лоты", "Find listings").into(),
+            State::Approx(_) if !self.dirty => t("Найти лоты", "Find listings").into(),
             State::Done(..) if self.empty() && self.again.is_some() => t("Точно искать ещё раз?", "Search again?").into(),
             State::Done(..) if !self.dirty && self.limit.is_none() => t("Обновить", "Refresh").into(),
             _ => t("Искать", "Search").to_string(),
@@ -955,8 +958,13 @@ impl Panel {
         let w = (width - 20.0).min(300.0);
         let r = Rect::new(x0 + (width - w) / 2.0, y, w, 38.0);
         let hot = left == 0 && !busy && self.hit(r, Act::Refresh);
-        // золотая — поиск ждёт нажатия, серая — цена уже свежая
-        let need = left == 0 && !busy && (self.dirty || self.limit.is_some() || self.again.is_some() || !matches!(self.state, State::Done(..)));
+        // золотая — поиск ждёт нажатия, серая — цена уже свежая (и при trust >= 2 для Approx)
+        let need = left == 0
+            && !busy
+            && match self.state {
+                State::Approx(e) => self.dirty || self.limit.is_some() || e.trust <= 1,
+                _ => self.dirty || self.limit.is_some() || self.again.is_some() || !matches!(self.state, State::Done(..)),
+            };
         c.fill(r, 8.0, match (need, hot) {
             (true, hot) => Color(GOLD.0, if hot { 0.45 } else { 0.3 }),
             (_, true) => CARD_HOT,
@@ -1013,7 +1021,11 @@ impl Panel {
     fn outdated(&self, c: &mut Canvas, r: Rect, ru: bool) {
         c.fill(r, 8.0, Color(CARD.0, 0.62));
         c.fill(Rect { h: 23.0, ..r }, 8.0, CARD);
-        c.text(if ru { "Это цена по прежним условиям. Нажми «Искать»" } else { "This price is for the previous filters. Press Search" }, F_LABEL, Rect::new(r.x + 14.0, r.y + 5.0, r.w - 28.0, 16.0), Align::Center, false, GOLD);
+        let msg = match self.state {
+            State::Approx(_) => if ru { "Фильтры изменены — оценка по шапке. Нажми «Искать»" } else { "Filters changed — header estimate. Press Search" },
+            _ => if ru { "Это цена по прежним условиям. Нажми «Искать»" } else { "This price is for the previous filters. Press Search" },
+        };
+        c.text(msg, F_LABEL, Rect::new(r.x + 14.0, r.y + 5.0, r.w - 28.0, 16.0), Align::Center, false, GOLD);
     }
 
     fn price(&mut self, c: &mut Canvas, r: Rect, m: &Market, ru: bool) {
@@ -1062,7 +1074,7 @@ impl Panel {
                     line(c, 5.0, 16.0, t("Цена на бирже", "Exchange price"), F_LABEL, DIM);
                 }
                 let n = self.item.as_ref().map_or(1, |i| i.stack.max(1));
-                self.big(c, r, ex * n as f32, m, false);
+                self.big(c, r, ex * n as f32, m.divine, "");
                 let aged = m.old(self.now);
                 let when = format!("{} {}", if aged { t("старые данные от", "old data from") } else { t("данные за", "as of") }, clock(m.epoch, self.now));
                 let ink = if aged { BAD } else { DIM };
@@ -1073,6 +1085,59 @@ impl Panel {
                     flow(c, row, &[Bit::Text(&v, F_SMALL, DIM), Bit::Coin(u, 18.0), Bit::Text(&each, F_SMALL, DIM), Bit::Text(&when, F_SMALL, ink)]);
                 } else {
                     flow(c, row, &[Bit::Text(&when, F_SMALL, ink)]);
+                }
+            }
+            State::Approx(e) => {
+                let age = self.now.saturating_sub(e.when);
+                let aged = e.when > 0 && age >= 12 * 3600;
+                let head = if e.when > 0 {
+                    format!(
+                        "{}  ·  {} {}",
+                        t("Примерная цена", "Estimated price"),
+                        if aged { t("старые данные от", "old data from") } else { t("данные за", "as of") },
+                        clock(e.when, self.now)
+                    )
+                } else {
+                    t("Примерная цена", "Estimated price").to_string()
+                };
+                line(c, 5.0, 16.0, &head, F_LABEL, if aged { BAD } else { DIM });
+                let prefix = if e.lower_only {
+                    "≥ "
+                } else if e.ceiling {
+                    "≤ "
+                } else {
+                    "≈ "
+                };
+                self.big(c, r, e.ex, e.divine, prefix);
+                let (word, col) = match e.trust {
+                    3 => (t("высокая", "high"), GOOD),
+                    2 => (t("средняя", "medium"), GOLD),
+                    _ => (t("низкая", "low"), BAD),
+                };
+                let conf = format!("      {} ", t("Надёжность:", "Confidence:"));
+                let row = Rect::new(r.x, r.y + 56.0, r.w, 16.0);
+                if e.ceiling {
+                    flow(c, row, &[Bit::Text(t("Ориентир по T14", "T14 floor reference"), F_SMALL, DIM), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                } else if e.lower_only {
+                    let why = if e.has_extra {
+                        t("Есть зачарование — проверь лоты", "Has enchant — check listings")
+                    } else {
+                        t("Редкое сочетание — проверь лоты", "Rare combo — check listings")
+                    };
+                    flow(c, row, &[Bit::Text(why, F_SMALL, DIM), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                } else {
+                    let ((lo, lu), (hi, hu)) = (pretty(e.low, e.divine), pretty(e.high, e.divine));
+                    let range_lbl = format!("{} ", t("Диапазон:", "Range:"));
+                    let mut bits = vec![Bit::Text(&range_lbl, F_SMALL, DIM)];
+                    if (&lo, lu) != (&hi, hu) {
+                        bits.push(Bit::Text(&lo, F_SMALL, TEXT));
+                        if lu != hu {
+                            bits.push(Bit::Coin(lu, 18.0));
+                        }
+                        bits.push(Bit::Text(" – ", F_SMALL, DIM));
+                    }
+                    bits.extend([Bit::Text(&hi, F_SMALL, TEXT), Bit::Coin(hu, 18.0), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                    flow(c, row, &bits);
                 }
             }
             State::Done(f, None) => {
@@ -1128,7 +1193,7 @@ impl Panel {
                     bits.extend([Bit::Text(" – ", big, DIM), Bit::Text(&hi, big, TEXT), Bit::Coin(hu, 31.0)]);
                     flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &bits);
                 } else {
-                    self.big(c, r, e.ex, m, !e.few);
+                    self.big(c, r, e.ex, m.divine, if e.few { "" } else { "≈ " });
                 }
                 // «Диапазон: 9,8–75 [значок]   Надёжность: средняя» — надёжность и словом, и цветом
                 let ((lo, lu), (hi, hu)) = (pretty(e.low, m.divine), pretty(e.high, m.divine));
@@ -1156,9 +1221,9 @@ impl Panel {
         }
     }
 
-    fn big(&self, c: &mut Canvas, r: Rect, ex: f32, m: &Market, approx: bool) {
-        let (v, u) = pretty(ex, m.divine);
-        let s = if approx { format!("≈ {v}") } else { v };
+    fn big(&self, c: &mut Canvas, r: Rect, ex: f32, divine: f32, prefix: &str) {
+        let (v, u) = pretty(ex, divine);
+        let s = if prefix.is_empty() { v } else { format!("{prefix}{v}") };
         flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &[Bit::Text(&s, font(25.0, true), TEXT), Bit::Coin(u, 31.0)]);
         if u == "div" {
             let v = money(ex);
@@ -1182,6 +1247,7 @@ impl Panel {
         }
         let open_slots = self.plan.as_ref().is_some_and(Plan::has_open_slots);
         let how = match &self.state {
+            State::Approx(_) => t("Открыть поиск на сайте trade2", "Open search on trade2"),
             State::Done(f, _) if open_slots && f.relaxed == 1 => t("со свободным слотом мало, без него — на сайте", "few with open slot, without it — site"),
             State::Done(f, _) if f.relaxed == 1 || (open_slots && f.relaxed == 2) => t("точных мало, это похожие — на сайте", "few exact, similar shown — site"),
             State::Done(f, _) if f.relaxed == 2 && self.item.as_ref().is_some_and(|i| i.rarity == Rarity::Unique) => t("таких значений нет, цена только по имени — на сайте", "no such rolls, priced by name only — site"),

@@ -29,6 +29,10 @@ pub enum PriceJob {
     Uniques { site: String },
     /// Рассказать сайту, что игрок увидел (uniq::letter).
     Tell { site: String, letter: String },
+    /// Срез рынка путевых камней (карт), собранный сайтом (`/api/maps`).
+    Maps { site: String },
+    /// Рассказать сайту о чистом точном поиске редкой карты (`POST /api/maps`).
+    TellMap { site: String, letter: String },
 }
 
 pub enum TradeJob {
@@ -78,6 +82,8 @@ pub enum Reply {
     Waters(u32, Result<crate::waters::Report, String>, RECT),
     /// Цены уникальных вещей с сайта. None: сайт молчит или файла у него нет.
     Quotes(Option<crate::uniq::Quotes>),
+    /// Срез рынка карт с сайта. None: сайт молчит или файла у него нет.
+    Maps(Option<crate::maps::Store>),
     /// Ответ фонового потока копирования предмета по горячей клавише.
     Copied { seq: u32, text: Result<String, String>, book: bool, at: POINT, from_game: bool },
     Update(super::upgrade::News),
@@ -394,6 +400,26 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                 PriceJob::Uniques { site } => {
                     let r = http.get(&format!("{}/api/uniques", site.trim_end_matches('/')), 20);
                     post(target, Reply::Quotes(r.ok().filter(|r| r.status == 200).map(|r| crate::uniq::Quotes::load(&String::from_utf8_lossy(&r.body)))));
+                }
+                PriceJob::Maps { site } => {
+                    #[cfg(feature = "demo")]
+                    let s = {
+                        let _ = &site;
+                        None
+                    };
+                    #[cfg(not(feature = "demo"))]
+                    let s = http
+                        .get(&format!("{}/api/maps", site.trim_end_matches('/')), 20)
+                        .ok()
+                        .filter(|r| r.status == 200)
+                        .map(|r| crate::maps::Store::load(&String::from_utf8_lossy(&r.body)));
+                    post(target, Reply::Maps(s));
+                }
+                PriceJob::TellMap { site, letter } => {
+                    #[cfg(not(feature = "demo"))]
+                    drop(http.tell(&format!("{}/api/maps", site.trim_end_matches('/')), &letter));
+                    #[cfg(feature = "demo")]
+                    let _ = (&site, &letter);
                 }
             }
         }

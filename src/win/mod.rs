@@ -22,7 +22,7 @@ use crate::parse;
 use crate::price::Market;
 use crate::stay::{self, Area, Place};
 use crate::trade::{web_link, How, Trouble};
-use crate::{tags, uniq};
+use crate::{maps, tags, uniq};
 use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
@@ -107,6 +107,10 @@ struct App {
     quotes: uniq::Quotes,
     asked_quotes: u64,
     quotes_due: bool,
+    /// Срез рынка путевых камней (карт) с сайта `/api/maps`.
+    maps: maps::Store,
+    asked_maps: u64,
+    maps_due: bool,
     /// Что уже рассказали сайту: второй раз то же самое не шлём.
     told: std::collections::HashSet<String>,
     /// Награды ритуала на экране.
@@ -254,19 +258,29 @@ impl App {
             return;
         }
         // лоты прежней лиги убрать с экрана, её ответы больше не ждать
+        let was_approx = matches!(self.panel.state, State::Approx(_));
         self.panel.gen += 1;
         self.panel.old = None;
         self.panel.state = State::Idle;
-        // фильтры, которые игрок настроил сам, не трогаем
-        if !self.panel.plan.as_ref().is_some_and(|p| p.chosen) && self.panel.edit.is_none() {
+        // фильтры, которые игрок настроил сам (вкл. смену пресета/валюты), не трогаем
+        if !self.panel.plan.as_ref().is_some_and(|p| p.chosen) && self.panel.edit.is_none() && !self.panel.dirty {
             self.replan();
         }
-        self.reprice();
+        self.reprice(was_approx);
     }
 
-    /// Цена предмета на экране: с биржи, если это биржевой товар, иначе поиском.
-    fn reprice(&mut self) {
+    /// Цена предмета на экране: с биржи, если биржевой товар; по кэшу карт, если карта без правок; иначе поиском.
+    fn reprice(&mut self, was_approx: bool) {
         if self.exchange() {
+            return;
+        }
+        let custom_filters = self.panel.plan.as_ref().is_some_and(|p| p.chosen) || self.panel.edit.is_some() || self.panel.dirty;
+        if !custom_filters && self.approx_map() {
+            return;
+        }
+        if was_approx || (custom_filters && self.panel.item.as_ref().is_some_and(|i| i.category == "Map")) {
+            // Ручные фильтры на карте сохранены, живой поиск не запускаем без клика игрока
+            self.panel.dirty = true;
             return;
         }
         if self.market.len() == 0 && self.panel.item.as_ref().is_some_and(eval::on_exchange) {
@@ -378,9 +392,10 @@ impl App {
             }
         }
         self.refresh_prices(false);
+        self.ask_maps();
         self.panel.league = self.league();
         self.replan();
-        if self.panel.item.is_some() && !self.exchange() {
+        if self.panel.item.is_some() && !self.exchange() && !self.approx_map() {
             self.search();
         }
         self.show();
@@ -837,14 +852,46 @@ impl App {
         false
     }
 
+    /// Мгновенная оценка карты (путевого камня) по локальному кэшу сайта `/api/maps` без запроса к trade2.
+    fn approx_map(&mut self) -> bool {
+        let Some(it) = &self.panel.item else { return false };
+        let league = self.league();
+        let live_div = if self.market.league == league { self.market.divine } else { 0.0 };
+        if let Some(est) = maps::estimate_map(&self.maps, &league, it, live_div, net::now()) {
+            self.panel.asked = self.panel.terms();
+            self.panel.dirty = false;
+            self.panel.state = State::Approx(est);
+            return true;
+        }
+        false
+    }
+
+    /// Пока модель карт с сайта ещё не собрана, проверяем раз в 2 минуты; когда собрана — раз в 30 минут.
+    fn maps_every(&self) -> u64 {
+        if self.maps.get(&self.league()).is_none_or(|s| s.model.is_none()) { 120 } else { 1800 }
+    }
+
+    /// Запросить свежий срез рынка карт с сайта (раз в 30 минут, пока нет модели или после сбоя — через 2 минуты).
+    fn ask_maps(&mut self) {
+        let now = net::now();
+        if !self.maps_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_maps) > self.maps_every() {
+            self.asked_maps = now;
+            self.maps_due = self.net.price.send(PriceJob::Maps { site: self.cfg.site.clone() }).is_ok();
+        }
+    }
+
+    fn save_maps(&self) {
+        let _ = std::fs::write(config::dir().join("maps.cache"), self.maps.save());
+    }
+
     /// Игрок сам начал поиск: кнопкой или клавишей Enter.
     fn press(&mut self) {
         if self.panel.wait() > 0 {
             return;
         }
         self.panel.limit = None; // клик игрока снимает паузу, дальше поиск снова идёт сам
-        // новые условия — сначала память ответов; те же самые — значит, нужна свежая цена
-        self.how = if self.panel.dirty { How::Click } else { How::Fresh };
+        // новые условия или клик «Найти лоты» из примерной оценки — сначала память ответов; те же самые после Done — свежий поиск
+        self.how = if self.panel.dirty || matches!(self.panel.state, State::Approx(_)) { How::Click } else { How::Fresh };
         self.search();
     }
 
@@ -1512,6 +1559,20 @@ impl App {
         }
         self.panel.done(f);
         self.share();
+        self.share_map();
+    }
+
+    /// Проверили редкую карту чистым Exact-поиском — отправляем наблюдение на сайт (защищено кворумом).
+    fn share_map(&mut self) {
+        if !self.cfg.share || self.cfg.site.is_empty() || self.panel.dirty || self.panel.custom {
+            return;
+        }
+        let (Some(plan), Some(item), State::Done(f, _)) = (&self.panel.plan, &self.panel.item, &self.panel.state) else { return };
+        let Some(s) = maps::sight(plan, item, &self.panel.shop, f, &self.market, net::now()) else { return };
+        let league = self.league();
+        if self.told.insert(s.dedup_key(&league)) {
+            let _ = self.net.price.send(PriceJob::TellMap { site: self.cfg.site.clone(), letter: s.letter(&league) });
+        }
     }
 
     /// Проверили уникальную вещь — её цена пригодится всем в списке ритуала.
@@ -1573,6 +1634,8 @@ impl App {
                         }
                     } else if let State::Done(f, _) = self.panel.state.clone() {
                         self.finish(f);
+                    } else if matches!(self.panel.state, State::Approx(_)) && !self.panel.dirty && self.panel.edit.is_none() {
+                        let _ = self.approx_map();
                     }
                 }
             }
@@ -1621,7 +1684,7 @@ impl App {
                 if ours {
                     self.swept(true);
                 }
-                if here && self.visible && !matches!(self.panel.state, State::Exchange(_)) {
+                if here && self.visible && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
                     self.reweigh();
                 }
             }
@@ -1638,7 +1701,7 @@ impl App {
                     None => log("важность с сайта: файла нет, изучаю рынок сам"),
                 }
                 // предмет на экране ждал этого файла: оценить по нему или начать изучать самим
-                if self.visible && self.panel.item.is_some() && !matches!(self.panel.state, State::Exchange(_)) {
+                if self.visible && self.panel.item.is_some() && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
                     self.reweigh();
                 }
             }
@@ -1703,6 +1766,25 @@ impl App {
                 self.reprice_list();
                 if self.panel.hunt == Hunt::Site {
                     self.hunt_trade();
+                }
+            }
+            Reply::Maps(s) => {
+                self.maps_due = false;
+                match s {
+                    Some(s) => {
+                        let (all, taken) = (s.len(), self.maps.merge(s, net::now()));
+                        log(&format!("рынок карт с сайта: лиг {all}, обновлено {taken}"));
+                        if taken > 0 {
+                            self.save_maps();
+                        }
+                    }
+                    None => {
+                        log("рынок карт с сайта: сайт молчит, остаются прежние данные");
+                        self.asked_maps = (net::now() + 120).saturating_sub(self.maps_every());
+                    }
+                }
+                if self.visible && matches!(self.panel.state, State::Approx(_)) && !self.panel.dirty && self.panel.edit.is_none() {
+                    let _ = self.approx_map();
                 }
             }
             Reply::Named(league, name, r) => self.named(league, name, r),
@@ -2383,6 +2465,9 @@ pub fn run() {
             quotes: uniq::Quotes::load(&std::fs::read_to_string(config::dir().join("uniques.cache")).unwrap_or_default()),
             asked_quotes: 0,
             quotes_due: false,
+            maps: maps::Store::load(&std::fs::read_to_string(config::dir().join("maps.cache")).unwrap_or_default()),
+            asked_maps: 0,
+            maps_due: false,
             told: Default::default(),
             seen_items: vec![],
             picks: eval::Picks::default(),
@@ -2430,6 +2515,7 @@ pub fn run() {
             let _ = a.net.price.send(PriceJob::Leagues { site });
             a.ask_affixes();
             a.ask_quotes();
+            a.ask_maps();
         }
         let hello = if switched {
             format!("Включён канал {}", crate::update::named_channel(active_channel))
