@@ -345,8 +345,8 @@ impl App {
         self.from_game = !from_clipboard && is_game(fg);
         self.front |= self.from_game;
         let item = text.and_then(|t| parse::parse(self.pack, &t));
-        // программа ждала кнопку, а игрок снова нажал клавишу на той же вещи: это и есть его «Искать»
-        if let (true, State::Ask, Ok(new), Some(old)) = (self.visible, &self.panel.state, &item, &self.panel.item) {
+        // программа ждала кнопку (или показала примерную цену), а игрок снова нажал клавишу на той же вещи: это и есть его «Искать»
+        if let (true, State::Ask | State::Approx(_), Ok(new), Some(old)) = (self.visible, &self.panel.state, &item, &self.panel.item) {
             if format!("{new:?}") == format!("{old:?}") {
                 log("повторное нажатие вместо кнопки");
                 self.press();
@@ -1634,8 +1634,6 @@ impl App {
                         }
                     } else if let State::Done(f, _) = self.panel.state.clone() {
                         self.finish(f);
-                    } else if matches!(self.panel.state, State::Approx(_)) && !self.panel.dirty && self.panel.edit.is_none() {
-                        let _ = self.approx_map();
                     }
                 }
             }
@@ -1782,9 +1780,6 @@ impl App {
                         log("рынок карт с сайта: сайт молчит, остаются прежние данные");
                         self.asked_maps = (net::now() + 120).saturating_sub(self.maps_every());
                     }
-                }
-                if self.visible && matches!(self.panel.state, State::Approx(_)) && !self.panel.dirty && self.panel.edit.is_none() {
-                    let _ = self.approx_map();
                 }
             }
             Reply::Named(league, name, r) => self.named(league, name, r),
