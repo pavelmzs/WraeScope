@@ -1704,6 +1704,16 @@ fn lot_card_has_everything() {
     assert_eq!(props, ["Качество: +20%", "Шанс блока: 26%", "Броня: 1247"]);
     assert_eq!(l.totals(true), ["Всего +72% сопротивления стихиям", "Всего +47 к характеристикам"]);
     assert_eq!((l.marks(true), l.mods[3].tier.as_str()), (vec!["Осквернено"], "P4+P1"));
+    assert_eq!((l.badge(true), l.badge(false)), (Some("оскв"), Some("corr")));
+    // двойное осквернение (doubleCorrupted), освящение, отражение и чистая вещь
+    let dbl = Lot::read(&serde_json::json!({"baseType": "Ornate Greaves", "doubleCorrupted": true}));
+    assert!(dbl.corrupted && dbl.twice_corrupted);
+    assert_eq!((dbl.marks(true), dbl.marks(false)), (vec!["Дважды осквернено"], vec!["Twice Corrupted"]));
+    assert_eq!((dbl.badge(true), dbl.badge(false)), (Some("оскв×2"), Some("2×corr")));
+    let sanc = Lot::read(&serde_json::json!({"baseType": "Ornate Greaves", "sanctified": true}));
+    assert_eq!((sanc.marks(true), sanc.badge(true)), (vec!["Освящено"], Some("освящ")));
+    let clean = Lot::read(&serde_json::json!({"baseType": "Ornate Greaves", "identified": true}));
+    assert!(clean.marks(true).is_empty() && clean.badge(true).is_none());
     assert_eq!(Lot::skill(&p, &l.skills[0], true), "Поднять щит");
     assert_eq!(Lot::skill(&p, "Level 18 Spark", true), "Искра 18 уровня");
     assert!(l.power(true).is_none());

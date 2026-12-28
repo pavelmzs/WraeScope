@@ -56,6 +56,7 @@ pub struct Lot {
     /// Броня, уклонение и щит, как их сравнивает trade2: у неосквернённых вещей пересчитаны на качество 20%.
     pub full: [f32; 4],
     pub corrupted: bool,
+    pub twice_corrupted: bool,
     pub mirrored: bool,
     pub sanctified: bool,
     pub unidentified: bool,
@@ -172,6 +173,7 @@ impl Lot {
         // чужие адреса не открываем: только картинки с сервера игры
         let icon = i["icon"].as_str().and_then(|u| u.strip_prefix("https://web.poecdn.com")).filter(|p| p.starts_with("/gen/image/"));
         let rarity = text("rarity");
+        let twice_corrupted = flag("doubleCorrupted") || flag("twiceCorrupted");
         Lot {
             base: text("baseType"),
             kind: list(&i["properties"]).map(pair).next().filter(|p| p.value.is_empty()).map_or(String::new(), |p| p.name),
@@ -188,7 +190,8 @@ impl Lot {
             mods,
             dps: [e("dps"), e("pdps"), e("edps")],
             full: [e("ar"), e("ev"), e("es"), e("ward")],
-            corrupted: flag("corrupted"),
+            corrupted: flag("corrupted") || twice_corrupted,
+            twice_corrupted,
             mirrored: flag("mirrored") || flag("duplicated"),
             sanctified: flag("sanctified"),
             unidentified: i["identified"].as_bool() == Some(false),
@@ -271,13 +274,41 @@ impl Lot {
         }
     }
 
-    /// Состояние вещи: осквернена, отражена и так далее.
+    /// Состояние вещи: осквернена, дважды осквернена, отражена, освящена, неопознана.
     pub fn marks(&self, ru: bool) -> Vec<&'static str> {
-        [(self.unidentified, "Неопознано", "Unidentified"), (self.corrupted, "Осквернено", "Corrupted"), (self.mirrored, "Отражено", "Mirrored"), (self.sanctified, "Освящено", "Sanctified")]
-            .iter()
-            .filter(|x| x.0)
-            .map(|x| if ru { x.1 } else { x.2 })
-            .collect()
+        let mut out = vec![];
+        if self.unidentified {
+            out.push(if ru { "Неопознано" } else { "Unidentified" });
+        }
+        if self.twice_corrupted {
+            out.push(if ru { "Дважды осквернено" } else { "Twice Corrupted" });
+        } else if self.corrupted {
+            out.push(if ru { "Осквернено" } else { "Corrupted" });
+        }
+        if self.mirrored {
+            out.push(if ru { "Отражено" } else { "Mirrored" });
+        }
+        if self.sanctified {
+            out.push(if ru { "Освящено" } else { "Sanctified" });
+        }
+        out
+    }
+
+    /// Короткая пометка для строки таблицы лотов: видна сразу, без раскрытия.
+    pub fn badge(&self, ru: bool) -> Option<&'static str> {
+        if self.twice_corrupted {
+            Some(if ru { "оскв×2" } else { "2×corr" })
+        } else if self.corrupted {
+            Some(if ru { "оскв" } else { "corr" })
+        } else if self.sanctified {
+            Some(if ru { "освящ" } else { "sanc" })
+        } else if self.mirrored {
+            Some(if ru { "отраж" } else { "mirr" })
+        } else if self.unidentified {
+            Some(if ru { "неоп" } else { "unid" })
+        } else {
+            None
+        }
     }
 
     /// Итоговые строки под свойствами.

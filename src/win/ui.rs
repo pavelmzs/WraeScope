@@ -30,6 +30,7 @@ const FAINT: Color = Color(0x656B78, 1.0);
 const GOLD: Color = Color(0xE0AE4F, 1.0);
 const GOOD: Color = Color(0x86C28B, 1.0);
 const BAD: Color = Color(0xE08A74, 1.0);
+const CORRUPT: Color = Color(0xE85A5A, 1.0);
 /// Свойства предмета, руны, префиксы и суффиксы.
 const MOD: Color = Color(0xAFB9EC, 1.0);
 const RUNE: Color = Color(0x93C8C0, 1.0);
@@ -1248,7 +1249,21 @@ impl Panel {
                 c.text(name, F_SMALL, Rect::new(cx + p.0 + p.1 - w - 1.0, y, w + 3.0, 27.0), Align::Left, false, Color(GOLD.0, fade));
                 w
             };
-            c.text(&money(l.amount), F_BOLD, Rect::new(cx + p.0, y, p.1 - uw - 5.0, 27.0), Align::Right, false, Color(TEXT.0, fade));
+            let amt = money(l.amount);
+            c.text(&amt, F_BOLD, Rect::new(cx + p.0, y, p.1 - uw - 5.0, 27.0), Align::Right, false, Color(TEXT.0, fade));
+            if let Some(badge) = l.item.badge(ru) {
+                let bw = c.measure(badge, F_TINY, 64.0, false).0.ceil() + 8.0;
+                let pw = c.measure(&amt, F_BOLD, p.1, false).0;
+                let price_left = cx + p.0 + p.1 - uw - 5.0 - pw;
+                if cx + 22.0 + bw + 4.0 <= price_left {
+                    let br = Rect::new(cx + 22.0, y + 6.0, bw, 15.0);
+                    c.fill(br, 4.0, Color(CORRUPT.0, 0.16 * fade));
+                    c.stroke(br, 4.0, 1.0, Color(CORRUPT.0, 0.48 * fade));
+                    c.text(badge, F_TINY, br, Align::Center, false, Color(CORRUPT.0, fade));
+                } else {
+                    c.dot(cx + 25.0, y + 13.5, 3.0, Color(CORRUPT.0, fade));
+                }
+            }
             if l.ilvl > 0 {
                 cell(c, 1, y, 27.0, &l.ilvl.to_string(), F_SMALL, DIM);
             }
@@ -1483,6 +1498,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
         val_ink: Color,
         h: f32,
         grouped: bool,
+        bold: bool,
     }
     const SIDE: f32 = 86.0;
     let t = |a: &'static str, b: &'static str| if ru { a } else { b };
@@ -1494,7 +1510,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
     };
     // куски карточки, между ними черта
     let mut parts: Vec<Vec<Line>> = vec![];
-    let plain = |text: String, val: String, val_ink: Color| Line { tag: String::new(), text, val, ink: DIM, val_ink, h: 18.0, grouped: false };
+    let plain = |text: String, val: String, val_ink: Color| Line { tag: String::new(), text, val, ink: DIM, val_ink, h: 18.0, grouped: false, bold: false };
 
     let mut head = vec![];
     let class = l.class(pack, ru);
@@ -1537,7 +1553,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
                     Part::Rune => (t("руна", "rune").to_string(), RUNE),
                     _ => (m.tier.clone(), MOD),
                 };
-                Line { tag, text, val: String::new(), ink, val_ink: TEXT, h, grouped: part == Part::Affix && m.text.contains('\n') }
+                Line { tag, text, val: String::new(), ink, val_ink: TEXT, h, grouped: part == Part::Affix && m.text.contains('\n'), bold: false }
             })
             .collect()
     };
@@ -1547,7 +1563,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
     parts.push(mods(c, Part::Implicit));
     parts.push(mods(c, Part::Affix));
     parts.push(l.totals(ru).into_iter().map(|s| Line { ink: TEXT, ..plain(s, String::new(), TEXT) }).collect());
-    parts.push(l.marks(ru).into_iter().map(|s| Line { ink: BAD, ..plain(s.into(), String::new(), TEXT) }).collect());
+    parts.push(l.marks(ru).into_iter().map(|s| Line { ink: CORRUPT, bold: true, ..plain(s.into(), String::new(), TEXT) }).collect());
 
     let (own, base) = l.title(pack, ru);
     let name = if own.is_empty() { base } else { format!("{own}  ·  {base}") };
@@ -1591,7 +1607,7 @@ fn lot(c: &mut Canvas, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -
                 }
             }
             if l.val.is_empty() {
-                c.text(&l.text, F_SMALL, Rect::new(x + 52.0, at, w - 104.0, l.h), Align::Center, true, l.ink);
+                c.text(&l.text, if l.bold { F_LABEL } else { F_SMALL }, Rect::new(x + 52.0, at, w - 104.0, l.h), Align::Center, true, l.ink);
             } else {
                 // подпись серая, число яркое, вместе по центру
                 let a = c.measure(&l.text, F_SMALL, w, false).0 + 4.0;
