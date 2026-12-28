@@ -74,10 +74,28 @@ pub fn ritual(list: &[Reward], strange: &[(usize, usize)], market: &Market, at: 
 pub fn book(rows: &[Priced], market: &Market, top: Option<f32>, book: (f32, f32, f32)) -> Vec<Tag> {
     rows.iter()
         .filter_map(|p| {
-            let total = p.total()?;
-            let (v, u) = coin(total, market.divine);
-            let v = if p.found.unsure { format!("{v}+") } else { v };
-            Some(Tag { on: (book.0, book.1 + p.found.y, book.2, p.found.h), lines: vec![(v, u)], best: top.is_some_and(|t| total >= t * 0.999) })
+            let lo = p.total();
+            let hi = p.total_high();
+            let (lines, is_best) = match (lo, hi) {
+                (Some(a), Some(b)) if b > a * 1.05 => {
+                    let ((va, ua), (vb, ub)) = (coin(a, market.divine), coin(b, market.divine));
+                    let lines = if ua == ub { vec![(format!("{va}–{vb}"), ua)] } else { vec![(format!("{va} {ua}–{vb}"), ub)] };
+                    let eligible = p.found.en != crate::scan::RANDOM_CURRENCY && top.is_some_and(|t| a >= t * 0.999);
+                    (lines, eligible)
+                }
+                (Some(total), _) => {
+                    let (v, u) = coin(total, market.divine);
+                    let v = if p.found.unsure { format!("{v}+") } else { v };
+                    let eligible = p.found.en != crate::scan::RANDOM_CURRENCY && top.is_some_and(|t| total >= t * 0.999);
+                    (vec![(v, u)], eligible)
+                }
+                (None, Some(b)) => {
+                    let (vb, ub) = coin(b, market.divine);
+                    (vec![(format!("до {vb}"), ub)], false)
+                }
+                (None, None) => return None,
+            };
+            Some(Tag { on: (book.0, book.1 + p.found.y, book.2, p.found.h), lines, best: is_best })
         })
         .collect()
 }

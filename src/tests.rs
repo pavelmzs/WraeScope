@@ -3900,3 +3900,826 @@ fn parallel_fetch_short_wait_until_retry_and_warn_priority() {
 
 
 
+
+// ---------------------------------------------------------------- v6 распознавание книги экспедиции
+
+/// Вспомогательный рынок со всеми уровневыми камнями и флюсами из pack.bin для проверки защиты цифр.
+fn full_level_market(p: &Pack) -> Market {
+    let mut items = vec![
+        serde_json::json!({"name": "Divine Orb", "price_ex": 300, "total_vol_ex": 9000000}),
+        serde_json::json!({"name": "Chaos Orb", "price_ex": 12, "total_vol_ex": 900000}),
+        serde_json::json!({"name": "Iron Rune", "price_ex": 20, "total_vol_ex": 90000}),
+        serde_json::json!({"name": "Greater Iron Rune", "price_ex": 4, "total_vol_ex": 90000}),
+        serde_json::json!({"name": "Perfect Flux", "price_ex": 7575, "total_vol_ex": 900000}),
+        serde_json::json!({"name": "Verisium", "price_ex": 0.03, "total_vol_ex": 90000}),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for e in p.entries() {
+        if (e.en.contains("(Level ") || e.en.contains("(Tier ")) && seen.insert(e.en) {
+            items.push(serde_json::json!({"name": e.en, "price_ex": 10, "total_vol_ex": 10000}));
+        }
+    }
+    let body = serde_json::json!({"league": "L", "latest_epoch": 5, "items": items}).to_string();
+    Market::from_site(body.as_bytes()).unwrap()
+}
+
+#[test]
+fn book_v6_dictionary_and_collisions() {
+    let p = Pack::load();
+    let m = full_level_market(&p);
+    let names = Names::new(&p, &m);
+    let one = |s: &str| {
+        let w = line(s, 0.0, 0.0);
+        let right = w.last().map_or(0.0, |w| w.x + w.w);
+        scan::items(&names, &[w], right - 1.0..right + 1.0).into_iter().find(|f| !f.en.is_empty()).map(|f| f.en)
+    };
+
+    // Короткие слова 5..=7: нет двойного прыжка `cl->d + правка` (`Ocl Idol` не превращается в `Ox Idol`, `Dazcle` — в `Daze`).
+    assert_eq!(one("Ocl Idol").as_deref(), Some("Owl Idol"));
+    assert_eq!(one("Поддержка: Dazcle").as_deref(), Some("Dazzle (Support)"));
+    assert_eq!(one("Nocturnc").as_deref(), Some("Nocturne"));
+
+    // Асимметричная защита цифр: 1..2 визуальные цифры в словах без цифр работают, а уровни никогда не угадываются.
+    assert_eq!(one("Сфера ха0са (1)").as_deref(), Some("Chaos Orb"));
+    assert_eq!(one("Вери3ий (10)").as_deref(), Some("Verisium"));
+    assert_eq!(one("Б0льшая руна 3елеза (1)").as_deref(), Some("Greater Iron Rune"));
+    assert_eq!(one("Uncut Skill Gem (Level 2O)"), None);
+    assert_eq!(one("Uncut Skill Gem (Level l9)"), None);
+    assert_eq!(one("Uncut Spirit Gem (Level l4)"), None);
+    assert_eq!(one("Неогранённый камснь духа (уровень 19)").as_deref(), Some("Uncut Spirit Gem (Level 19)"));
+
+    // Близкие русские ядра душ на 1-символьной ошибке не путаются.
+    assert_eq!(one("Ядро душ Чалатля"), None);
+
+    // Римские тиры камней поддержки (`I -> l/1` и 1 опечатка в теле слова).
+    assert_eq!(one("Support: Aftershock lI").as_deref(), Some("Aftershock II (Support)"));
+    assert_eq!(one("Support: Aftersh0ck II").as_deref(), Some("Aftershock II (Support)"));
+    assert_eq!(one("Support: Armour Brcak III").as_deref(), Some("Armour Break III (Support)"));
+    assert_eq!(one("Support: Chain II1").as_deref(), Some("Chain III (Support)"));
+    assert_eq!(one("Support: Bleed lV").as_deref(), Some("Bleed IV (Support)"));
+
+    // `Names::tier()`: ведущий мусор `4)` + 1 визуальная опечатка в хвосте, но без пробоя уровневых камней.
+    assert_eq!(one("4) Миал руна барьсра (1)").as_deref(), Some("Lesser Ward Rune"));
+    assert_eq!(one("Gxxxxxr Iron Rune"), None);
+
+    // Исчерпывающий тест коротких слов (5..=7) из pack.bin: 0 перепутываний на OCR-мутациях.
+    let skel = |s: &str| -> String {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .map(|c| match c {
+                'а' => 'a', 'в' => 'b', 'е' | 'ё' => 'e', 'к' => 'k', 'м' => 'm', 'н' => 'h', 'о' => 'o',
+                'р' => 'p', 'с' => 'c', 'т' => 't', 'у' => 'y', 'х' => 'x', 'і' => 'i', 'й' => 'и', c => c,
+            })
+            .collect()
+    };
+    let mut exact_en: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut short_items: Vec<(String, String)> = vec![];
+    for e in p.entries() {
+        let keep = matches!(e.ns, Ns::Unique) || (e.ns == Ns::Item && trade_category(e.category).is_none());
+        if !keep {
+            continue;
+        }
+        for s in [e.en, e.ru] {
+            let k = skel(s);
+            if k.chars().count() >= 4 {
+                exact_en.entry(k.clone()).or_insert_with(|| e.en.to_string());
+                if (5..=7).contains(&k.chars().count()) {
+                    short_items.push((e.en.to_string(), s.to_string()));
+                }
+            }
+        }
+    }
+    let mut wrong = vec![];
+    for (en, show) in &short_items {
+        let chars: Vec<char> = show.chars().collect();
+        for (idx, &ch) in chars.iter().enumerate() {
+            if !ch.is_alphabetic() {
+                continue;
+            }
+            for rep in ['о', 'с', 'и', 'п', 'л', 'c', 'o', 'l', 'm', 'd', '0', '3'] {
+                if rep == ch.to_lowercase().next().unwrap_or(ch) {
+                    continue;
+                }
+                let mut mutated = chars.clone();
+                mutated[idx] = rep;
+                let s: String = mutated.into_iter().collect();
+                let mk = skel(&s);
+                if exact_en.get(&mk).is_some_and(|other| other != en) {
+                    continue;
+                }
+                if let Some(got) = one(&s) {
+                    if !got.is_empty() && got != *en {
+                        wrong.push(format!("{show} ({en}) -> {s} -> {got}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "коллизии коротких слов: {wrong:#?}");
+}
+
+#[test]
+fn book_v6_glue_and_tail_crop_counts() {
+    let (p, m) = (Pack::load(), rates());
+    let names = Names::new(&p, &m);
+    let one = |words: Vec<Word>| scan::items(&names, &[words], 0.0..2000.0).first().map(|f| (f.en.clone(), f.count, f.counted));
+
+    // Многотокенная склейка `(50 000)`, `(1 000)`, `(1 25 0)`, `( 1 )`.
+    assert_eq!(one(line("Веризий (50 000)", 0.0, 0.0)), Some(("Verisium".into(), 50000, true)));
+    assert_eq!(one(line("Веризий (1 000)", 0.0, 0.0)), Some(("Verisium".into(), 1000, true)));
+    assert_eq!(one(line("Веризий (1 25 0)", 0.0, 0.0)), Some(("Verisium".into(), 1250, true)));
+    assert_eq!(one(line("Сфера хаоса ( 1 )", 0.0, 0.0)), Some(("Chaos Orb".into(), 1, true)));
+
+    // Разрыв 1.7 * h (отдельная колонка) не должен склеиваться.
+    let col_split = vec![
+        Word { text: "(1".into(), x: 0.0, y: 0.0, w: 20.0, h: 20.0 },
+        Word { text: "2)".into(), x: 54.0, y: 0.0, w: 20.0, h: 20.0 }, // gap = 34 = 1.7 * 20
+    ];
+    assert_eq!(scan::extract_tail_count("Chaos Orb", &[col_split]), Some(2));
+
+    // Защита кропа хвоста `(Level 20)` от превращения `20)` в `count = 20`.
+    assert_eq!(scan::extract_tail_count("Uncut Skill Gem (Level 20)", &[line("Level 20)", 0.0, 0.0)]), None);
+    assert_eq!(scan::extract_tail_count("Uncut Skill Gem (Level 20)", &[line("(Level 20)", 0.0, 0.0)]), None);
+    assert_eq!(scan::extract_tail_count("Uncut Skill Gem (Level 20)", &[line("vel 20)", 0.0, 0.0)]), None);
+    assert_eq!(scan::extract_tail_count("Uncut Skill Gem (Level 20)", &[line("уровень 19)", 0.0, 0.0)]), None);
+    assert_eq!(scan::extract_tail_count("Uncut Skill Gem (Level 20)", &[line("20) (2)", 0.0, 0.0)]), Some(2));
+    assert_eq!(scan::extract_tail_count("Uncut Skill Gem (Level 20)", &[line("(2)", 0.0, 0.0)]), Some(2));
+    assert_eq!(scan::extract_tail_count("Uncut Skill Gem (Level 20)", &[line("20) 2)", 0.0, 0.0)]), Some(2));
+    assert_eq!(scan::extract_tail_count("Verisium", &[line("изий (50 000)", 0.0, 0.0)]), Some(50000));
+    assert_eq!(scan::extract_tail_count("Verisium", &[line("(1 25 0)", 0.0, 0.0)]), Some(1250));
+}
+
+#[test]
+fn book_v6_clean_chat_segmentation_and_compose_sheet() {
+    let to_bgra = |rgba: &[u8]| -> Vec<u8> { rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect() };
+    let img = crate::png::decode(include_bytes!("shots/book_one_row.png")).unwrap();
+    let (w, h) = (img.w as usize, img.h as usize);
+    let bgra = to_bgra(&img.px);
+
+    // 1. Предфильтр отсекает однотонный бежевый экран даже при R >= 155, но пропускает книгу.
+    assert!(scan::looks_like_book(&bgra, w, h));
+    let flat_beige: Vec<u8> = [155u8, 178, 192, 255].repeat(400 * 600);
+    assert!(!scan::looks_like_book(&flat_beige, 400, 600));
+
+    // 2. Сегментация реального `book_one_row.png` с `capture_x0 = 0.045 * 1080` находит 1 текстовую полосу (нижний ярус 2-band).
+    let cap_x0 = (1080.0 * 0.045) as usize;
+    let layout = scan::segment_book(&bgra, w, h, 1080, cap_x0);
+    assert_eq!(layout.rects.len(), 1, "layout={layout:?}");
+    assert!((106..=114).contains(&layout.rects[0].y0), "y0={}", layout.rects[0].y0);
+    assert!((134..=140).contains(&layout.rects[0].y1), "y1={}", layout.rects[0].y1);
+    assert!(layout.card_right_part_x.is_some_and(|rx| (485..=493).contains(&rx)));
+
+    // 3. `clean_chat_mask` на реальной текстовой полосе `book_one_row.png` даёт 0% ложных попаданий, в т.ч. при +15% яркости (ховер).
+    let r = &layout.rects[0];
+    let (sw, sh) = (r.x1 - r.x0, r.y1 - r.y0);
+    let mut strip_bgra = Vec::with_capacity(sw * sh * 4);
+    for y in r.y0..r.y1 {
+        let off = (y * w + r.x0) * 4;
+        strip_bgra.extend_from_slice(&bgra[off..off + sw * 4]);
+    }
+    let (mask_clean, _) = scan::clean_chat_mask(&strip_bgra, sw, sh, 16.0);
+    assert_eq!(mask_clean.iter().filter(|&&m| m).count(), 0);
+
+    let hover_bgra: Vec<u8> = strip_bgra.iter().map(|&v| ((v as f32 * 1.15).round().min(255.0)) as u8).collect();
+    let (mask_hover, _) = scan::clean_chat_mask(&hover_bgra, sw, sh, 16.0);
+    assert_eq!(mask_hover.iter().filter(|&&m| m).count(), 0);
+
+    // 4. Синтетический белый чат с серым AA `[186..222]`, розовый шёпот `[255,119,255]`, тёмно-красный `[165,50,50]` и 2-px чёрная обводка.
+    let mut chat_bgra = strip_bgra.clone();
+    let paint = |buf: &mut [u8], x: usize, y: usize, rgb: [u8; 3]| {
+        if x < sw && y < sh {
+            let i = (y * sw + x) * 4;
+            buf[i] = rgb[2];
+            buf[i + 1] = rgb[1];
+            buf[i + 2] = rgb[0];
+        }
+    };
+    // Белый штрих [186,186,186] + [222,222,222] с 2-px чёрной обводкой на x=20..26, y=8..18 (далеко от текста).
+    for y in 6..20 {
+        for x in 18..28 {
+            paint(&mut chat_bgra, x, y, [20, 20, 20]);
+        }
+    }
+    for y in 8..18 {
+        paint(&mut chat_bgra, 21, y, [186, 186, 186]);
+        paint(&mut chat_bgra, 22, y, [222, 222, 222]);
+        paint(&mut chat_bgra, 23, y, [250, 250, 250]);
+        paint(&mut chat_bgra, 24, y, [186, 186, 186]);
+    }
+    // Розовый шёпот на x=60..64, тёмно-красный на x=90..94.
+    for y in 8..18 {
+        for x in 60..64 {
+            paint(&mut chat_bgra, x, y, [255, 119, 255]);
+        }
+        for x in 90..94 {
+            paint(&mut chat_bgra, x, y, [165, 50, 50]);
+        }
+    }
+    let (mask_chat, _) = scan::clean_chat_mask(&chat_bgra, sw, sh, 16.0);
+    // Все ядра чата и обводка в радиусе 2 px вычищены, а реальный текст в правой части (`(1)`) не тронут!
+    assert!(mask_chat[12 * sw + 21] && mask_chat[12 * sw + 20] && mask_chat[12 * sw + 19]);
+    assert!(mask_chat[12 * sw + 61] && mask_chat[12 * sw + 91]);
+    let right_hit = (0..sh).any(|y| (sw - 40..sw).any(|x| mask_chat[y * sw + x]));
+    assert!(!right_hit, "очистка чата не должна задевать незатронутое правое «(1)»");
+
+    // 5. Водяной знак верхнего яруса (`book_one_row.png` y=69..104, x=260..489) отсекается как пустая полоса.
+    let wm_rect = scan::StripRect { x0: 260, y0: 69, x1: 489, y1: 104 };
+    assert!(scan::normalize_strip(&bgra, w, h, &wm_rect, 16.0).is_none());
+
+    // 6. `compose_sheet` работает на 1080p, при сжатии `k < 1.0` (`max_dim = 400`), и `tail_crop` укладывается в `max_dim`.
+    let sheet = scan::compose_sheet(&bgra, w, h, &layout, 2600).expect("sheet 1080p");
+    assert_eq!(sheet.bands.len(), 1);
+    assert!(sheet.gray.w <= 2600 && sheet.gray.h <= 2600 && sheet.bands[0].scale >= 1.5);
+    let tiny = scan::compose_sheet(&bgra, w, h, &layout, 400).expect("sheet k<1");
+    assert!(tiny.gray.w <= 400 && tiny.gray.h <= 400 && tiny.bands[0].scale < 1.0);
+    let tc = scan::tail_crop(&sheet.strips[0], sheet.glyph_h, 2600).expect("tail crop");
+    assert!(tc.w <= 2600 && tc.h <= 2600 && tc.w > 80);
+
+    // 7. Синтетическая 1-ярусная карточка с 2-строчным переносом (56 px высотой) и квадратной рамкой руны слева.
+    let (sw2, sh2) = (537usize, 690usize);
+    let mut syn = vec![0u8; sw2 * sh2 * 4];
+    for p in syn.chunks_exact_mut(4) {
+        p.copy_from_slice(&[90, 110, 119, 255]); // фон страницы
+    }
+    let (cy0, cy1) = (100usize, 156usize); // 56 px = 1-ярусная карточка с 2 строками текста
+    for y in cy0..cy1 {
+        for x in 12..504 {
+            let i = (y * sw2 + x) * 4;
+            syn[i..i + 4].copy_from_slice(&[162, 180, 196, 255]);
+        }
+    }
+    // Квадратная серая рамка руны 35x35 слева (x=18..53, y=104..139).
+    for y in 104..139 {
+        for x in [18usize, 19, 51, 52] {
+            let i = (y * sw2 + x) * 4;
+            syn[i..i + 4].copy_from_slice(&[65, 70, 75, 255]);
+        }
+    }
+    // Две строки тёмного текста справа (x=250..490, реалистичная плотность штрихов ~25%).
+    for y in (108..122).chain(132..146) {
+        for x in 250..490 {
+            if x % 4 == 0 {
+                let i = (y * sw2 + x) * 4;
+                syn[i..i + 4].copy_from_slice(&[15, 18, 20, 255]);
+            }
+        }
+    }
+    let lay2 = scan::segment_book(&syn, sw2, sh2, 1080, (1080.0 * 0.035) as usize);
+    assert_eq!(lay2.rects.len(), 1);
+    assert!(lay2.rects[0].x0 >= 53, "рамка руны должна быть отрезана даже при 2-строчном переносе: x0={}", lay2.rects[0].x0);
+    assert!(lay2.rects[0].x0 <= 120 && lay2.rects[0].y1 - lay2.rects[0].y0 >= 48);
+}
+
+#[test]
+fn book_v6_scrollbar_multires_and_merge() {
+    // 1. Полоса прокрутки `bar` и `bar_near` на 4 разрешениях: 720p, 1080p, 1440p, 4K.
+    let resize_rgba = |src_px: &[u8], sw: usize, sh: usize, nw: usize, nh: usize| -> Vec<u8> {
+        let mut out = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            let sy = ((y as f32 + 0.5) * sh as f32 / nh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+            let (y0, y1, fy) = (sy.floor() as usize, (sy.floor() as usize + 1).min(sh - 1), sy - sy.floor());
+            for x in 0..nw {
+                let sx = ((x as f32 + 0.5) * sw as f32 / nw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+                let (x0, x1, fx) = (sx.floor() as usize, (sx.floor() as usize + 1).min(sw - 1), sx - sx.floor());
+                for c in 0..4 {
+                    let p00 = src_px[(y0 * sw + x0) * 4 + c] as f32;
+                    let p10 = src_px[(y0 * sw + x1) * 4 + c] as f32;
+                    let p01 = src_px[(y1 * sw + x0) * 4 + c] as f32;
+                    let p11 = src_px[(y1 * sw + x1) * 4 + c] as f32;
+                    let v = (p00 * (1.0 - fx) + p10 * fx) * (1.0 - fy) + (p01 * (1.0 - fx) + p11 * fx) * fy;
+                    out[(y * nw + x) * 4 + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        out
+    };
+    let bar_img = crate::png::decode(include_bytes!("shots/book_bar.png")).unwrap();
+    let nobar_img = crate::png::decode(include_bytes!("shots/book_no_bar.png")).unwrap();
+
+    for h in [720usize, 1080, 1440, 2160] {
+        let w = h * 16 / 9;
+        let sw = (bar_img.w as usize * h + 540) / 1080;
+        let sh = (bar_img.h as usize * h + 540) / 1080;
+        let x0 = h / 2; // 0.500 * H
+        let card_right = (h as f32 * 0.502).round() as usize;
+
+        for (img, want) in [(&bar_img, true), (&nobar_img, false)] {
+            let scaled = resize_rgba(&img.px, img.w as usize, img.h as usize, sw, sh);
+            let mut frame = vec![0u8; w * h * 4];
+            for y in 0..sh.min(h) {
+                for x in 0..sw.min(w - x0) {
+                    let si = (y * sw + x) * 4;
+                    let di = (y * w + x0 + x) * 4;
+                    frame[di] = scaled[si + 2];
+                    frame[di + 1] = scaled[si + 1];
+                    frame[di + 2] = scaled[si];
+                    frame[di + 3] = 255;
+                }
+            }
+            assert_eq!(scan::bar(&frame, w, h), want, "bar() failed at {h}p want={want}");
+            assert_eq!(scan::bar_near(&frame, w, h, card_right), want, "bar_near() failed at {h}p want={want}");
+        }
+    }
+
+    // 2. Якорный `merge()`: краевые `vague()`, дубли при скролле вниз/вверх, `few`, `!bar`, симметрия `counted`, нераспознанное умение.
+    let mk = |en: &str, name: &str, count: u32, counted: bool, unsure: bool| scan::Found {
+        en: en.into(),
+        name: name.into(),
+        count,
+        unsure,
+        counted,
+        x: 0.0,
+        y: 0.0,
+        h: 20.0,
+    };
+    let item = |en: &str, c: u32| mk(en, en, c, true, false);
+    let vague = |s: &str| mk("", s, 1, false, false);
+    let unk_skill = mk("", "Уровень умения 20: Ыыыыы ъъъъ", 1, false, false);
+    assert!(!unk_skill.vague());
+
+    let (d, e, a, b, c, f) = (item("Divine Orb", 1), item("Exalted Orb", 1), item("Chaos Orb", 1), item("Iron Rune", 1), item("Vaal Orb", 1), item("Perfect Flux", 1));
+
+    // 1–2 нижние строки под чатом (`vague`) заменяются чистыми при прокрутке вниз без дублей.
+    let m1 = scan::merge(vec![d.clone(), a.clone(), b.clone(), vague("фул з мусор")], vec![a.clone(), b.clone(), c.clone(), f.clone()], true);
+    assert_eq!(m1, vec![d.clone(), a.clone(), b.clone(), c.clone(), f.clone()]);
+    let m2 = scan::merge(vec![d.clone(), e.clone(), a.clone(), b.clone(), vague("чат 1"), vague("чат 2")], vec![a.clone(), b.clone(), c.clone(), f.clone()], true);
+    assert_eq!(m2, vec![d.clone(), e.clone(), a.clone(), b.clone(), c.clone(), f.clone()]);
+
+    // Верхняя краевая `vague` заменяется при прокрутке вверх.
+    let m_up = scan::merge(vec![vague("верх мусор"), a.clone(), b.clone()], vec![d.clone(), e.clone(), a.clone(), b.clone()], true);
+    assert_eq!(m_up, vec![d.clone(), e.clone(), a.clone(), b.clone()]);
+
+    // Дубликаты на границе при скролле вниз и вверх.
+    let dup_dn = scan::merge(vec![d.clone(), a.clone(), a.clone(), b.clone(), vague("мусор")], vec![a.clone(), b.clone(), c.clone(), e.clone()], true);
+    assert_eq!(dup_dn, vec![d.clone(), a.clone(), a.clone(), b.clone(), c.clone(), e.clone()]);
+    let dup_up = scan::merge(vec![a.clone(), b.clone(), c.clone()], vec![d.clone(), e.clone(), a.clone(), a.clone(), b.clone()], true);
+    assert_eq!(dup_up, vec![d.clone(), e.clone(), a.clone(), a.clone(), b.clone(), c.clone()]);
+
+    // Защита `few`: 2 разные книги с 1 общим предметом + хвостовой `vague` НЕ склеиваются.
+    let diff = scan::merge(vec![c.clone(), b.clone(), a.clone(), vague("мусор")], vec![a.clone(), d.clone(), e.clone(), f.clone()], true);
+    assert_eq!(diff, vec![a.clone(), d.clone(), e.clone(), f.clone()]);
+
+    // Защита `!bar` (`whole`): старая 4-строчная книга не перетирает новую короткую 3-строчную с `vague`,
+    // а та же самая 3-строчная книга на месте уточняется.
+    let short_new = vec![a.clone(), b.clone(), vague("мусор")];
+    assert_eq!(scan::merge(vec![a.clone(), b.clone(), c.clone(), d.clone()], short_new.clone(), false), short_new);
+    assert_eq!(scan::merge(short_new, vec![a.clone(), b.clone(), f.clone()], false), vec![a.clone(), b.clone(), f.clone()]);
+
+    // Симметрия ранга количества: и `merge(bad, good)`, и `merge(good, bad)` сохраняют `count = 3`.
+    let good3 = item("Chaos Orb", 3);
+    let bad1 = mk("Chaos Orb", "Chaos Orb", 1, false, true);
+    assert_eq!(scan::merge(vec![good3.clone(), b.clone()], vec![bad1.clone(), b.clone()], true)[0].count, 3);
+    assert_eq!(scan::merge(vec![bad1, b.clone()], vec![good3, b.clone()], true)[0].count, 3);
+
+    // Нераспознанное умение не перетирается при слиянии.
+    let kept_skill = scan::merge(vec![d.clone(), a.clone(), b.clone(), unk_skill.clone()], vec![a.clone(), b.clone(), c.clone(), f.clone()], true);
+    assert_eq!(kept_skill, vec![a, b, c, f]);
+}
+
+mod waters_tests {
+    use crate::pack::{Ns, Pack};
+    use crate::price::Market;
+    use crate::scan::Word;
+    use crate::uniq::{Quotes, Sight};
+    use crate::waters::{evaluate_verdict, find_card, localize_drop, parse_card, pick_beside_x, prepare_card, price, semi_global_ocr_distance, unpriced, MatchedIsland, Verdict, ISLANDS};
+    use std::collections::HashSet;
+
+    fn w(text: &str, x: f32, y: f32, h: f32) -> Word {
+        Word { text: text.into(), x, y, w: text.chars().count() as f32 * 8.0, h }
+    }
+
+    #[test]
+    fn dictionary_and_pack_drops_are_complete_and_valid() {
+        let pack = Pack::load();
+        assert_eq!(ISLANDS.len(), 20);
+        let mut ids = HashSet::new();
+        let mut ru_rumours = HashSet::new();
+        let mut en_rumours = HashSet::new();
+        let mut drop_count = 0usize;
+        for isl in &ISLANDS {
+            assert!(ids.insert(isl.id), "duplicate id {}", isl.id);
+            assert!(ru_rumours.insert(isl.rumour_ru), "duplicate ru {}", isl.rumour_ru);
+            assert!(en_rumours.insert(isl.rumour_en), "duplicate en {}", isl.rumour_en);
+            for &en in isl.drops {
+                drop_count += 1;
+                let entry = pack.item(Ns::Item, en).or_else(|| pack.item(Ns::Unique, en)).or_else(|| pack.item(Ns::Gem, en));
+                assert!(entry.is_some(), "drop key not found in pack.bin: {en}");
+                let ru_name = localize_drop(&pack, en, true);
+                assert!(!ru_name.is_empty() && ru_name != en, "missing RU localization for drop {en} -> {ru_name}");
+            }
+        }
+        assert_eq!(drop_count, 29);
+    }
+
+    #[test]
+    fn header_semi_global_dp_accepts_noisy_and_rejects_foreign() {
+        let check = |s: &str| {
+            let lines = vec![vec![w(s, 20.0, 20.0, 24.0)]];
+            parse_card(&lines, 100.0, 120.0).header_ok
+        };
+        for ok in [
+            "Неизведанные воды",
+            "Неизведаные воды",
+            "Слухи об острове",
+            "Слухи об остра",
+            "Слухи б острове г Е? S",
+            "Uncharted Waters",
+            "Island Rumours",
+            "Island Rumors ! x",
+            "Rumours of the Island",
+        ] {
+            assert!(check(ok), "expected header PASS for: {ok}");
+        }
+        for bad in [
+            "",
+            "Воды",
+            "Неизведанные",
+            "Поглощает: Журнал экспедиции",
+            "Consumes: Expedition Logbook",
+            "Рунотворческие комбинации",
+            "Награды ритуала",
+        ] {
+            assert!(!check(bad), "expected header REJECT for: {bad}");
+        }
+        // Непосредственный sanity-check полуглобального DP на пустом/коротком входе.
+        let anc = crate::scan::ocr_skeleton("Неизведанные воды");
+        assert_eq!(semi_global_ocr_distance(&anc, &[]), anc.len() * 100);
+    }
+
+    #[test]
+    fn two_stage_matching_handles_real_ocr_and_blocks_collisions() {
+        // Все 20 RU + 20 EN чистых слухов матчатся однозначно на Ступени 1.
+        for (i, isl) in ISLANDS.iter().enumerate() {
+            for (hdr, rum, expect_ru) in [("Неизведанные воды", isl.rumour_ru, true), ("Uncharted Waters", isl.rumour_en, false)] {
+                let lines = vec![vec![w(hdr, 20.0, 20.0, 24.0)], vec![w(rum, 20.0, 140.0, 24.0)]];
+                let rep = parse_card(&lines, 100.0, 140.0);
+                assert!(rep.header_ok, "header failed for {hdr}");
+                assert_eq!(rep.matched_lines, 1, "failed on #{i} {rum}");
+                assert_eq!(rep.stage1_lines, 1, "expected stage1 on #{i} {rum}");
+                assert_eq!(rep.islands[0].idx, i, "wrong island on #{i} {rum}");
+                assert_eq!(rep.russian, expect_ru, "wrong lang on #{i} {rum}");
+            }
+        }
+
+        // Реальные искажения WinRT (RU + EN) и краевой фоллбек Ступени 2.
+        let cases = [
+            ("Неизведанные воды", "жо-жо нечистот", Some("Barren_Atoll")),
+            ("Неизведанные воды", "Дикие бродяж на Те...", Some("Lush_Isle")),
+            ("Неизведанные воды", "Дикие бродяж на Коле...", Some("Lush_Isle")),
+            ("Неизведанные воды", "Последняя из паКших—", Some("Mournful_Cliffside")),
+            ("Неизведанные воды", "Мрачна ц ужасна„.", Some("Bleached_Shoals")),
+            ("Неизведанные воды", "Хотя 5ы сухо.„", Some("Sloughed_Gully")),
+            ("Неизведанные воды", "нечисто...", Some("Barren_Atoll")),
+            ("Неизведанные воды", "Мрачна", Some("Bleached_Shoals")),
+            ("Неизведанные воды", "[ы сухо...", Some("Sloughed_Gully")),
+            ("Uncharted Waters", "End of the clrcle...", Some("Sprawling_Jungle")),
+            ("Uncharted Waters", "Nothing to drink...", Some("Stagnant_Basin")),
+            ("Uncharted Waters", "Something fishy...", Some("Barren_Atoll")),
+            // Опасные коллизии `#2 Упавшие звёзды` ↔ `#5 Пьющий звёзды` и ложные из pack.bin / чата:
+            ("Неизведанные воды", "Пьущие звёзды...", None),
+            ("Неизведанные воды", "Пьвшие звёзды...", None),
+            ("Неизведанные воды", "Падающие звёзды...", None),
+            ("Неизведанные воды", "звёзды", None),
+            ("Неизведанные воды", "Отражающий посох", None),
+            ("Uncharted Waters", "Window to Paradise", None),
+            ("Неизведанные воды", "Рубин", None),
+            ("Неизведанные воды", "Искра", None),
+            ("Uncharted Waters", "atlas", None),
+            ("Неизведанные воды", "Сульфит! куплю ваши выхи в чате", None), // obs.len() > cand.len() без паники
+        ];
+        for (hdr, rum, want) in cases {
+            let lines = vec![vec![w(hdr, 20.0, 20.0, 24.0)], vec![w(rum, 20.0, 140.0, 24.0)]];
+            let rep = parse_card(&lines, 100.0, 140.0);
+            let got = rep.islands.first().map(|m| m.island().id);
+            assert_eq!(got, want, "case {rum:?}: got {got:?}, want {want:?}");
+        }
+    }
+
+    #[test]
+    fn center_y_clustering_duplicates_and_stage1_tiebreak() {
+        // Оторванная «Ч» (x=30, y=142) чуть ниже «то-то нечисто...» (x=55, y=140) должна склеиться ПЕРЕД ней;
+        // а 3 близких строки слухов (pitch=38px, h=26px) НЕ должны слиться между собой.
+        let lines = vec![
+            vec![w("Неизведанные воды", 40.0, 20.0, 24.0)],
+            vec![w("то-то нечисто...", 55.0, 140.0, 26.0)],
+            vec![w("Ч", 30.0, 142.0, 22.0)],
+            vec![w("Холодна как лёд...", 40.0, 178.0, 26.0)],
+            vec![w("Холодна как лёд...", 40.0, 216.0, 26.0)],
+        ];
+        let rep = parse_card(&lines, 100.0, 150.0);
+        assert!(rep.header_ok);
+        assert_eq!(rep.rumour_lines, 3);
+        assert_eq!(rep.matched_lines, 3);
+        assert_eq!(rep.stage1_lines, 3);
+        assert_eq!(rep.islands.len(), 2);
+        assert_eq!(rep.islands[0].island().id, "Frigid_Bluffs");
+        assert_eq!(rep.islands[0].count, 2);
+        assert_eq!(rep.islands[1].island().id, "Barren_Atoll");
+        assert_eq!(rep.islands[1].count, 1);
+        assert_eq!(rep.matched_lines, rep.islands.iter().map(|m| m.count as usize).sum::<usize>());
+
+        // Тай-брейк 2-го языка: полная строка Stage 1 (d=40) строго лучше обрезанного Stage 2 (d=0)!
+        let pass_s2 = parse_card(&[vec![w("Неизведанные воды", 20.0, 20.0, 24.0)], vec![w("Мрачна", 20.0, 140.0, 24.0)]], 100.0, 140.0);
+        let pass_s1 = parse_card(&[vec![w("Неизведанные воды", 20.0, 20.0, 24.0)], vec![w("Мрачна ц ужасна", 20.0, 140.0, 24.0)]], 100.0, 140.0);
+        assert_eq!(pass_s2.stage1_lines, 0);
+        assert_eq!(pass_s1.stage1_lines, 1);
+        assert!(pass_s1.score() > pass_s2.score());
+    }
+
+    #[test]
+    fn verdict_is_exhaustive_and_strictly_monotonic() {
+        let idx_of = |id: &str| ISLANDS.iter().position(|i| i.id == id).unwrap();
+        let m = |id: &str, count: u8| MatchedIsland { idx: idx_of(id), count, matched_ru: true };
+
+        // Ключевые крайние комбинации из Раунда 2:
+        assert_eq!(evaluate_verdict(&[m("Untainted_Paradise", 2)]), Verdict::XpOnlyA);
+        assert_eq!(evaluate_verdict(&[m("Untainted_Paradise", 1), m("Moment_of_Zen", 2)]), Verdict::XpAndBPlusA);
+        assert_eq!(evaluate_verdict(&[m("Castaway", 3)]), Verdict::GoldB);
+        assert_eq!(evaluate_verdict(&[m("Castaway", 1), m("Sloughed_Gully", 2)]), Verdict::Weak { has_gold: true });
+        assert_eq!(evaluate_verdict(&[m("Moment_of_Zen", 1), m("Barren_Atoll", 2)]), Verdict::Average);
+        assert_eq!(evaluate_verdict(&[m("Barren_Atoll", 3)]), Verdict::Average);
+        assert_eq!(evaluate_verdict(&[m("Exhumed_Ruins", 1), m("Sloughed_Gully", 2)]), Verdict::TopS);
+        assert_eq!(evaluate_verdict(&[m("Frigid_Bluffs", 2)]), Verdict::StrongA);
+
+        // Полный перебор монотонности по классам лут-силы `C < B < B+ < A_loot < S`.
+        let rank = |v: Verdict| match v {
+            Verdict::Unreadable => 0,
+            Verdict::Weak { .. } => 1,
+            Verdict::GoldB | Verdict::Average => 2,
+            Verdict::XpOnlyA => 3,
+            Verdict::XpAndBPlusA => 4,
+            Verdict::GoodA => 5,
+            Verdict::StrongA => 6,
+            Verdict::TopS => 7,
+        };
+        let ladder = [
+            idx_of("Sloughed_Gully"),  // 0: C
+            idx_of("Barren_Atoll"),    // 1: B
+            idx_of("Moment_of_Zen"),   // 2: B+
+            idx_of("Frigid_Bluffs"),   // 3: A_loot
+            idx_of("Obscure_Island"),  // 4: S
+        ];
+        let eval = |combo: &[usize]| -> u8 {
+            let mut v: Vec<MatchedIsland> = vec![];
+            for &id in combo {
+                if let Some(s) = v.iter_mut().find(|x| x.idx == id) {
+                    s.count += 1;
+                } else {
+                    v.push(MatchedIsland { idx: id, count: 1, matched_ru: true });
+                }
+            }
+            rank(evaluate_verdict(&v))
+        };
+        for a in 0..ladder.len() {
+            for b in 0..ladder.len() {
+                for c in 0..ladder.len() {
+                    let base = eval(&[ladder[a], ladder[b], ladder[c]]);
+                    if a + 1 < ladder.len() {
+                        assert!(eval(&[ladder[a + 1], ladder[b], ladder[c]]) >= base);
+                    }
+                    if b + 1 < ladder.len() {
+                        assert!(eval(&[ladder[a], ladder[b + 1], ladder[c]]) >= base);
+                    }
+                    if c + 1 < ladder.len() {
+                        assert!(eval(&[ladder[a], ladder[b], ladder[c + 1]]) >= base);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pricing_resolver_unpriced_guard_and_unsold_filter() {
+        let pack = Pack::load();
+        let lines = vec![
+            vec![w("Неизведанные воды", 20.0, 20.0, 24.0)],
+            vec![w("Исток падения...", 20.0, 140.0, 24.0)],
+            vec![w("Обезумевший вождь...", 20.0, 180.0, 24.0)],
+        ];
+        let rep = parse_card(&lines, 100.0, 140.0);
+        assert_eq!(rep.islands.len(), 2);
+
+        // 1. При пустом `Market` (`market.len() == 0`) `unpriced()` просит только `Ns::Unique`, но НЕ флудит `Ns::Gem`.
+        let empty_m = Market::default();
+        let mut q = Quotes::default();
+        let want0 = unpriced(&pack, &empty_m, &q, "L", 1000, &rep);
+        assert_eq!(want0, vec!["Olroth's Resolve".to_string()]);
+
+        // 2. Когда `Market` загружен, но `Rakiata's Flow` отсутствует на бирже, `unpriced()` добавляет `"Rakiata's Flow (Support)"`.
+        let market = Market::from_site(br#"{"league":"L","latest_epoch":900,"items":[
+            {"name":"Divine Orb","price_ex":300},
+            {"name":"Expedition Logbook","price_ex":45},
+            {"name":"Shattered Triskelion","price_ex":120},
+            {"name":"Olroth's Crest of the Sun","price_ex":250},
+            {"name":"Olroth's Saga","price_ex":30},
+            {"name":"Olroth's Conviction","price_ex":90},
+            {"name":"Olroth's Hubris","price_ex":15}
+        ]}"#).unwrap();
+        let want1 = unpriced(&pack, &market, &q, "L", 1000, &rep);
+        assert!(want1.contains(&"Olroth's Resolve".to_string()));
+        assert!(want1.contains(&"Rakiata's Flow (Support)".to_string()));
+
+        // 3. Непродаваемый `Olroth's Resolve` (`low == 0.0`) НЕ отображается как `~0 ex` и НЕ запрашивается повторно.
+        q.learn("L", &Sight { name: "Olroth's Resolve".into(), price: 0.0, rolled: false }, 1000);
+        q.learn("L", &Sight { name: "Rakiata's Flow (Support)".into(), price: 600.0, rolled: false }, 1000);
+        assert!(unpriced(&pack, &market, &q, "L", 1000, &rep).is_empty());
+
+        let priced = price(&pack, &market, &q, "L", 1000, rep);
+        assert_eq!(priced.logbook_ex, Some(45.0));
+        // Олрот: топ-3 по убыванию цены (250, 120, 90), непродаваемый `0.0` отфильтрован!
+        let olroth = &priced.islands[0];
+        assert_eq!(olroth.drops.len(), 3);
+        assert_eq!(olroth.drops.iter().map(|d| d.en).collect::<Vec<_>>(), vec!["Olroth's Crest of the Sun", "Shattered Triskelion", "Olroth's Conviction"]);
+        // Маноки: `Rakiata's Flow` взят из `Quotes` по ключу `"Rakiata's Flow (Support)"` и переведён на RU.
+        let jade = &priced.islands[1];
+        assert_eq!(jade.drops.len(), 1);
+        assert_eq!(jade.drops[0].ex, 600.0);
+        assert!(jade.drops[0].lots);
+        assert_ne!(jade.drops[0].name, "Rakiata's Flow");
+    }
+
+    #[test]
+    fn find_card_adaptive_brightness_and_zero_book_false_positives() {
+        // Рисуем синтетическую карточку «Неизведанные воды» (0.283H × 0.181H) на тёмном Атласе 1920×1080.
+        let (w, h) = (1920usize, 1080usize);
+        let px0 = 800usize;
+        let py0 = 320usize;
+        let pw = 306usize; // 0.283 * 1080
+        let ph = 196usize; // 0.181 * 1080
+
+        for scale in [0.50f32, 1.0, 1.50] {
+            let mut bgra = vec![0u8; w * h * 4];
+            // Тёмно-синий океан Атласа
+            for p in bgra.chunks_exact_mut(4) {
+                p[0] = (28.0 * scale).min(255.0) as u8;
+                p[1] = (24.0 * scale).min(255.0) as u8;
+                p[2] = (14.0 * scale).min(255.0) as u8;
+                p[3] = 255;
+            }
+            // Тёмная рамка карточки вокруг пергамента
+            let fx0 = px0 - 24;
+            let fy0 = py0 - 65;
+            let fx1 = px0 + pw + 24;
+            let fy1 = py0 + ph + 90;
+            for y in fy0..fy1 {
+                for x in fx0..fx1 {
+                    let i = (y * w + x) * 4;
+                    bgra[i] = (18.0 * scale).min(255.0) as u8;
+                    bgra[i + 1] = (18.0 * scale).min(255.0) as u8;
+                    bgra[i + 2] = (20.0 * scale).min(255.0) as u8;
+                }
+            }
+            // Тёплый пергамент + голубовато-серая плашка + тёмные чернила слухов
+            for y in py0..py0 + ph {
+                let rel_y = (y - py0) as f32 / ph as f32;
+                for x in px0..px0 + pw {
+                    let i = (y * w + x) * 4;
+                    let (r, g, b) = if (0.21..0.40).contains(&rel_y) && x > px0 + 60 && x < px0 + pw - 60 {
+                        (129.0, 139.0, 132.0)
+                    } else if (0.50..0.58).contains(&rel_y) && (x % 9) < 3 && x > px0 + 50 && x < px0 + pw - 50 {
+                        (20.0, 18.0, 16.0) // чёрные чернила
+                    } else {
+                        let shade = if rel_y > 0.78 { 0.80 } else { 1.0 };
+                        (165.0 * shade, 158.0 * shade, 144.0 * shade)
+                    };
+                    bgra[i] = (b * scale).min(255.0) as u8;
+                    bgra[i + 1] = (g * scale).min(255.0) as u8;
+                    bgra[i + 2] = (r * scale).min(255.0) as u8;
+                }
+            }
+
+            // Курсор на иконке кораблика ниже карточки, на шапке и в центре карточки:
+            for at in [(px0 as f32 + pw as f32 * 0.5, py0 as f32 + ph as f32 + 165.0), (px0 as f32 + pw as f32 * 0.5, py0 as f32 - 30.0)] {
+                let found = find_card(&bgra, w, h, at).unwrap_or_else(|| panic!("find_card missed at scale={scale} at={at:?}"));
+                assert!((found.parchment.x0 as isize - px0 as isize).abs() <= 8);
+                assert!((found.parchment.y0 as isize - py0 as isize).abs() <= 8);
+                assert!((found.parchment.w() as isize - pw as isize).abs() <= 12);
+                assert!((found.parchment.h() as isize - ph as isize).abs() <= 12);
+                let sheet = prepare_card(&bgra, w, h, &found, 2600).expect("prepare_card failed");
+                assert!(sheet.gray.w <= 2600 && sheet.gray.h <= 2600);
+                assert!(sheet.rumours_y0 > 0.0 && sheet.rumours_y0 < sheet.gray.h as f32);
+            }
+            // В пустом океане вдали от карточки — строго None.
+            assert!(find_card(&bgra, w, h, (200.0, 900.0)).is_none());
+        }
+
+        // 0 ложных срабатываний на реальных скриншотах книги экспедиции `src/shots/book_*.png`.
+        for raw in [
+            include_bytes!("shots/book_one_row.png").as_slice(),
+            include_bytes!("shots/book_bar.png").as_slice(),
+            include_bytes!("shots/book_no_bar.png").as_slice(),
+        ] {
+            let img = crate::png::decode(raw).unwrap();
+            let (bw, bh) = (img.w, img.h);
+            let mut bgra = vec![0u8; bw * bh * 4];
+            for (src, dst) in img.px.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+            assert!(find_card(&bgra, bw, bh, (bw as f32 * 0.5, bh as f32 * 0.5)).is_none(), "false positive on book shot {bw}x{bh}");
+        }
+    }
+
+    #[test]
+    fn beside_card_flips_left_and_handles_negative_secondary_monitor() {
+        // Помещается справа (1920×1080): ставим справа от карточки.
+        assert_eq!(pick_beside_x(600, 950, 24, 428, 0, 1920), 974);
+        // У правого края (1500..1850): справа не влезает (1874+428 > 1920) → флип влево!
+        assert_eq!(pick_beside_x(1500, 1850, 24, 428, 0, 1920), 1048);
+        // Вторичный монитор слева (`scr = [-1920..0]`): карточка у правого края левого монитора (-420..-70) → флип влево внутри [-1920..0].
+        assert_eq!(pick_beside_x(-420, -70, 24, 428, -1920, 0), -872);
+        // Карточка слева на левом мониторе (-1800..-1450) → ставим справа внутри [-1920..0].
+        assert_eq!(pick_beside_x(-1800, -1450, 24, 428, -1920, 0), -1426);
+        // Очень узкий экран (700 px), карточка в центре (200..550) → справа 126 px, слева 176 px → выбираем левую сторону.
+        assert_eq!(pick_beside_x(200, 550, 24, 428, 0, 700), -252);
+    }
+}
+
+#[test]
+fn book_skill_ranges_random_currency_uncut_and_special_rewards() {
+    use crate::uniq::{gem, unpriced_book, Quote};
+    let pack = Pack::load();
+    let market = Market::from_site(br#"{"league":"L","latest_epoch":1,"items":[
+        {"name":"Divine Orb","price_ex":300},
+        {"name":"Exalted Orb","price_ex":1},
+        {"name":"Chaos Orb","price_ex":12},
+        {"name":"Orb of Alchemy","price_ex":0.2},
+        {"name":"Uncut Skill Gem (Level 5)","price_ex":0.5},
+        {"name":"Uncut Skill Gem (Level 20)","price_ex":90},
+        {"name":"Thaumaturgic Flux (Level 6)","price_ex":0.4}
+    ]}"#).unwrap();
+    let names = Names::new(&pack, &market);
+
+    let rows = [
+        "Уровень умения 20: Реликты Калгуура",
+        "Умение: Реликты Калгуура",
+        "Умение: Веризиевые проявления",
+        "Skill: Grim Pillars",
+        "5 шт. случайной валюты",
+        "5x Random Currency",
+        "Неогранённый камень умения",
+        "Дар Олроту",
+        "Ключ к Бухте Криллсона",
+        "Чародейский расплав (Уровень 6)",
+    ];
+    let found = scan::items(&names, &rows.iter().enumerate().map(|(i, s)| line(s, 0.0, i as f32 * 50.0)).collect::<Vec<_>>(), 0.0..900.0);
+    assert_eq!(found.len(), rows.len(), "{found:#?}");
+    assert_eq!(found[0].en, "Remnants of Kalguur (Level 20)");
+    assert_eq!(found[1].en, "Remnants of Kalguur (Skill)");
+    assert_eq!(found[2].en, "Verisium Manifestations (Skill)");
+    assert_eq!(found[3].en, "Grim Pillars (Skill)");
+    assert_eq!((found[4].en.as_str(), found[4].count), (scan::RANDOM_CURRENCY, 5));
+    assert_eq!((found[5].en.as_str(), found[5].count), (scan::RANDOM_CURRENCY, 5));
+    assert_eq!(found[6].en, "Uncut Skill Gem");
+    assert_eq!(found[7].en, "Olroth's Boon");
+    assert_eq!(found[8].en, "Krillson's Bay Key");
+    assert_eq!(found[9].en, "Thaumaturgic Flux (Level 6)");
+
+    // `uniq::gem` поддерживает `(Skill)` без регрессии.
+    assert_eq!(gem("Remnants of Kalguur (Skill)"), Some(("Remnants of Kalguur", None)));
+
+    // Умение 1: известна только `(Level 20)` -> `до 45.8 ex` + запрос `(Skill)` в `unpriced_book`.
+    // Умение 2: известны обе границы -> диапазон `1 – 5 ex`, `unpriced_book` не просит.
+    // Умение 3: не известно ничего -> `unpriced_book` просит и `(Skill)`, и `(Level 20)`.
+    let priced = scan::price(&market, &found, |n| match n {
+        "Remnants of Kalguur (Level 20)" => Some(Quote { low: 45.8, high: 45.8, ..Default::default() }),
+        "Verisium Manifestations (Skill)" => Some(Quote { low: 1.0, high: 1.0, ..Default::default() }),
+        "Verisium Manifestations (Level 20)" => Some(Quote { low: 5.0, high: 5.0, ..Default::default() }),
+        _ => None,
+    });
+
+    // `Умение: Реликты Калгуура`: верхняя граница 45.8 сразу видна, нижняя ждёт «Найти цены».
+    assert_eq!((priced[1].each, priced[1].high, priced[1].need_low, priced[1].need_high), (None, Some(45.8), true, false));
+    // `Умение: Веризиевые проявления`: полный диапазон 1..5 ex.
+    assert_eq!((priced[2].each, priced[2].high, priced[2].need_low, priced[2].need_high), (Some(1.0), Some(5.0), false, false));
+    // `5 шт. случайной валюты`: диапазон 5×0.2..5×300 = 1..1500 ex, НЕ перебивает `best()`!
+    assert_eq!((priced[4].total(), priced[4].total_high()), (Some(1.0), Some(1500.0)));
+    // `Неогранённый камень умения` (без уровня): диапазон по бирже 0.5..90 ex, пометка «ур. 5–20».
+    assert_eq!((priced[6].total(), priced[6].total_high(), priced[6].note.as_deref()), (Some(0.5), Some(90.0), Some("ур. 5–20")));
+    // Особые награды без цены на бирже.
+    assert!(priced[7].special && priced[8].special);
+    // `Чародейский расплав (Уровень 6)` с ценой с биржи.
+    assert_eq!(priced[9].total(), Some(0.4));
+
+    // `best()` выбирает гарантированную `Уровень умения 20: Реликты Калгуура` (45.8 ex), а НЕ случайную валюту!
+    assert_eq!(scan::best(&priced), Some(0));
+
+    // `unpriced_book` запрашивает недостающие ключи для `(Skill)` и `(Level 20)`, не трогая особые награды/случайную валюту.
+    assert_eq!(
+        unpriced_book(&pack, &priced),
+        vec![
+            "Grim Pillars (Level 20)".to_string(),
+            "Grim Pillars (Skill)".to_string(),
+            "Remnants of Kalguur (Skill)".to_string(),
+        ]
+    );
+
+    // Плашки `tags::book`: диапазон `1–5` и `до 46` отображаются корректно.
+    let tags = crate::tags::book(&priced, &market, scan::best(&priced).and_then(|i| priced[i].total()), (0.0, 0.0, 500.0));
+    let labels: Vec<String> = tags.iter().map(|t| t.lines[0].0.clone()).collect();
+    assert!(labels.contains(&"до 46".to_string()), "{labels:?}");
+    assert!(labels.contains(&"1–5".to_string()), "{labels:?}");
+}

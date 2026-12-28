@@ -6,7 +6,7 @@ use super::net::{log, post, Reply};
 use crate::icons::{under, Frame, Icons, Under, COLS, ROWS};
 use crate::pack::Pack;
 use crate::price::Market;
-use crate::scan::{self, Found, Gray, Names, Word};
+use crate::scan::{self, BookLayout, Found, Gray, Names, Word};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::core::{Result, HSTRING};
@@ -30,13 +30,38 @@ pub enum Source {
     Capture(RECT),
 }
 
-/// Где открывается книга: у левого края окна игры, размеры зависят только от его высоты.
+/// Базовая область карточек книги у левого края окна игры (совместимость и классический fallback).
 pub fn book(game: RECT) -> RECT {
     let h = (game.bottom - game.top) as f32;
     let y = |k: f32| game.top + (h * k) as i32;
     RECT { left: game.left + (h * 0.045) as i32, top: y(0.08), right: game.left + (h * 0.502) as i32, bottom: y(0.68) }
 }
-/// Правый край строк книги в долях ширины снимка.
+
+/// Зона наведения курсора (`over_book()` и колесо мыши `WM_INPUT`): включает полосу прокрутки (`0.511..0.521×H`) и переплёт.
+pub fn book_hit(game: RECT) -> RECT {
+    let h = (game.bottom - game.top) as f32;
+    let y = |k: f32| game.top + (h * k) as i32;
+    RECT {
+        left: (game.left + (h * 0.035) as i32).max(game.left),
+        top: y(0.08).max(game.top),
+        right: (game.left + (h * 0.535) as i32).min(game.right),
+        bottom: y(0.72).min(game.bottom),
+    }
+}
+
+/// Расширенная вырезка книги для нового конвейера (`top` совпадает с `book(game).top`, чтобы не сдвигать Y).
+pub fn book_capture(game: RECT) -> RECT {
+    let h = (game.bottom - game.top) as f32;
+    let y = |k: f32| game.top + (h * k) as i32;
+    RECT {
+        left: (game.left + (h * 0.035) as i32).max(game.left),
+        top: y(0.08).max(game.top),
+        right: (game.left + (h * 0.532) as i32).min(game.right),
+        bottom: y(0.72).min(game.bottom),
+    }
+}
+
+/// Правый край строк книги в долях ширины классического снимка `book(game)` (для fallback).
 const EDGE: std::ops::Range<f32> = 0.96..1.01;
 
 /// Снимок прямоугольника экрана. Память игры не трогаем: это обычная картинка с рабочего стола.
@@ -66,8 +91,10 @@ pub fn capture(r: RECT) -> Option<Shot> {
 static LAST: AtomicUsize = AtomicUsize::new(usize::MAX);
 const LANGS: [&str; 2] = ["ru", "en-US"];
 
-fn recognize(lang: &str, g: &Gray) -> Result<Vec<Vec<Word>>> {
-    let engine = OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(lang))?)?;
+fn recognize(engine: &OcrEngine, g: &Gray) -> Result<Vec<Vec<Word>>> {
+    if g.w == 0 || g.h == 0 || g.px.len() < g.w * g.h {
+        return Ok(vec![]);
+    }
     let w = DataWriter::new()?;
     w.WriteBytes(&g.px)?;
     let bmp = SoftwareBitmap::CreateCopyFromBuffer(&w.DetachBuffer()?, BitmapPixelFormat::Gray8, g.w as i32, g.h as i32)?;
@@ -83,12 +110,30 @@ fn recognize(lang: &str, g: &Gray) -> Result<Vec<Vec<Word>>> {
     Ok(out)
 }
 
+fn ensure_engine(engines: &mut [Option<OcrEngine>; 2], i: usize) -> Result<&OcrEngine> {
+    if engines[i].is_none() {
+        engines[i] = Some(OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(LANGS[i]))?)?);
+    }
+    Ok(engines[i].as_ref().unwrap())
+}
+
 impl Shot {
-    /// Часть снимка. Прямоугольник — в пикселях снимка.
-    fn cut(&self, r: RECT) -> Option<Shot> {
+    /// Часть снимка. Прямоугольник — в пикселях снимка. Возвращает вырезку и фактический `x0`.
+    fn cut_at(&self, r: RECT) -> Option<(Shot, usize)> {
         let fit = |v: i32, max: usize| (v.max(0) as usize).min(max);
         let (x0, x1, y0, y1) = (fit(r.left, self.w), fit(r.right, self.w), fit(r.top, self.h), fit(r.bottom, self.h));
         if x1 < x0 + 200 || y1 < y0 + 200 {
+            return None;
+        }
+        let px = (y0..y1).flat_map(|y| &self.px[(y * self.w + x0) * 4..(y * self.w + x1) * 4]).copied().collect();
+        Some((Shot { w: x1 - x0, h: y1 - y0, px }, x0))
+    }
+
+    /// Безопасная под-вырезка без жёсткого порога `>= 200` (для fallback `ocr::book` внутри `part`).
+    fn cut_sub(&self, x0: usize, x1: usize, y0: usize, y1: usize) -> Option<Shot> {
+        let (x0, x1) = (x0.min(self.w), x1.min(self.w));
+        let (y0, y1) = (y0.min(self.h), y1.min(self.h));
+        if x1 <= x0 + 64 || y1 <= y0 + 64 {
             return None;
         }
         let px = (y0..y1).flat_map(|y| &self.px[(y * self.w + x0) * 4..(y * self.w + x1) * 4]).copied().collect();
@@ -96,7 +141,7 @@ impl Shot {
     }
 }
 
-fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
+fn ensure_winrt() {
     // Среду WinRT держим до конца работы программы. Если включать её только для этого потока, Windows после него
     // выгружает распознавание текста, а сохранённые ссылки на него остаются, и следующее чтение роняет программу.
     static WINRT: std::sync::Once = std::sync::Once::new();
@@ -105,38 +150,217 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
             log(&format!("WinRT: {e}"));
         }
     });
-    let t = Instant::now();
-    let have: Vec<usize> = (0..LANGS.len()).filter(|&i| Language::CreateLanguage(&HSTRING::from(LANGS[i])).and_then(|l| OcrEngine::IsLanguageSupported(&l)).unwrap_or(false)).collect();
+}
+
+fn init_winrt() -> std::result::Result<(Vec<usize>, usize), String> {
+    ensure_winrt();
+    let have: Vec<usize> = (0..LANGS.len())
+        .filter(|&i| Language::CreateLanguage(&HSTRING::from(LANGS[i])).and_then(|l| OcrEngine::IsLanguageSupported(&l)).unwrap_or(false))
+        .collect();
     if have.is_empty() {
         return Err("В Windows нет распознавания текста для русского и английского. Открой «Параметры» → «Время и язык» → «Язык и регион» и добавь языку игры распознавание текста (OCR).".into());
     }
-    let max = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
-    let g = scan::prepare(&shot.px, shot.w, shot.h, max);
-    let shrink = shot.w as f32 / g.w as f32;
-    drop(shot);
-    let names = Names::new(pack, market);
+    let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
+    Ok((have, max_dim))
+}
+
+struct BookFallback {
+    part: Shot,
+    layout: BookLayout,
+    cap_x0: usize,
+    rel_book: RECT,
+    bar: bool,
+    card_right: Option<i32>,
+}
+
+fn prepare_book_fallback(shot: &Shot, rel_cap: RECT, rel_book: RECT) -> Option<BookFallback> {
+    let (part, cap_x0) = shot.cut_at(rel_cap)?;
+    if !scan::looks_like_book(&part.px, part.w, part.h) {
+        return None;
+    }
+    let layout = scan::segment_book(&part.px, part.w, part.h, shot.h, cap_x0);
+    let bar = match layout.card_right_game_x {
+        Some(gx) => scan::bar_near(&shot.px, shot.w, shot.h, gx),
+        None => scan::bar(&shot.px, shot.w, shot.h),
+    };
+    let card_right = layout.card_right_game_x.map(|x| x as i32);
+    Some(BookFallback { part, layout, cap_x0, rel_book, bar, card_right })
+}
+
+fn work_waters(sheet: &crate::waters::WatersSheet) -> std::result::Result<Option<crate::waters::Report>, String> {
+    let (have, _) = init_winrt()?;
+    let t = Instant::now();
     let last = LAST.load(Ordering::Relaxed);
     let mut order = have.clone();
     order.sort_by_key(|i| *i != last);
-    let mut best: Vec<Found> = vec![];
-    let mut why = None;
-    for i in order {
-        let lines = match recognize(LANGS[i], &g) {
+
+    let mut engines: [Option<OcrEngine>; 2] = [None, None];
+    let mut best: Option<crate::waters::Report> = None;
+    let mut why: Option<String> = None;
+
+    for (step, &i) in order.iter().enumerate() {
+        let lines = match ensure_engine(&mut engines, i).and_then(|eng| recognize(eng, &sheet.gray)) {
             Ok(l) => l,
             Err(e) => {
-                log(&format!("чтение экрана {}: {e}", LANGS[i]));
+                log(&format!("неизведанные воды {}: {e}", LANGS[i]));
                 why = Some(e.message());
                 continue;
             }
         };
-        let mut f = scan::page(&names, market, &g, EDGE, &lines, |g| recognize(LANGS[i], g).unwrap_or_default(), |s| log(&s));
+        let rep = crate::waters::parse_card(&lines, sheet.rumours_y0, sheet.band2_h);
+        log(&format!(
+            "неизведанные воды {}: {}x{}, шапка={}, строк={}, узнано={} (s1={}), {:.2} с",
+            LANGS[i],
+            sheet.gray.w,
+            sheet.gray.h,
+            rep.header_ok,
+            rep.rumour_lines,
+            rep.matched_lines,
+            rep.stage1_lines,
+            t.elapsed().as_secs_f32()
+        ));
+        let lang_mismatch = rep.matched_lang_idx().is_some_and(|l| l != i);
+        let need_second = !rep.header_ok || rep.matched_lines < rep.rumour_lines || lang_mismatch;
+        if best.as_ref().is_none_or(|b| rep.score() > b.score()) {
+            best = Some(rep);
+        }
+        if step == 0 && !need_second {
+            break;
+        }
+    }
+
+    let Some(best) = best else {
+        return match why {
+            Some(e) => Err(format!("Windows не смогла прочитать экран: {e}")),
+            None => Ok(None),
+        };
+    };
+    if !best.header_ok {
+        return Ok(None);
+    }
+    if best.matched_lines > 0 {
+        let lang_idx = if best.russian { 0 } else { 1 };
+        if have.contains(&lang_idx) {
+            LAST.store(lang_idx, Ordering::Relaxed);
+        }
+    }
+    Ok(Some(best))
+}
+
+fn work(part: Shot, layout: BookLayout, cap_x0: usize, rel_book: RECT, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
+    let t = Instant::now();
+    let (have, max_dim) = init_winrt()?;
+    let names = Names::new(pack, market);
+    let last = LAST.load(Ordering::Relaxed);
+    let mut order = have.clone();
+    order.sort_by_key(|i| *i != last);
+    let has_ru = have.contains(&0);
+
+    let mut engines: [Option<OcrEngine>; 2] = [None, None];
+    let known = |v: &[Found]| v.iter().filter(|f| f.clear()).count();
+    let dx = (rel_book.left.max(0) as usize).saturating_sub(cap_x0) as f32;
+
+    // 1. Новый конвейер: собираем чистый лист ровно 1 раз вне цикла по языкам.
+    let mut best: Vec<Found> = vec![];
+    let mut best_unknown = 0usize;
+    let mut why: Option<String> = None;
+
+    if let Some(sheet) = scan::compose_sheet(&part.px, part.w, part.h, &layout, max_dim) {
+        for &i in &order {
+            let lines = match ensure_engine(&mut engines, i).and_then(|eng| recognize(eng, &sheet.gray)) {
+                Ok(l) => l,
+                Err(e) => {
+                    log(&format!("чтение листа {}: {e}", LANGS[i]));
+                    why = Some(e.message());
+                    continue;
+                }
+            };
+            let mut pass = scan::read_sheet_pass(&names, market, &sheet, &lines, dx, max_dim, |en, crop| {
+                let tl = engines[i].as_ref().and_then(|eng| recognize(eng, crop).ok()).unwrap_or_default();
+                let txt: String = tl.iter().flatten().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                log(&format!("кроп хвоста ({}, {}): {}", LANGS[i], en, txt));
+                if let Some(n) = scan::extract_tail_count(en, &tl) {
+                    return Some(n);
+                }
+                // Если en-US не прочитал изолированное `(1)` — одна попытка через ленивый движок `ru` (не меняя LAST).
+                if i == 1 && has_ru {
+                    if let Ok(ru_eng) = ensure_engine(&mut engines, 0) {
+                        if let Ok(tl_ru) = recognize(ru_eng, crop) {
+                            let txt_ru: String = tl_ru.iter().flatten().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                            log(&format!("кроп хвоста (ru-fallback, {}): {}", en, txt_ru));
+                            return scan::extract_tail_count(en, &tl_ru);
+                        }
+                    }
+                }
+                None
+            });
+            scan::doubt(&mut pass.found, market);
+            let k = known(&pass.found);
+            let active = pass.total_strips.saturating_sub(pass.unknown_strips);
+            log(&format!(
+                "чтение листа {}: {}x{}, полос {} (неизв. {}), строк OCR {}, узнано {}, {:.2} с",
+                LANGS[i],
+                sheet.gray.w,
+                sheet.gray.h,
+                pass.total_strips,
+                pass.unknown_strips,
+                lines.len(),
+                pass.found.len(),
+                t.elapsed().as_secs_f32()
+            ));
+            if (k, pass.found.len()) > (known(&best), best.len()) {
+                best = pass.found;
+                best_unknown = pass.unknown_strips;
+                if k > 0 {
+                    LAST.store(i, Ordering::Relaxed);
+                }
+            } else if k == 0 && best.is_empty() && pass.unknown_strips > best_unknown {
+                best_unknown = pass.unknown_strips;
+            }
+            if i == last && (active == 0 || (k > 0 && k * 2 >= active)) {
+                break;
+            }
+        }
+        drop(sheet);
+        // Если на листе есть узнанные строки ИЛИ все полосы были «Неизвестно», fallback не нужен.
+        if known(&best) > 0 || best_unknown > 0 {
+            drop(part);
+            return Ok(best);
+        }
+    }
+
+    // 2. Резервный классический fallback: вырезаем точный sub-rect `ocr::book` (с безопасным клампом),
+    // чтобы EDGE = 0.96..1.01 совпал с правым краем карточек.
+    let x0 = (rel_book.left.max(0) as usize).saturating_sub(cap_x0);
+    let book_w = (rel_book.right - rel_book.left).max(0) as usize;
+    let book_h = (rel_book.bottom - rel_book.top).max(0) as usize;
+    let Some(sub) = part.cut_sub(x0, x0 + book_w, 0, book_h) else {
+        drop(part);
+        return match why {
+            Some(e) => Err(format!("Windows не смогла прочитать экран: {e}")),
+            None => Ok(vec![]),
+        };
+    };
+    drop(part);
+    let g = scan::prepare(&sub.px, sub.w, sub.h, max_dim);
+    let shrink = sub.w as f32 / g.w as f32;
+    drop(sub);
+
+    for &i in &order {
+        let lines = match ensure_engine(&mut engines, i).and_then(|eng| recognize(eng, &g)) {
+            Ok(l) => l,
+            Err(e) => {
+                log(&format!("чтение экрана (fallback) {}: {e}", LANGS[i]));
+                why = Some(e.message());
+                continue;
+            }
+        };
+        let mut f = scan::page(&names, market, &g, EDGE, &lines, |crop| engines[i].as_ref().and_then(|eng| recognize(eng, crop).ok()).unwrap_or_default(), |s| log(&s));
         if f.is_empty() {
-            log(&format!("чтение экрана {}: на книгу не похоже, строк {}", LANGS[i], lines.len()));
+            log(&format!("чтение экрана (fallback) {}: на книгу не похоже, строк {}", LANGS[i], lines.len()));
         }
         scan::doubt(&mut f, market);
-        log(&format!("чтение экрана {}: снимок {}x{}, строк {}, узнано {}, {:.1} с", LANGS[i], g.w, g.h, lines.len(), f.len(), t.elapsed().as_secs_f32()));
-        // незнакомые строки есть на любом языке, поэтому сравниваем по узнанным
-        let known = |v: &[Found]| v.iter().filter(|f| f.clear()).count();
+        log(&format!("чтение экрана (fallback) {}: снимок {}x{}, строк {}, узнано {}, {:.2} с", LANGS[i], g.w, g.h, lines.len(), f.len(), t.elapsed().as_secs_f32()));
         if (known(&f), f.len()) > (known(&best), best.len()) {
             best = f;
             LAST.store(i, Ordering::Relaxed);
@@ -154,9 +378,9 @@ fn work(shot: Shot, pack: &Pack, market: &Market) -> std::result::Result<Vec<Fou
 
 /// Разобрать снимок игры в отдельном потоке, ответ придёт окну сообщением.
 /// Список открываем, только если курсор на самом окне ритуала или книге и не на вещи. `at` — место курсора
-/// на снимке, `book` — место книги, если курсор был над ней, `nothing` — что сказать в остальных случаях.
+/// на снимке, `book` — пара `(rel_capture, rel_book)` в пикселях окна игры, `nothing` — что сказать в остальных случаях.
 #[allow(clippy::too_many_arguments)]
-pub fn start(hwnd: HWND, gen: u32, source: Source, at: (f32, f32), book: Option<RECT>, nothing: String, pack: &'static Pack, market: Market) {
+pub fn start(hwnd: HWND, gen: u32, source: Source, at: (f32, f32), book: Option<(RECT, RECT)>, nothing: String, pack: &'static Pack, market: Market) {
     let target = hwnd.0 as isize;
     let started = std::thread::Builder::new().name("ocr".into()).stack_size(1 << 20).spawn(move || {
         let t = Instant::now();
@@ -165,7 +389,7 @@ pub fn start(hwnd: HWND, gen: u32, source: Source, at: (f32, f32), book: Option<
             Source::Capture(r) => match capture(r) {
                 Some(s) => s,
                 None => {
-                    post(target, Reply::Scan(gen, Err("Не удалось сделать снимок экрана.".into()), false));
+                    post(target, Reply::Scan(gen, Err("Не удалось сделать снимок экрана.".into()), false, None));
                     return;
                 }
             },
@@ -176,36 +400,88 @@ pub fn start(hwnd: HWND, gen: u32, source: Source, at: (f32, f32), book: Option<
         if let Some(p) = place {
             log(&format!("окно ритуала видно, курсор: {p:?}"));
         }
-        match (found.filter(|_| place == Some(Under::Window)), book.filter(|_| place != Some(Under::Item))) {
-            (Some((g, seen)), _) => {
-                let known = seen.iter().filter(|s| !s.names.is_empty()).count();
-                log(&format!("ритуал: снимок {}x{}, вещей {}, узнано {known}, {:.2} с", shot.w, shot.h, seen.len(), t.elapsed().as_secs_f32()));
-                let (w, h) = (g.cell * COLS as f32, g.cell * ROWS as f32);
-                drop(shot);
-                post(target, Reply::Ritual(gen, seen, RECT { left: g.x as i32, top: g.y as i32, right: (g.x + w) as i32, bottom: (g.y + h) as i32 }));
-            }
-            (None, Some(b)) => {
-                let bar = scan::bar(&shot.px, shot.w, shot.h);
-                let part = shot.cut(b);
-                drop(shot);
-                match part {
-                    None => post(target, Reply::Scan(gen, Err("Окно игры слишком маленькое.".into()), bar)),
-                    Some(s) if !scan::looks_like_book(&s.px, s.w, s.h) => {
-                        log("область книги: пергамент не найден, OCR пропущен");
-                        post(target, Reply::Nothing(gen, nothing));
-                    }
-                    Some(s) => {
-                        let r = work(s, pack, &market);
-                        // книги нет: в этом месте мог быть тайник или описание вещи
-                        let empty = matches!(&r, Ok(f) if f.is_empty());
-                        post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r, bar) });
+        if let Some((g, seen)) = found.filter(|_| place == Some(Under::Window)) {
+            let known = seen.iter().filter(|s| !s.names.is_empty()).count();
+            log(&format!("ритуал: снимок {}x{}, вещей {}, узнано {known}, {:.2} с", shot.w, shot.h, seen.len(), t.elapsed().as_secs_f32()));
+            let (w, h) = (g.cell * COLS as f32, g.cell * ROWS as f32);
+            drop(shot);
+            post(target, Reply::Ritual(gen, seen, RECT { left: g.x as i32, top: g.y as i32, right: (g.x + w) as i32, bottom: (g.y + h) as i32 }));
+            return;
+        }
+
+        let book_allowed = book.filter(|_| place != Some(Under::Item));
+        // Неизведанные воды проверяем ДО книги (< 0.5 мс), чтобы левые кораблики не перехватывались `over_book`/`looks_like_book`.
+        if place != Some(Under::Item) {
+            if let Some(card) = crate::waters::find_card(&shot.px, shot.w, shot.h, at) {
+                ensure_winrt();
+                let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600) as usize;
+                if let Some(sheet) = crate::waters::prepare_card(&shot.px, shot.w, shot.h, &card, max_dim) {
+                    // Если курсор в зоне книги, заранее собираем полный BookFallback ДО `drop(shot)`.
+                    let fallback = book_allowed.and_then(|(rel_cap, rel_book)| prepare_book_fallback(&shot, rel_cap, rel_book));
+                    let card_rect = RECT {
+                        left: card.card.x0 as i32,
+                        top: card.card.y0 as i32,
+                        right: card.card.x1 as i32,
+                        bottom: card.card.y1 as i32,
+                    };
+                    // Полный кадр окна игры (8–33 МБ) освобождается строго ДО WinRT OCR.
+                    drop(shot);
+                    match work_waters(&sheet) {
+                        Ok(Some(rep)) => {
+                            post(target, Reply::Waters(gen, Ok(rep), card_rect));
+                            return;
+                        }
+                        Err(e) => {
+                            post(target, Reply::Waters(gen, Err(e), card_rect));
+                            return;
+                        }
+                        Ok(None) => {
+                            log("неизведанные воды: шапка не подтверждена");
+                            if let Some(fb) = fallback {
+                                let r = work(fb.part, fb.layout, fb.cap_x0, fb.rel_book, pack, &market);
+                                let empty = matches!(&r, Ok(f) if f.is_empty());
+                                post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r, fb.bar, fb.card_right) });
+                            } else {
+                                post(target, Reply::Nothing(gen, nothing));
+                            }
+                            return;
+                        }
                     }
                 }
             }
-            (None, None) => post(target, Reply::Nothing(gen, nothing)),
+        }
+
+        match book_allowed {
+            Some((rel_cap, rel_book)) => {
+                let Some((part, cap_x0)) = shot.cut_at(rel_cap) else {
+                    drop(shot);
+                    post(target, Reply::Scan(gen, Err("Окно игры слишком маленькое.".into()), false, None));
+                    return;
+                };
+                if !scan::looks_like_book(&part.px, part.w, part.h) {
+                    drop(shot);
+                    drop(part);
+                    log("область книги: пергамент не найден, OCR пропущен");
+                    post(target, Reply::Nothing(gen, nothing));
+                    return;
+                }
+                let layout = scan::segment_book(&part.px, part.w, part.h, shot.h, cap_x0);
+                let bar = match layout.card_right_game_x {
+                    Some(gx) => scan::bar_near(&shot.px, shot.w, shot.h, gx),
+                    None => scan::bar(&shot.px, shot.w, shot.h),
+                };
+                let card_right = layout.card_right_game_x.map(|x| x as i32);
+                // Полный кадр окна игры (8–33 МБ) освобождается ДО инициализации WinRT.
+                drop(shot);
+                let r = work(part, layout, cap_x0, rel_book, pack, &market);
+                // книги нет: в этом месте мог быть тайник или описание вещи
+                let empty = matches!(&r, Ok(f) if f.is_empty());
+                post(target, if empty { Reply::Nothing(gen, nothing) } else { Reply::Scan(gen, r, bar, card_right) });
+            }
+            None => post(target, Reply::Nothing(gen, nothing)),
         }
     });
     if let Err(e) = started {
-        post(target, Reply::Scan(gen, Err(format!("Не удалось начать чтение экрана: {e}")), false));
+        post(target, Reply::Scan(gen, Err(format!("Не удалось начать чтение экрана: {e}")), false, None));
     }
 }

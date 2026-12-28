@@ -168,20 +168,32 @@ pub fn unknown(pack: &Pack, quotes: &Quotes, league: &str, seen: &[Seen], now: u
     out
 }
 
-/// Камень умения в базе цен: «Repulsion (Level 20)» или «Concussive Runes (Support)» -> имя на trade2 и уровень.
+/// Камень умения в базе цен: «Repulsion (Level 20)», «Repulsion (Skill)» или «Concussive Runes (Support)» -> имя на trade2 и уровень.
 /// Неогранённые камни — товары биржи, хотя уровень в названии есть и у них.
 pub fn gem(name: &str) -> Option<(&str, Option<u32>)> {
-    if let Some(n) = name.strip_suffix(" (Support)") {
+    if let Some(n) = name.strip_suffix(" (Support)").or_else(|| name.strip_suffix(" (Skill)")) {
         return Some((n, None));
     }
     let (n, level) = name.strip_suffix(')')?.split_once(" (Level ")?;
     (!n.starts_with("Uncut ")).then_some((n, Some(level.parse().ok()?)))
 }
 
-/// Награды книги экспедиции, о цене которых не известно ничего: умения и уникальные вещи.
+/// Награды книги экспедиции, о цене которых не известно ничего: умения (включая ур. 1–20) и уникальные вещи.
 pub fn unpriced_book(pack: &Pack, list: &[crate::scan::Priced]) -> Vec<String> {
     let ask = |n: &str| gem(n).is_some() || pack.item(Ns::Unique, n).is_some();
-    let mut out: Vec<String> = list.iter().filter(|p| p.each.is_none() && !p.unsold && ask(&p.found.en)).map(|p| p.found.en.clone()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for p in list {
+        if let Some(base) = p.found.en.strip_suffix(" (Skill)") {
+            if p.need_low {
+                out.push(p.found.en.clone());
+            }
+            if p.need_high {
+                out.push(format!("{base} (Level 20)"));
+            }
+        } else if p.each.is_none() && !p.unsold && ask(&p.found.en) {
+            out.push(p.found.en.clone());
+        }
+    }
     out.sort();
     out.dedup();
     out

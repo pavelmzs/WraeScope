@@ -189,6 +189,8 @@ pub struct Panel {
     pub scan: Option<Vec<crate::scan::Priced>>,
     /// Награды ритуала и пояснение, если цены не узнать.
     pub ritual: Option<Vec<crate::uniq::Reward>>,
+    /// Карточка «Неизведанные воды» («Слухи об острове»).
+    pub waters: Option<crate::waters::PricedReport>,
     /// Сколько разных вещей в нём без цены и что с их поиском.
     pub unpriced: usize,
     pub hunt: Hunt,
@@ -245,6 +247,7 @@ impl Panel {
             message: None,
             scan: None,
             ritual: None,
+            waters: None,
             unpriced: 0,
             hunt: Hunt::None,
             strange: vec![],
@@ -317,7 +320,12 @@ impl Panel {
             c.shadow(full, 10.0, MARGIN - 1.0, 0.5);
             c.fill(full, 10.0, BG);
         });
-        let ru = self.item.as_ref().map_or(true, |i| i.russian);
+        let ru = self
+            .item
+            .as_ref()
+            .map(|i| i.russian)
+            .or_else(|| self.waters.as_ref().map(|w| w.report.russian))
+            .unwrap_or(true);
         let t = |r: &'static str, e: &'static str| if ru { r } else { e };
         let mut y = MARGIN;
 
@@ -397,6 +405,7 @@ impl Panel {
             Some(i) => (i.base.clone(), rarity_color(i)),
             None if self.ritual.is_some() => (t("Награды ритуала", "Ritual rewards").to_string(), TEXT),
             None if self.scan.is_some() => (t("Награды экспедиции", "Expedition rewards").to_string(), TEXT),
+            None if self.waters.is_some() => (t("Неизведанные воды", "Uncharted Waters").to_string(), TEXT),
             None if ch_open => (format!("WraeScope  ·  {}", crate::update::named_channel(self.channel)), TEXT),
             None => (t("Предмет не прочитан", "Item not read").to_string(), TEXT),
         };
@@ -429,12 +438,17 @@ impl Panel {
         }
         if let Some(list) = self.scan.clone().filter(|l| !l.is_empty()) {
             y = scan_rows(c, &list, market, x0, y, width);
-            y = self.hunt_button(c, x0, y, width);
+            y = self.hunt_button(c, x0, y, width, ru);
         }
         if let Some(list) = self.ritual.take() {
             y = ritual_rows(c, &list, &self.strange, market, x0, y, width);
             self.ritual = Some(list);
-            y = self.hunt_button(c, x0, y, width);
+            y = self.hunt_button(c, x0, y, width, ru);
+        }
+        if let Some(w) = self.waters.take() {
+            y = waters_rows(c, &w, market, x0, y, width);
+            self.waters = Some(w);
+            y = self.hunt_button(c, x0, y, width, ru);
         }
         if let Some(plan) = self.plan.clone() {
             y = self.item_rows(c, &plan, x0, y, ru);
@@ -953,18 +967,30 @@ impl Panel {
         y + 38.0 + 8.0
     }
 
-    /// Кнопка под наградами ритуала или книги экспедиции. Нет вещей без цены — нет и кнопки.
-    fn hunt_button(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32) -> f32 {
+    /// Кнопка под наградами ритуала, книгой экспедиции или «Неизведанными водами». Нет вещей без цены — нет и кнопки.
+    fn hunt_button(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32, ru: bool) -> f32 {
         let left = self.wait();
         let busy = matches!(self.hunt, Hunt::Site | Hunt::Trade(..));
         if self.unpriced == 0 && !busy {
             return y;
         }
         let s = match &self.hunt {
-            Hunt::Site => "Смотрю цены на сайте…".into(),
-            Hunt::Trade(n, all) => format!("Ищу цены: {} из {all}", (n + 1).min(*all)),
-            _ if left > 0 => format!("Лимит trade2, ещё {}", mmss(left)),
-            _ => format!("Найти цены ({})", self.unpriced),
+            Hunt::Site => if ru { "Смотрю цены на сайте…" } else { "Checking site prices…" }.into(),
+            Hunt::Trade(n, all) => if ru {
+                format!("Ищу цены: {} из {all}", (n + 1).min(*all))
+            } else {
+                format!("Checking prices: {} of {all}", (n + 1).min(*all))
+            },
+            _ if left > 0 => if ru {
+                format!("Лимит trade2, ещё {}", mmss(left))
+            } else {
+                format!("trade2 rate limit, {} left", mmss(left))
+            },
+            _ => if ru {
+                format!("Найти цены ({})", self.unpriced)
+            } else {
+                format!("Find prices ({})", self.unpriced)
+            },
         };
         let w = (width - 20.0).min(300.0);
         let r = Rect::new(x0 + (width - w) / 2.0, y + 2.0, w, 38.0);
@@ -1302,9 +1328,17 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
     for (i, p) in list.iter().enumerate() {
         let top = best == Some(i);
         let f = &p.found;
-        // под названием — только то, что меняет доверие к цене
+        let lo = p.total();
+        let hi = p.total_high();
+        let has_range = matches!((lo, hi), (Some(a), Some(b)) if b > a * 1.05);
+        let up_to = lo.is_none() && hi.is_some();
+        let has_price = lo.is_some() || hi.is_some();
+        // под названием — только то, что меняет доверие к цене или поясняет диапазон
         let mut notes: Vec<String> = vec![];
-        if let (Some(e), true) = (p.each, f.count > 1) {
+        if let Some(n) = &p.note {
+            notes.push(n.clone());
+        }
+        if let (Some(e), true) = (p.each, f.count > 1 && !has_range) {
             let (v, u) = pretty(e, m.divine);
             notes.push(format!("{v} {u} за штуку"));
         }
@@ -1319,23 +1353,40 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
         c.fill(r, 6.0, if top { Color(0xE0AE4F, 0.2) } else { CARD });
         let name = if f.count > 1 { format!("{}× {}", f.count, f.name) } else { f.name.clone() };
         // «Уровень умения 20: Кольцо морозного пламени» обычным шрифтом не помещается
-        let (room, usual) = (r.w - 100.0, if top { F_BOLD } else { F_ROW });
+        let price_pad = if has_range { 148.0 } else if up_to { 116.0 } else { 100.0 };
+        let (room, usual) = ((r.w - price_pad).max(120.0), if top { F_BOLD } else { F_ROW });
         let f_name = if c.measure(&name, usual, 900.0, false).0 > room { F_SMALL } else { usual };
-        c.text(&name, f_name, Rect::new(left + 4.0, y, room, 26.0), Align::Left, false, if p.each.is_some() { TEXT } else { DIM });
+        let name_col = if p.special { RUNE } else if has_price { TEXT } else { DIM };
+        c.text(&name, f_name, Rect::new(left + 4.0, y, room, 26.0), Align::Left, false, name_col);
         if !notes.is_empty() {
-            let col = if p.thin || f.unsure { BAD } else { DIM };
+            let col = if p.thin || f.unsure { BAD } else if p.special { RUNE } else { DIM };
             c.text(&notes.join("  ·  "), F_SMALL, Rect::new(left + 4.0, y + 21.0, r.w - 20.0, 16.0), Align::Left, false, col);
         }
-        if let Some(t) = p.total() {
-            let (v, u) = pretty(t, m.divine);
-            c.text(&v, F_BOLD, Rect::new(right - 104.0, y, 70.0, 26.0), Align::Right, false, if top { GOLD } else { TEXT });
-            if coin::ready(u) {
-                coin::draw(c, u, right - 16.0, y + 13.0, 20.0, 1.0);
-            } else {
-                c.text(coin::short(u), F_SMALL, Rect::new(right - 30.0, y, 28.0, 26.0), Align::Left, false, GOLD);
+        let tint = if top { GOLD } else { TEXT };
+        match (lo, hi) {
+            (Some(a), Some(b)) if b > a * 1.05 => {
+                let x = coins(c, b, m.divine, right, y, tint);
+                c.text("–", F_ROW, Rect::new(x - 13.0, y, 12.0, 26.0), Align::Center, false, DIM);
+                let ((va, ua), ub) = (pretty(a, m.divine), pretty(b, m.divine).1);
+                if ua == ub {
+                    c.text(&va, F_BOLD, Rect::new(x - 78.0, y, 64.0, 26.0), Align::Right, false, tint);
+                } else {
+                    coins(c, a, m.divine, x - 14.0, y, tint);
+                }
             }
-        } else {
-            c.text(if p.unsold { "не продают" } else if m.len() == 0 { "жду цены" } else { "нет цены" }, F_SMALL, Rect::new(right - 84.0, y, 80.0, 26.0), Align::Right, false, FAINT);
+            (Some(t), _) => {
+                coins(c, t, m.divine, right, y, tint);
+            }
+            (None, Some(b)) => {
+                let x = coins(c, b, m.divine, right, y, DIM);
+                c.text("до", F_SMALL, Rect::new(x - 24.0, y, 22.0, 26.0), Align::Right, false, DIM);
+            }
+            (None, None) if p.special => {
+                c.text("особая", F_SMALL, Rect::new(right - 84.0, y, 80.0, 26.0), Align::Right, false, RUNE);
+            }
+            (None, None) => {
+                c.text(if p.unsold { "не продают" } else if m.len() == 0 { "жду цены" } else { "нет цены" }, F_SMALL, Rect::new(right - 84.0, y, 80.0, 26.0), Align::Right, false, FAINT);
+            }
         }
         y += h + 4.0;
     }
@@ -1349,6 +1400,191 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
     if list.iter().any(|p| p.lots) {
         y += 16.0;
         c.text("Умения и уникальные вещи: цена по самым дешёвым лотам trade2", F_SMALL, Rect::new(left, y, right - left, 18.0), Align::Center, false, FAINT);
+    }
+    y + 22.0
+}
+
+fn tier_color(t: crate::waters::Tier) -> Color {
+    match t {
+        crate::waters::Tier::S => GOLD,
+        crate::waters::Tier::A => RUNE,
+        crate::waters::Tier::BPlus => GOOD,
+        crate::waters::Tier::B => MOD,
+        crate::waters::Tier::C => DIM,
+    }
+}
+
+fn tag_color(t: crate::waters::Tag) -> Color {
+    match t {
+        crate::waters::Tag::XpOnly => BAD,
+        crate::waters::Tag::GoldOnly => GOLD,
+        crate::waters::Tag::FreeReveal => GOOD,
+        crate::waters::Tag::NoXpLoss => RUNE,
+        crate::waters::Tag::None => DIM,
+    }
+}
+
+/// Карточка «Неизведанные воды» («Слухи об острове»): вердикт кластера, цена журнала и список островов.
+fn waters_rows(c: &mut Canvas, w: &crate::waters::PricedReport, m: &Market, x0: f32, mut y: f32, width: f32) -> f32 {
+    let ru = w.report.russian;
+    let card_x = x0 + 10.0;
+    let card_w = width - 20.0;
+    let inner_x = card_x + 10.0;
+    let inner_w = card_w - 20.0;
+
+    // 1. Верхняя сводная плашка кластера + цена Expedition Logbook
+    let accent = tier_color(w.report.verdict.accent_tier());
+    let verdict_s = w.report.verdict.text(ru);
+    let vh = c.measure(verdict_s, F_BOLD, inner_w, true).1.max(18.0);
+    let logbook_label = if ru { "Журнал экспедиции" } else { "Expedition Logbook" };
+    let sum_h = 8.0 + vh + 6.0 + 20.0 + 6.0;
+    let sum_r = Rect::new(card_x, y, card_w, sum_h);
+    c.fill(sum_r, 7.0, Color(accent.0, 0.14));
+    c.stroke(sum_r, 7.0, 1.0, Color(accent.0, 0.48));
+    c.text(verdict_s, F_BOLD, Rect::new(inner_x, y + 8.0, inner_w, vh), Align::Left, true, accent);
+
+    let ly = y + 8.0 + vh + 6.0;
+    c.text(logbook_label, F_SMALL, Rect::new(inner_x, ly, inner_w - 110.0, 20.0), Align::Left, false, DIM);
+    match w.logbook_ex {
+        Some(ex) => {
+            let (val, unit) = pretty(ex, m.divine);
+            let mut price_txt = format!("~{val} {}", coin::short(unit));
+            if w.logbook_old {
+                price_txt.push_str(if ru { " (устар.)" } else { " (stale)" });
+            }
+            c.text(&price_txt, F_LABEL, Rect::new(inner_x, ly, inner_w, 20.0), Align::Right, false, if w.logbook_old { BAD } else { GOLD });
+        }
+        None => {
+            let dash = if m.len() == 0 { if ru { "жду цены" } else { "loading…" } } else { "—" };
+            c.text(dash, F_SMALL, Rect::new(inner_x, ly, inner_w, 20.0), Align::Right, false, FAINT);
+        }
+    }
+    y += sum_h + 6.0;
+
+    // 2. Если шапка подтверждена, но слухи не прочитались (например, чат поверх текста)
+    if w.islands.is_empty() {
+        let msg = if ru {
+            "Карточка распознана, но слухи не прочитались — убедитесь, что чат не перекрывает пергамент."
+        } else {
+            "Card detected, but rumours could not be read — make sure chat isn't covering the parchment."
+        };
+        let mh = c.measure(msg, F_SMALL, inner_w, true).1.max(20.0);
+        let r = Rect::new(card_x, y, card_w, mh + 16.0);
+        c.fill(r, 6.0, CARD);
+        c.text(msg, F_SMALL, Rect::new(inner_x, y + 8.0, inner_w, mh), Align::Center, true, DIM);
+        y += r.h + 8.0;
+    }
+
+    // 3. Карточки распознанных островов (отсортированы по убыванию ценности)
+    for item in &w.islands {
+        let isl = item.matched.island();
+        let tc = tier_color(isl.tier);
+        let tier_txt = isl.tier.label();
+        let kind_txt = isl.kind.label(ru);
+        let kind_w = c.measure(kind_txt, F_TINY, 100.0, false).0.ceil() + 4.0;
+        let title = if item.matched.count > 1 {
+            format!("×{} {}", item.matched.count, isl.name(ru))
+        } else {
+            isl.name(ru).to_string()
+        };
+        let badge_w = 24.0;
+        let title_w = (inner_w - badge_w - 8.0 - kind_w - 6.0).max(80.0);
+        let title_h = c.measure(&title, F_BOLD, title_w, true).1.max(18.0);
+
+        let rumour_s = if ru { format!("«{}»", isl.rumour_ru) } else { format!("\"{}\"", isl.rumour_en) };
+        let tag_badge = isl.tag.badge(ru);
+        let sum_txt = isl.summary(ru);
+        let sum_text_h = c.measure(sum_txt, F_SMALL, inner_w, true).1.max(16.0);
+
+        let drops_txt = if item.drops.is_empty() {
+            None
+        } else {
+            let parts: Vec<String> = item
+                .drops
+                .iter()
+                .map(|d| {
+                    let (v, u) = pretty(d.ex, m.divine);
+                    format!("{} ~{} {}", d.name, v, coin::short(u))
+                })
+                .collect();
+            Some(parts.join("  ·  "))
+        };
+        let drops_h = drops_txt.as_ref().map_or(0.0, |s| c.measure(s, F_SMALL, inner_w, true).1.max(16.0) + 5.0);
+
+        let ch = 8.0 + title_h + 4.0 + 16.0 + 4.0 + sum_text_h + drops_h + 8.0;
+        let r = Rect::new(card_x, y, card_w, ch);
+        c.fill(r, 6.0, CARD);
+        c.stroke(r, 6.0, 1.0, Color(if isl.tier == crate::waters::Tier::S { GOLD.0 } else { LINE.0 }, if isl.tier == crate::waters::Tier::S { 0.45 } else { 0.7 }));
+
+        // Строка 1: бейдж тира + название + тип
+        let mut cy = y + 8.0;
+        let br = Rect::new(inner_x, cy + 1.0, badge_w, 16.0);
+        c.fill(br, 4.0, Color(tc.0, 0.20));
+        c.stroke(br, 4.0, 1.0, Color(tc.0, 0.55));
+        c.text(tier_txt, F_TINY, br, Align::Center, false, tc);
+        c.text(&title, F_BOLD, Rect::new(inner_x + badge_w + 8.0, cy, title_w, title_h), Align::Left, true, TEXT);
+        c.text(kind_txt, F_TINY, Rect::new(inner_x + inner_w - kind_w, cy + 2.0, kind_w, 16.0), Align::Right, false, DIM);
+        cy += title_h + 4.0;
+
+        // Строка 2: слух (без курсива: F_SMALL + DIM в кавычках) + спецбейдж справа при наличии
+        let mut rum_w = inner_w;
+        if let Some(tag_s) = tag_badge {
+            let tw = c.measure(tag_s, F_TINY, 160.0, false).0.ceil() + 10.0;
+            let tr = Rect::new(inner_x + inner_w - tw, cy, tw, 15.0);
+            let tcol = tag_color(isl.tag);
+            c.fill(tr, 4.0, Color(tcol.0, 0.16));
+            c.stroke(tr, 4.0, 1.0, Color(tcol.0, 0.48));
+            c.text(tag_s, F_TINY, tr, Align::Center, false, tcol);
+            rum_w = (inner_w - tw - 6.0).max(60.0);
+        }
+        c.text(&rumour_s, F_SMALL, Rect::new(inner_x, cy, rum_w, 16.0), Align::Left, false, DIM);
+        cy += 16.0 + 4.0;
+
+        // Строка 3: описание механики / босса
+        c.text(sum_txt, F_SMALL, Rect::new(inner_x, cy, inner_w, sum_text_h), Align::Left, true, TEXT);
+        cy += sum_text_h;
+
+        // Строка 4: живые цены топ-дропа
+        if let Some(ds) = &drops_txt {
+            cy += 5.0;
+            c.text(ds, F_SMALL, Rect::new(inner_x, cy, inner_w, drops_h - 5.0), Align::Left, true, GOLD);
+        }
+        y += ch + 5.0;
+    }
+
+    // 4. Подсказка о неполном распознавании и актуальности курсов
+    if w.report.matched_lines < w.report.rumour_lines {
+        let warn = if ru {
+            format!("Распознано {} из {} строк слухов", w.report.matched_lines, w.report.rumour_lines)
+        } else {
+            format!("Recognized {} of {} rumour lines", w.report.matched_lines, w.report.rumour_lines)
+        };
+        c.text(&warn, F_SMALL, Rect::new(inner_x, y, inner_w, 18.0), Align::Center, false, BAD);
+        y += 18.0;
+    }
+    let now = super::net::now();
+    let when = match (m.len(), m.old(now)) {
+        (0, _) => if ru { "Цены биржи ещё не загружены" } else { "Exchange prices not loaded yet" }.to_string(),
+        (_, true) => if ru {
+            format!("Цены биржи устарели ({})", clock(m.epoch, now))
+        } else {
+            format!("Exchange prices are stale ({})", clock(m.epoch, now))
+        },
+        _ => if ru {
+            format!("Цены биржи за {}", clock(m.epoch, now))
+        } else {
+            format!("Exchange prices as of {}", clock(m.epoch, now))
+        },
+    };
+    c.text(&when, F_SMALL, Rect::new(inner_x, y, inner_w, 18.0), Align::Center, false, if m.old(now) { BAD } else { FAINT });
+    if w.islands.iter().any(|i| i.drops.iter().any(|d| d.lots)) {
+        y += 16.0;
+        let lots_note = if ru {
+            "Уникальные вещи: цена по самым дешёвым лотам trade2"
+        } else {
+            "Uniques: price from cheapest trade2 listings"
+        };
+        c.text(lots_note, F_SMALL, Rect::new(inner_x, y, inner_w, 18.0), Align::Center, false, FAINT);
     }
     y + 22.0
 }

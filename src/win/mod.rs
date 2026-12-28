@@ -247,7 +247,7 @@ impl App {
         let _ = self.net.trade.send(TradeJob::Only(self.panel.league.clone()));
         self.sweep = 0; // полный обход прежней лиги прекращён
         self.stop_hunt();
-        if self.panel.scan.is_some() {
+        if self.panel.scan.is_some() || self.panel.waters.is_some() {
             self.redraw();
         }
         if !self.visible || self.panel.item.is_none() {
@@ -386,10 +386,10 @@ impl App {
         self.show();
     }
 
-    /// Курсор там, где в экспедиции открывается книга «Рунотворческие комбинации».
+    /// Курсор там, где в экспедиции открывается книга «Рунотворческие комбинации» (включая скроллбар).
     fn over_book(&self) -> bool {
         let mut p = POINT::default();
-        let b = ocr::book(self.area().0);
+        let b = ocr::book_hit(self.area().0);
         unsafe { GetCursorPos(&mut p) }.is_ok() && p.x >= b.left && p.x < b.right && p.y >= b.top && p.y < b.bottom
     }
 
@@ -410,14 +410,14 @@ impl App {
         self.front |= self.from_game;
         unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) }; // старые нажатия не считаем
         let a = self.area().0;
-        let ah = (a.bottom - a.top).max(1) as f32;
-        let rel_y = (at.y - a.top) as f32 / ah;
-        let in_zone = book || (0.05..=0.90).contains(&rel_y);
+        let in_zone = book || (a.left <= at.x && at.x < a.right && a.top <= at.y && at.y < a.bottom);
         if !in_zone || (self.cfg.only_in_game && !self.from_game) {
             return self.nothing(nothing);
         }
+        let cap = ocr::book_capture(a);
         let b = ocr::book(a);
-        let b = book.then_some(RECT { left: b.left - a.left, top: b.top - a.top, right: b.right - a.left, bottom: b.bottom - a.top });
+        let rel = |r: RECT| RECT { left: r.left - a.left, top: r.top - a.top, right: r.right - a.left, bottom: r.bottom - a.top };
+        let b = book.then_some((rel(cap), rel(b)));
         // свои окна не должны попасть на снимок и закрыть награды
         let ours = self.visible || !self.marks.is_empty();
         self.unmark();
@@ -430,7 +430,7 @@ impl App {
             }
             match shot {
                 Some(s) => ocr::Source::Ready(s),
-                None => return self.listed(Err("Не удалось сделать снимок экрана.".into()), false),
+                None => return self.listed(Err("Не удалось сделать снимок экрана.".into()), false, None),
             }
         } else {
             // когда окно и плашки скрыты, не трогаем DwmFlush и делаем BitBlt в фоновом потоке ocr
@@ -455,9 +455,13 @@ impl App {
         if !self.cfg.labels {
             return;
         }
+        let game_h = {
+            let a = self.area().0;
+            (a.bottom - a.top).max(1) as f32
+        };
         let (side, font) = match &spot {
             Spot::Ritual(at, _) => (marks::Side::Corner, at.2 * 0.2),
-            Spot::Book(at, _) => (marks::Side::Right, at.2 * 0.026),
+            Spot::Book(_, _) => (marks::Side::Right, (game_h * 0.457 * 0.026).round()),
             Spot::None => return,
         };
         self.spot = spot;
@@ -479,8 +483,8 @@ impl App {
         crate::scan::price(&self.market, rows, |n| self.quotes.get(&league, n, now).cloned())
     }
 
-    /// `bar` — у книги видна полоса прокрутки.
-    fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>, bar: bool) {
+    /// `bar` — у книги видна полоса прокрутки, `card_right` — правый край карточек в координатах окна игры.
+    fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>, bar: bool, card_right: Option<i32>) {
         self.forget_ritual();
         let old: Vec<_> = self.panel.scan.take().unwrap_or_default().into_iter().map(|x| x.found).collect();
         let p = &mut self.panel;
@@ -520,20 +524,21 @@ impl App {
         }
         let fresh = !self.visible;
         self.show();
+        let a = self.area().0;
+        let b = ocr::book(a);
+        let right = card_right.map(|x| a.left + x).unwrap_or(b.right).min(a.right).max(b.left);
         if fresh {
             // справа от книги и от плашек с ценами её строк
-            let a = self.area().0;
-            let b = ocr::book(a);
-            self.beside(b, b.right + (a.bottom - a.top) / 13);
+            let b_actual = RECT { left: b.left, top: b.top, right, bottom: ocr::book_capture(a).bottom };
+            self.beside(b_actual, right + (a.bottom - a.top) / 13);
             self.redraw();
         }
-        let b = ocr::book(self.area().0);
-        self.mark(Spot::Book((b.left as f32, b.top as f32, (b.right - b.left) as f32), rows));
+        self.mark(Spot::Book((b.left as f32, b.top as f32, (right - b.left) as f32), rows));
     }
 
     /// Нет ни предмета, ни списка: сказать об этом.
     fn nothing(&mut self, why: String) {
-        self.listed(Err(why), false);
+        self.listed(Err(why), false, None);
         self.panel.scan = None;
         self.panel.unpriced = 0;
         self.redraw();
@@ -542,7 +547,7 @@ impl App {
     /// Награды ритуала узнаны по значкам. `at` — место сетки на снимке игры.
     fn ritual(&mut self, seen: Vec<crate::icons::Seen>, at: RECT) {
         let fresh = !self.visible;
-        self.listed(Ok(vec![]), false);
+        self.listed(Ok(vec![]), false, None);
         self.panel.message = seen.is_empty().then(|| "В окне «Дары» пусто.".into());
         self.panel.scan = None;
         self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.span()).collect();
@@ -586,7 +591,62 @@ impl App {
         uniq::rewards(self.pack, &self.market, &self.quotes, &self.league(), &self.seen_items, net::now())
     }
 
+    fn price_waters(&self, report: crate::waters::Report) -> crate::waters::PricedReport {
+        crate::waters::price(self.pack, &self.market, &self.quotes, &self.league(), net::now(), report)
+    }
+
+    /// Карточка «Неизведанные воды» прочитана: показать вердикт, цену журнала и топ-дроп рядом с карточкой.
+    fn waters(&mut self, res: Result<crate::waters::Report, String>, card: RECT) {
+        let report = match res {
+            Ok(r) => r,
+            Err(e) => {
+                log(&format!("неизведанные воды: {e}"));
+                return self.nothing(e);
+            }
+        };
+        let fresh = !self.visible;
+        self.forget_ritual();
+        let p = &mut self.panel;
+        p.item = None;
+        p.plan = None;
+        p.old = None;
+        p.open = None;
+        p.scan = None;
+        p.dirty = false;
+        p.scroll = 0.0;
+        p.note.clear();
+        p.message = None;
+        p.state = State::Idle;
+        coin::retry();
+        art::retry();
+        self.panel.waters = Some(self.price_waters(report));
+        self.panel.league = self.league();
+        let want = self.unpriced();
+        self.panel.unpriced = want.len();
+        if !want.is_empty() {
+            self.ask_quotes();
+            self.tell(uniq::letter(&self.league(), &[], &want));
+        }
+        self.show();
+        let a = self.area().0;
+        self.frame = area_of(a);
+        let screen_card = RECT {
+            left: a.left + card.left,
+            top: a.top + card.top,
+            right: a.left + card.right,
+            bottom: a.top + card.bottom,
+        };
+        if fresh || self.covers(area_of(screen_card)) {
+            let gap = ((a.bottom - a.top) / 45).max(16);
+            self.beside_card(screen_card, gap);
+            self.redraw();
+        }
+    }
+
     fn unpriced(&self) -> Vec<String> {
+        if let Some(w) = &self.panel.waters {
+            return crate::waters::unpriced(self.pack, &self.market, &self.quotes, &self.league(), net::now(), &w.report);
+        }
         match &self.panel.scan {
             Some(list) => uniq::unpriced_book(self.pack, list),
             None => uniq::unpriced(self.pack, &self.quotes, &self.league(), &self.seen_items, net::now()),
@@ -666,6 +726,7 @@ impl App {
         self.stop_hunt();
         self.panel.unpriced = 0;
         self.panel.ritual = None;
+        self.panel.waters = None;
         self.seen_items.clear();
     }
 
@@ -682,7 +743,10 @@ impl App {
             let found: Vec<_> = s.iter().map(|x| x.found.clone()).collect();
             self.panel.scan = Some(self.price_book(&found));
         }
-        if self.panel.ritual.is_some() || self.panel.scan.is_some() {
+        if let Some(w) = self.panel.waters.as_ref().map(|w| w.report.clone()) {
+            self.panel.waters = Some(self.price_waters(w));
+        }
+        if self.visible && (self.panel.ritual.is_some() || self.panel.scan.is_some() || self.panel.waters.is_some()) {
             self.panel.unpriced = self.unpriced().len();
         }
         self.marks.update(self.tags());
@@ -913,6 +977,21 @@ impl App {
         self.place = Place { right: false, x: left - self.frame.0, y: self.frame.3 / 18 };
     }
 
+    /// Поставить окно справа от карточки, а если справа не помещается — перекинуть влево (вкл. отриц. X монитора).
+    fn beside_card(&mut self, what: RECT, gap: i32) {
+        if let Some(p) = self.kept {
+            self.place = p;
+            if !self.covers(area_of(what)) {
+                return;
+            }
+        }
+        let w = ((self.panel.width() + 2.0 * MARGIN) * self.scale()).ceil() as i32;
+        let scr = screen_of(self.frame);
+        let x = crate::waters::pick_beside_x(what.left, what.right, gap, w, scr.0, scr.0 + scr.2);
+        let y = (what.top - self.frame.1).max(self.frame.3 / 18);
+        self.place = Place { right: false, x: x - self.frame.0, y };
+    }
+
     /// Окно идёт за курсором. Дрожание руки при простом щелчке по заголовку его не сдвигает.
     fn drag_to(&mut self) {
         let (Some((grip, from)), mut c) = (self.moving, POINT::default()) else { return };
@@ -1056,7 +1135,7 @@ impl App {
             return self.hide("Esc или пробел над наградами");
         }
         // список наград без самих наград на экране не нужен, даже если плашки отключены или уже сняты
-        if self.marks.is_empty() && self.panel.item.is_none() && (self.panel.ritual.is_some() || self.panel.scan.is_some()) && self.front && !self.panel.pinned && unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } as u16 & 0x8001 != 0 {
+        if self.marks.is_empty() && self.panel.item.is_none() && (self.panel.ritual.is_some() || self.panel.scan.is_some() || self.panel.waters.is_some()) && self.front && !self.panel.pinned && unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) } as u16 & 0x8001 != 0 {
             return self.hide("пробел");
         }
         if closed || fresh && past && !self.over_grid(p) && (!self.from_game || under == self.game) {
@@ -1583,9 +1662,9 @@ impl App {
                 }
                 return;
             }
-            Reply::Scan(gen, r, bar) => {
+            Reply::Scan(gen, r, bar, card_right) => {
                 if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
-                    self.listed(r, bar);
+                    self.listed(r, bar, card_right);
                 }
                 return;
             }
@@ -1598,6 +1677,12 @@ impl App {
             Reply::Ritual(gen, seen, at) => {
                 if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
                     self.ritual(seen, at);
+                }
+                return;
+            }
+            Reply::Waters(gen, res, card) => {
+                if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
+                    self.waters(res, card);
                 }
                 return;
             }
@@ -1866,7 +1951,7 @@ impl App {
                     if !self.visible {
                         self.from_game = false;
                         self.panel.pinned = true;
-                        if self.panel.item.is_none() && self.panel.ritual.is_none() && self.panel.scan.is_none() && self.panel.message.is_none() {
+                        if self.panel.item.is_none() && self.panel.ritual.is_none() && self.panel.scan.is_none() && self.panel.waters.is_none() && self.panel.message.is_none() {
                             self.panel.message = Some("Оба канала лежат рядом и используют одни и те же настройки, кэш и папку icons/.".into());
                         }
                         self.show();
@@ -2365,7 +2450,7 @@ pub fn run() {
                 let _ = GetCursorPos(&mut at);
                 a.list(true, at, "Под курсором ничего нет.".into());
             } else {
-                a.listed(Ok(demo::rewards(pack, &a.market, &l)), false);
+                a.listed(Ok(demo::rewards(pack, &a.market, &l)), false, None);
             }
         }
         #[cfg(feature = "demo")]

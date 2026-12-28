@@ -21,6 +21,7 @@ mod tests;
 mod trade;
 mod uniq;
 mod update;
+mod waters;
 #[cfg(windows)]
 mod win;
 
