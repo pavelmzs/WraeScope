@@ -17,6 +17,7 @@ use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
 
 pub struct Shot {
     w: usize,
@@ -66,8 +67,23 @@ const EDGE: std::ops::Range<f32> = 0.96..1.01;
 
 /// Снимок прямоугольника экрана. Память игры не трогаем: это обычная картинка с рабочего стола.
 pub fn capture(r: RECT) -> Option<Shot> {
+    capture_min(r, 200)
+}
+
+/// Снимок малого локального ROI вокруг курсора (для автоопределения иконки неопознанного уника).
+pub fn capture_roi(r: RECT) -> Option<Shot> {
+    capture_min(r, 32)
+}
+
+/// Проверка, рисует ли игра собственный программный курсор (системный курсор скрыт).
+pub fn software_cursor() -> bool {
+    let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+    unsafe { GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0) == 0 }
+}
+
+fn capture_min(r: RECT, min_side: i32) -> Option<Shot> {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    if w < 200 || h < 200 {
+    if w < min_side || h < min_side {
         return None;
     }
     unsafe {
@@ -483,5 +499,44 @@ pub fn start(hwnd: HWND, gen: u32, source: Source, at: (f32, f32), book: Option<
     });
     if let Err(e) = started {
         post(target, Reply::Scan(gen, Err(format!("Не удалось начать чтение экрана: {e}")), false, None));
+    }
+}
+
+/// Фоновое распознавание иконки неопознанного уника по малому ROI вокруг курсора.
+/// Гарантированно шлёт `Reply::UnidMatch(gen, ...)` даже при ошибке захвата или запуска потока.
+#[allow(clippy::too_many_arguments)]
+pub fn start_unid(
+    hwnd: HWND,
+    gen: u32,
+    source: Source,
+    cursor_in_roi: (f32, f32),
+    game_w: usize,
+    game_h: usize,
+    candidates: Vec<crate::unid::Candidate>,
+    sockets: u32,
+    software_cursor: bool,
+) {
+    let target = hwnd.0 as isize;
+    let started = std::thread::Builder::new().name("unid".into()).stack_size(512 << 10).spawn(move || {
+        let shot = match source {
+            Source::Ready(s) => s,
+            Source::Capture(r) => match capture_roi(r) {
+                Some(s) => s,
+                None => {
+                    log("unid: не удалось снять локальный ROI");
+                    post(target, Reply::UnidMatch(gen, crate::unid::MatchResult::none(candidates, "capture_roi == None")));
+                    return;
+                }
+            },
+        };
+        let frame = Frame { w: shot.w, h: shot.h, px: &shot.px };
+        let res = crate::unid::match_icon(Icons::shared(), &frame, cursor_in_roi, game_w, game_h, candidates, sockets, software_cursor);
+        drop(shot);
+        log(&res.log_line);
+        post(target, Reply::UnidMatch(gen, res));
+    });
+    if let Err(e) = started {
+        log(&format!("unid: не удалось запустить поток: {e}"));
+        post(target, Reply::UnidMatch(gen, crate::unid::MatchResult::none(vec![], "spawn failed")));
     }
 }

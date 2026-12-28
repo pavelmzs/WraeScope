@@ -173,6 +173,15 @@ impl Pack {
         Some(self.entry(p))
     }
 
+    /// Все записи с данным именем (на случай коллизий русских названий баз, напр. «Барьерный боевой посох»).
+    pub fn items<'a>(&'a self, ns: Ns, name: &str) -> impl Iterator<Item = Entry<'a>> + 'a {
+        let q = norm(name);
+        self.find(self.i, 16, fnv(&q))
+            .filter(move |p| self.u32(*p + 12) == ns as u32)
+            .map(move |p| self.entry(p))
+            .filter(move |e| norm(e.en) == q || norm(e.ru) == q)
+    }
+
     /// Все предметы базы; одна запись может встретиться дважды, по разу на язык.
     pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> + '_ {
         (0..self.i.1).map(|n| self.entry(self.i.0 + n * 16))

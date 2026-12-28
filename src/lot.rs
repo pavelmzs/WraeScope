@@ -298,7 +298,9 @@ impl Lot {
 
     /// Короткая пометка для строки таблицы лотов: видна сразу, без раскрытия.
     pub fn badge(&self, ru: bool) -> Option<&'static str> {
-        if self.twice_corrupted {
+        if self.unidentified && self.corrupted {
+            Some(if ru { "неоп·оскв" } else { "unid·corr" })
+        } else if self.twice_corrupted {
             Some(if ru { "оскв×2" } else { "2×corr" })
         } else if self.corrupted {
             Some(if ru { "оскв" } else { "corr" })

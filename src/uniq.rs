@@ -262,8 +262,11 @@ pub fn expected_sockets(it: &Item, v2_usual: Option<i8>) -> Option<u32> {
         return Some(s as u32);
     }
     match it.unique_en.as_deref() {
-        Some("Morior Invictus") => return Some(4),
-        Some("Tabula Rasa") => return Some(6),
+        Some("Eshtera's Path" | "Safrin's Resolve" | "Zaida's Longevity") => return Some(1),
+        Some("Darkness Enthroned" | "Mahuxotl's Machination") => return Some(2),
+        Some("Serle's Grit") => return Some(3),
+        Some("Morior Invictus" | "Greymake" | "The Bringer of Rain") => return Some(4),
+        Some("Tabula Rasa" | "Atziri's Splendour" | "Skin of the Loyal") => return Some(6),
         _ => {}
     }
     let c = category_usual_sockets(&it.category);
@@ -392,11 +395,14 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         return None;
     }
     let name = it.unique_en.as_deref()?;
+    if matches!(name, "Grand Spectrum" | "Megalomaniac") {
+        return None;
+    }
     let q = quotes.get(league, name, now)?;
     if q.low <= 0.0 || q.varied {
         return None;
     }
-    if plan.rows.iter().any(|r| r.random && r.kind != Kind::Enchant) {
+    if plan.rows.iter().any(|r| r.random && (r.kind != Kind::Enchant || it.category == "Jewel")) {
         return None;
     }
     let v2 = q.v2.as_ref();
@@ -425,6 +431,9 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
 
     let low = scale(low_snap);
     let high = scale(high_snap);
+    if it.unidentified && (crate::unid::is_lottery_name(name, &it.category) || high > low * 1.3 || high >= exp_thresh) {
+        return None;
+    }
     let mid_live = if has_mid { scale(mid_snap).clamp(low, high) } else { 0.0 };
     let mid_eff = if has_mid {
         mid_live
@@ -475,6 +484,9 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             chips.push(if ru { a } else { b }.to_string());
         }
     };
+    if it.unidentified {
+        push_chip("Неопознано", "Unidentified");
+    }
     if it.double_corrupted {
         push_chip("Осквернено ×2", "Double corrupt");
     }
@@ -550,7 +562,11 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
     // Ветка 1: опасное спец-состояние или рискованное осквернение
     if danger_spec || (it.corrupted && !vaal_only && (!plain_corrupted || high > low * 1.3 || high >= exp_thresh)) {
         if it.corrupted && !it.detailed && !vaal_only && !danger_spec {
-            push_chip("Осквернено (Ctrl+Alt+C)", "Corrupted (Ctrl+Alt+C)");
+            if it.unidentified {
+                push_chip("Осквернено", "Corrupted");
+            } else {
+                push_chip("Осквернено (Ctrl+Alt+C)", "Corrupted (Ctrl+Alt+C)");
+            }
         }
         let base_p = if (over_rolled || high_quality) && profile.is_some() {
             profile.unwrap().2
@@ -589,10 +605,9 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         est_snap = low_snap;
         roll_pct_out = None;
         spike_out = false;
+    // Ветка 4: широкий/дорогой, но без профиля роллов
     } else if it.unidentified || !it.detailed || profile.is_none() {
-        // Ветка 4: широкий/дорогой, но без профиля роллов
         if it.unidentified {
-            push_chip("Неопознано", "Unidentified");
             ex = low;
             disp_lo = low;
             disp_hi = high;
@@ -746,7 +761,13 @@ pub struct Sight {
 
 /// Что рассказать сайту об этом поиске. None — цена ничего не говорит о вещи вообще.
 pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found, usual_sockets: Option<u8>) -> Option<Sight> {
+    if it.unidentified {
+        return None;
+    }
     let name = it.unique_en.clone()?;
+    if name == "Grand Spectrum" {
+        return None;
+    }
     if shop.status != Shop::default().status {
         return None;
     }

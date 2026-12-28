@@ -119,6 +119,8 @@ struct App {
     told: std::collections::HashSet<String>,
     /// Награды ритуала на экране.
     seen_items: Vec<crate::icons::Seen>,
+    /// Ожидаемое визуальное автоопределение неопознанного уника (пока фоновый поток `unid` работает).
+    pending_unid: Option<PendingUnid>,
     /// Вещи, которым кнопка «Найти цены» ещё ищет цену.
     hunted: Vec<String>,
     picks: eval::Picks,
@@ -183,6 +185,15 @@ enum Spot {
     Ritual((f32, f32, f32), Vec<(usize, usize)>),
     /// Место книги (x, y, ширина) и строки последнего снимка.
     Book((f32, f32, f32), Vec<crate::scan::Found>),
+}
+
+/// Состояние асинхронного распознавания иконки неопознанного уника, пока панель ещё не мутирована.
+struct PendingUnid {
+    gen: u32,
+    raw: parse::Item,
+    candidates: Vec<crate::unid::Candidate>,
+    at: POINT,
+    cell_px: f32,
 }
 
 /// Место окна, которое выбрал игрок.
@@ -265,6 +276,20 @@ impl App {
         if self.panel.scan.is_some() || self.panel.waters.is_some() {
             self.redraw();
         }
+        if self.panel.picking() {
+            self.panel.gen += 1;
+            self.panel.old = None;
+            self.panel.state = State::Idle;
+            self.panel.item = None;
+            self.panel.plan = None;
+            if let Some(u) = &mut self.panel.unid {
+                u.chosen = None;
+                u.origin = crate::unid::Origin::Pending;
+            }
+            self.ask_quotes();
+            self.redraw();
+            return;
+        }
         if !self.visible || self.panel.item.is_none() {
             return;
         }
@@ -313,8 +338,9 @@ impl App {
             let text = input::clipboard(self.hwnd).ok_or_else(|| "Буфер обмена пуст".to_string());
             #[cfg(feature = "demo")]
             let text = std::env::var("DEMO_ITEM").ok().and_then(|f| std::fs::read_to_string(f).ok()).ok_or(String::from("нет файла")).or(text);
-            return self.finish_check(text, true);
+            return self.finish_check(text, None, true);
         }
+        self.pending_unid = None;
         if self.copying.is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1500)) {
             return;
         }
@@ -348,24 +374,8 @@ impl App {
         self.copying = Some((self.copy_seq, Instant::now()));
     }
 
-    fn finish_check(&mut self, text: Result<String, String>, from_clipboard: bool) {
-        let fg = unsafe { GetForegroundWindow() };
-        if fg != self.seen {
-            self.foreground();
-        }
-        self.from_game = !from_clipboard && is_game(fg);
-        self.front |= self.from_game;
-        let item = text.and_then(|t| parse::parse(self.pack, &t));
-        // программа ждала кнопку (или показала примерную цену), а игрок снова нажал клавишу на той же вещи: это и есть его «Искать»
-        if let (true, State::Ask | State::Approx(_), Ok(new), Some(old)) = (self.visible, &self.panel.state, &item, &self.panel.item) {
-            if format!("{new:?}") == format!("{old:?}") {
-                log("повторное нажатие вместо кнопки");
-                self.press();
-                return self.redraw();
-            }
-        }
+    fn reset_panel(&mut self) {
         let p = &mut self.panel;
-        p.gen += 1;
         p.scroll = 0.0;
         p.dirty = false;
         p.again = None;
@@ -381,8 +391,156 @@ impl App {
         p.message = None;
         p.scan = None;
         self.forget_ritual();
+        self.panel.state = State::Idle;
+    }
+
+    fn finish_check(&mut self, text: Result<String, String>, at: Option<POINT>, from_clipboard: bool) {
+        self.pending_unid = None;
+        let fg = unsafe { GetForegroundWindow() };
+        if fg != self.seen {
+            self.foreground();
+        }
+        let game_fg = is_game(fg);
+        self.from_game = !from_clipboard && game_fg;
+        self.front |= self.from_game;
+        let item = text.and_then(|t| parse::parse(self.pack, &t));
+        // программа ждала кнопку (или показала примерную цену), а игрок снова нажал клавишу на той же вещи: это и есть его «Искать»
+        if let (true, State::Ask | State::Approx(_), Ok(new)) = (self.visible, &self.panel.state, &item) {
+            let same_plain = self.panel.unid.is_none()
+                && self.panel.item.as_ref().is_some_and(|old| format!("{new:?}") == format!("{old:?}"));
+            let same_unid = self.panel.unid.as_ref().is_some_and(|u| {
+                if u.picking || format!("{new:?}") != format!("{:?}", u.raw) {
+                    return false;
+                }
+                if from_clipboard {
+                    return true;
+                }
+                match (at, u.at) {
+                    (Some(cur), Some((ux, uy))) => {
+                        let thr = (0.45 * u.cell_px).clamp(16.0, 40.0) as i32;
+                        (cur.x - ux).abs() <= thr && (cur.y - uy).abs() <= thr
+                    }
+                    _ => false,
+                }
+            });
+            if same_plain || same_unid {
+                log("повторное нажатие вместо кнопки");
+                self.press();
+                return self.redraw();
+            }
+        }
+
+        // Неопознанный уникальный предмет: проверяем кандидатов по базе до сброса панели.
+        if let Ok(ref it) = item {
+            if it.rarity == parse::Rarity::Unique && it.unidentified && it.unique_en.is_none() {
+                let cands = crate::unid::candidates(self.pack, it);
+                let a = self.area().0;
+                let (gw, gh) = ((a.right - a.left).max(1) as usize, (a.bottom - a.top).max(1) as usize);
+                let cell_px = crate::unid::cell_size_1x(gw, gh);
+                if cands.len() == 1 {
+                    let applied = crate::unid::apply(self.pack, it, &cands[0]);
+                    log(&format!("неопознанный уник (1-в-1): {} / {}", applied.name, applied.base_en));
+                    self.panel.gen += 1;
+                    self.reset_panel();
+                    self.panel.unid = Some(crate::unid::Picker::new(
+                        it.clone(),
+                        at.map(|p| (p.x, p.y)),
+                        cell_px,
+                        cands,
+                        Some(0),
+                        None,
+                        crate::unid::Origin::Single,
+                        false,
+                        false,
+                    ));
+                    self.panel.item = Some(applied);
+                    self.panel.plan = None;
+                    self.refresh_prices(false);
+                    self.ask_quotes();
+                    self.ask_maps();
+                    self.panel.league = self.league();
+                    self.replan();
+                    if !self.approx_item() {
+                        self.search();
+                    }
+                    self.show();
+                    return;
+                } else if cands.len() >= 2 {
+                    let in_game_rect = at.is_some_and(|p| p.x >= a.left && p.x < a.right && p.y >= a.top && p.y < a.bottom);
+                    if self.from_game && game_fg && in_game_rect {
+                        let at = at.unwrap();
+                        let (mw, mh) = crate::unid::roi_cells(&it.category);
+                        let rx = ((mw as f32 + 0.7) * cell_px).ceil() as i32;
+                        let ry = ((mh as f32 + 0.7) * cell_px).ceil() as i32;
+                        let roi = RECT {
+                            left: (at.x - rx).max(a.left),
+                            top: (at.y - ry).max(a.top),
+                            right: (at.x + rx).min(a.right),
+                            bottom: (at.y + ry).min(a.bottom),
+                        };
+                        let had_marks = !self.marks.is_empty();
+                        let need_settle = had_marks || (self.visible && stay::overlap((self.pos.0, self.pos.1, self.size.0, self.size.1), area_of(roi)));
+                        let cur_in_roi = ((at.x - roi.left) as f32, (at.y - roi.top) as f32);
+                        let sw_cursor = ocr::software_cursor();
+                        self.panel.gen += 1;
+                        let gen = self.panel.gen;
+                        self.pending_unid = Some(PendingUnid { gen, raw: it.clone(), candidates: cands.clone(), at, cell_px });
+                        if need_settle {
+                            if self.visible {
+                                unsafe {
+                                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                                    let _ = KillTimer(Some(self.hwnd), T_FADE);
+                                    let _ = KillTimer(Some(self.hwnd), T_WATCH);
+                                }
+                                self.visible = false;
+                                self.free_esc();
+                            }
+                            self.unmark();
+                            marks::settle();
+                            match ocr::capture_roi(roi) {
+                                Some(shot) => {
+                                    ocr::start_unid(self.hwnd, gen, ocr::Source::Ready(shot), cur_in_roi, gw, gh, cands, it.sockets, sw_cursor);
+                                    return;
+                                }
+                                None => {
+                                    self.pending_unid = None;
+                                    // fallback: сразу открываем ручной выбор ниже
+                                }
+                            }
+                        } else {
+                            ocr::start_unid(self.hwnd, gen, ocr::Source::Capture(roi), cur_in_roi, gw, gh, cands, it.sockets, sw_cursor);
+                            return;
+                        }
+                    }
+                    // Буфер обмена, вне окна игры или ошибка capture_roi -> сразу сетка «Выбрать предмет» (0 запросов к trade2).
+                    self.panel.gen += 1;
+                    self.reset_panel();
+                    self.panel.unid = Some(crate::unid::Picker::new(
+                        it.clone(),
+                        at.map(|p| (p.x, p.y)),
+                        cell_px,
+                        cands,
+                        None,
+                        None,
+                        crate::unid::Origin::Pending,
+                        true,
+                        false,
+                    ));
+                    self.panel.item = None;
+                    self.panel.plan = None;
+                    self.refresh_prices(false);
+                    self.ask_quotes();
+                    self.panel.league = self.league();
+                    self.show();
+                    return;
+                }
+            }
+        }
+
+        self.panel.gen += 1;
+        self.reset_panel();
+        self.panel.unid = None;
         let p = &mut self.panel;
-        p.state = State::Idle;
         match item {
             Err(e) => {
                 p.item = None;
@@ -511,11 +669,13 @@ impl App {
 
     /// `bar` — у книги видна полоса прокрутки, `card_right` — правый край карточек в координатах окна игры.
     fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>, bar: bool, card_right: Option<i32>) {
+        self.pending_unid = None;
         self.forget_ritual();
         let old: Vec<_> = self.panel.scan.take().unwrap_or_default().into_iter().map(|x| x.found).collect();
         let p = &mut self.panel;
         p.item = None;
         p.plan = None;
+        p.unid = None;
         p.old = None;
         p.open = None;
         p.dirty = false;
@@ -637,10 +797,12 @@ impl App {
             }
         };
         let fresh = !self.visible;
+        self.pending_unid = None;
         self.forget_ritual();
         let p = &mut self.panel;
         p.item = None;
         p.plan = None;
+        p.unid = None;
         p.old = None;
         p.open = None;
         p.scan = None;
@@ -1028,7 +1190,7 @@ impl App {
             self.alpha = 85; // не с нуля: цену видно с первого же кадра
         }
         // вещь, на которую смотрит игрок, своё место не закрывает: в этот раз окно встанет как обычно
-        if fresh && self.kept.is_some() && self.from_game && self.panel.item.is_some() && self.covers((cur.x, cur.y, 1, 1)) {
+        if fresh && self.kept.is_some() && self.from_game && (self.panel.item.is_some() || self.panel.unid.is_some()) && self.covers((cur.x, cur.y, 1, 1)) {
             self.place = Place::usual(self.frame, cur.x);
         }
         self.refresh_channel_state();
@@ -1266,6 +1428,7 @@ impl App {
         }
         log(&format!("окно закрыто: {why}"));
         self.moving = None;
+        self.pending_unid = None;
         self.visible = false;
         self.behind = false;
         self.commit(false);
@@ -1297,7 +1460,7 @@ impl App {
             if c.begin(w, h).is_err() {
                 return;
             }
-            let need = self.panel.draw(&mut c, &self.market, self.pack, view);
+            let need = self.panel.draw(&mut c, &self.market, &self.quotes, self.pack, view);
             let fixed = (need - self.panel.height).abs() < 0.75;
             let over = self.panel.scroll > self.panel.max_scroll;
             self.panel.scroll = self.panel.scroll.clamp(0.0, self.panel.max_scroll);
@@ -1389,6 +1552,80 @@ impl App {
                 }
                 self.changed(true);
                 self.press();
+            }
+            Act::AnyUnid => {
+                for r in self.panel.plan.iter_mut().flat_map(|p| &mut p.rows).filter(|r| r.target == eval::Target::Unidentified) {
+                    r.on = false;
+                }
+                self.changed(true);
+                self.press();
+            }
+            Act::UnidPick => {
+                if let Some(u) = &mut self.panel.unid {
+                    u.picking = true;
+                    self.panel.scroll = 0.0;
+                    self.ask_quotes();
+                }
+            }
+            Act::UnidBack => {
+                if let Some(u) = &mut self.panel.unid {
+                    u.picking = false;
+                    self.panel.scroll = 0.0;
+                }
+            }
+            Act::UnidChoose(idx) => {
+                let already = self.panel.unid.as_ref().is_some_and(|u| u.chosen == Some(idx) && u.origin != crate::unid::Origin::RawBase);
+                if already {
+                    if let Some(u) = &mut self.panel.unid {
+                        u.picking = false;
+                    }
+                    self.panel.scroll = 0.0;
+                } else if let Some((applied, n)) = self.panel.unid.as_ref().and_then(|u| u.candidates.get(idx).map(|c| (crate::unid::apply(self.pack, &u.raw, c), u.candidates.len()))) {
+                    self.panel.gen += 1;
+                    self.panel.old = None;
+                    self.panel.open = None;
+                    self.panel.dirty = false;
+                    self.panel.custom = false;
+                    self.panel.again = None;
+                    self.panel.show_hidden = false;
+                    self.panel.scroll = 0.0;
+                    self.panel.state = State::Idle;
+                    if let Some(u) = &mut self.panel.unid {
+                        u.chosen = Some(idx);
+                        u.picking = false;
+                        u.origin = if n == 1 { crate::unid::Origin::Single } else { crate::unid::Origin::Manual };
+                    }
+                    self.panel.item = Some(applied);
+                    self.panel.plan = None;
+                    self.how = How::Click;
+                    self.replan();
+                    if !self.approx_item() {
+                        self.search();
+                    }
+                }
+            }
+            Act::UnidRaw => {
+                if let Some(raw) = self.panel.unid.as_ref().map(|u| u.raw.clone()) {
+                    self.panel.gen += 1;
+                    self.panel.old = None;
+                    self.panel.open = None;
+                    self.panel.dirty = false;
+                    self.panel.custom = false;
+                    self.panel.again = None;
+                    self.panel.show_hidden = false;
+                    self.panel.scroll = 0.0;
+                    self.panel.state = State::Idle;
+                    if let Some(u) = &mut self.panel.unid {
+                        u.chosen = None;
+                        u.picking = false;
+                        u.origin = crate::unid::Origin::RawBase;
+                    }
+                    self.panel.item = Some(raw);
+                    self.panel.plan = None;
+                    self.how = How::Click;
+                    self.replan();
+                    self.search();
+                }
             }
             Act::Update => return self.upgrade(),
             Act::ChannelBar => {
@@ -1663,7 +1900,7 @@ impl App {
                     Arrived::Same => {}
                 }
                 // цены пришли позже предмета: пересчитать то, что уже на экране
-                if self.visible {
+                if self.visible && !self.panel.picking() {
                     if matches!(self.panel.state, State::Idle | State::Limit | State::Ask | State::Fail(_) | State::Exchange(_)) && self.panel.item.is_some() {
                         // товара нет в курсах этой лиги: как и при проверке, искать лотами
                         if !self.panel.dirty && !self.exchange() && self.panel.item.as_ref().is_some_and(eval::on_exchange) {
@@ -1722,7 +1959,7 @@ impl App {
                     self.swept(true);
                 }
                 self.sync_tray_menu();
-                if here && self.visible && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
+                if here && self.visible && !self.panel.picking() && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
                     self.reweigh();
                 }
             }
@@ -1739,7 +1976,7 @@ impl App {
                     None => log("важность с сайта: файла нет, изучаю рынок сам"),
                 }
                 // предмет на экране ждал этого файла: оценить по нему или начать изучать самим
-                if self.visible && self.panel.item.is_some() && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
+                if self.visible && !self.panel.picking() && self.panel.item.is_some() && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
                     self.reweigh();
                 }
             }
@@ -1759,8 +1996,60 @@ impl App {
                 }
                 match text {
                     Err(why) => self.list(book, at, why),
-                    ok => self.finish_check(ok, false),
+                    ok => self.finish_check(ok, Some(at), false),
                 }
+                return;
+            }
+            Reply::UnidMatch(gen, res) => {
+                let Some(pending) = self.pending_unid.take().filter(|p| p.gen == gen) else { return };
+                if self.from_game && !self.panel.pinned && !is_game(unsafe { GetForegroundWindow() }) {
+                    if !self.visible {
+                        unsafe { SetTimer(Some(self.hwnd), T_REST, REST_MS, None) };
+                    }
+                    return;
+                }
+                let ranked = if res.ranked.is_empty() { pending.candidates } else { res.ranked };
+                self.reset_panel();
+                self.refresh_prices(false);
+                self.ask_quotes();
+                self.ask_maps();
+                self.panel.league = self.league();
+                if let Some(idx) = res.auto.filter(|&i| i < ranked.len()) {
+                    let applied = crate::unid::apply(self.pack, &pending.raw, &ranked[idx]);
+                    log(&format!("неопознанный уник (авто): {} / {}", applied.name, applied.base_en));
+                    self.panel.unid = Some(crate::unid::Picker::new(
+                        pending.raw,
+                        Some((pending.at.x, pending.at.y)),
+                        pending.cell_px,
+                        ranked,
+                        Some(idx),
+                        Some(idx),
+                        crate::unid::Origin::Auto,
+                        false,
+                        res.visual_ranked,
+                    ));
+                    self.panel.item = Some(applied);
+                    self.panel.plan = None;
+                    self.replan();
+                    if !self.approx_item() {
+                        self.search();
+                    }
+                } else {
+                    self.panel.unid = Some(crate::unid::Picker::new(
+                        pending.raw,
+                        Some((pending.at.x, pending.at.y)),
+                        pending.cell_px,
+                        ranked,
+                        None,
+                        None,
+                        crate::unid::Origin::Pending,
+                        true,
+                        res.visual_ranked,
+                    ));
+                    self.panel.item = None;
+                    self.panel.plan = None;
+                }
+                self.show();
                 return;
             }
             Reply::Scan(gen, r, bar, card_right) => {
@@ -2583,6 +2872,7 @@ pub fn run() {
             maps_fast_tries: 0,
             told: Default::default(),
             seen_items: vec![],
+            pending_unid: None,
             picks: eval::Picks::default(),
             sweep: 0,
             sweep_missed: false,

@@ -14,13 +14,28 @@ enum Slot {
 }
 
 /// Столько картинок держим в памяти, остальные лежат на диске.
-const KEEP: usize = 12;
+const KEEP: usize = 24;
 static SLOTS: Mutex<Vec<(String, Slot)>> = Mutex::new(Vec::new());
+
+fn fit_draw(c: &Canvas, i: &Img, r: Rect, alpha: f32) {
+    if i.w == 0 || i.h == 0 {
+        return;
+    }
+    let k = (r.w / i.w as f32).min(r.h / i.h as f32);
+    let (w, h) = (i.w as f32 * k, i.h as f32 * k);
+    c.picture(i, Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h), alpha);
+}
 
 /// Картинка по пути из лота, вписанная в `r` без искажений. Если её ещё нет, встанет в очередь на загрузку.
 pub fn draw(c: &Canvas, path: &str, r: Rect, alpha: f32) {
-    let img = {
-        let Ok(mut s) = SLOTS.lock() else { return };
+    draw_or(c, Some(path), None, r, alpha);
+}
+
+/// Гибридная отрисовка иконки: сначала HD-PNG по `path` (если готов), иначе мгновенный `fallback`
+/// (с сохранением пропорций `aspect fit`) и постановка `path` в очередь загрузки.
+pub fn draw_or(c: &Canvas, path: Option<&str>, fallback: Option<&Img>, r: Rect, alpha: f32) {
+    let img = path.and_then(|path| {
+        let Ok(mut s) = SLOTS.lock() else { return None };
         match s.iter().position(|x| x.0 == path) {
             Some(i) => {
                 // недавно показанное — в конец, вытесняется самое старое
@@ -39,12 +54,17 @@ pub fn draw(c: &Canvas, path: &str, r: Rect, alpha: f32) {
                 None
             }
         }
-    };
+    });
     if let Some(i) = img {
-        let k = (r.w / i.w as f32).min(r.h / i.h as f32);
-        let (w, h) = (i.w as f32 * k, i.h as f32 * k);
-        c.picture(&i, Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h), alpha);
+        fit_draw(c, &i, r, alpha);
+    } else if let Some(fb) = fallback {
+        fit_draw(c, fb, r, alpha);
     }
+}
+
+/// Путь `/gen/image/...` для HD-иконки уника (Этап 5; при отсутствии таблицы рисуется превью из `ritual.bin`).
+pub fn unique_icon_path(_en: &str, _base_en: &str) -> Option<&'static str> {
+    None
 }
 
 /// Не получилось раньше — при следующем предмете пробуем ещё раз.

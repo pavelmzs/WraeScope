@@ -78,6 +78,8 @@ pub enum Reply {
     Ritual(u32, Vec<crate::icons::Seen>, RECT),
     /// Карточка «Неизведанные воды» («Слухи об острове») и её прямоугольник в координатах окна игры.
     Waters(u32, Result<crate::waters::Report, String>, RECT),
+    /// Результат визуального распознавания иконки неопознанного уника под курсором.
+    UnidMatch(u32, crate::unid::MatchResult),
     /// Цены уникальных вещей с сайта. None: сайт молчит или файла у него нет.
     Quotes(Option<crate::uniq::Quotes>, Option<bool>),
     /// Срез рынка карт с сайта. None: сайт молчит или файла у него нет.

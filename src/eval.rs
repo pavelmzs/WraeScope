@@ -13,6 +13,8 @@ pub enum Target {
     Rarity,
     /// «Можно изменить» / «Осквернён».
     Corrupted,
+    /// «Неопознан»: искать только неопознанные экземпляры или любые.
+    Unidentified,
     /// Числовое поле trade2: группа фильтров и имя.
     Num(&'static str, &'static str),
     /// Один или несколько ID одного и того же стата (обычный / расколотый / очернённый).
@@ -621,8 +623,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
             r.score = r.luck().map_or(-1.0, |x| x * 100.0);
             r.own = true;
             r.fixed = it.detailed && !r.random && f.hi - f.lo <= 0.001;
-        } else if unique && it.corrupted && l.kind == Kind::Enchant && f.option == 0 && st.id("enchant").is_some() {
-            // добавлено осквернением: у каждой вещи своё. Помазание амулета (вариант из списка) может сделать любой
+        } else if unique && l.kind == Kind::Enchant && (f.option == 0 && it.corrupted || it.category == "Jewel") && st.id("enchant").is_some() {
+            // добавлено осквернением или собственные чары самоцвета (Allocates на Megalomaniac).
+            // Помазание амулета (option != 0 на Amulet) может сделать любой, его не отмечаем.
             (r.own, r.random, r.score) = (true, true, -1.0);
         } else if unique && l.kind == Kind::Skill {
             // умение дарует сама вещь, а его уровень у разных экземпляров разный
@@ -697,6 +700,9 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     }
     if gear || it.is_gem || unique {
         rows.push(Row::new(Sect::State, if it.corrupted { t("Осквернён", "Corrupted") } else { t("Можно изменить", "Modifiable") }, Target::Corrupted));
+    }
+    if it.unidentified {
+        rows.push(Row::new(Sect::State, t("Неопознан", "Unidentified"), Target::Unidentified));
     }
     rows.sort_by_key(|r| r.sect); // порядок внутри части остаётся как в игре
 
@@ -811,11 +817,19 @@ impl Plan {
                 Target::Rarity => !unique,
                 // осквернённую вещь ищем среди всех: одних осквернённых бывает слишком мало (решение пользователя)
                 Target::Corrupted => !it.corrupted && it.category != "Map",
-                Target::Num(_, "ilvl") => it.rarity == Rarity::Normal && it.ilvl >= 80,
-                Target::Num(_, "rune_sockets") => it.sockets > 2,
+                // неопознанные уники: для лотерейных ищем unid-рынок по умолчанию, для обычных — весь рынок
+                Target::Unidentified => !unique || it.unique_en.is_none() || crate::unid::is_lottery_name(it.unique_en.as_deref().unwrap_or(""), &it.category),
+                Target::Num(_, "ilvl") => (it.rarity == Rarity::Normal && it.ilvl >= 80) || (it.unidentified && it.unique_en.as_deref() == Some("Prism of Belief") && it.ilvl >= 80),
+                Target::Num(_, "rune_sockets") => {
+                    if unique {
+                        (it.exceptional || it.corrupted || it.sockets > 2) && crate::uniq::expected_sockets(it, None).is_some_and(|e| it.sockets > e)
+                    } else {
+                        it.sockets > 2
+                    }
+                }
                 Target::Num(_, "gem_sockets") => it.sockets >= 4,
                 Target::Num(_, "gem_level") => it.gem_level >= 18,
-                Target::Num(_, "quality") => if it.is_gem { it.quality >= 20.0 } else { it.quality > 20.0 && plain },
+                Target::Num(_, "quality") => if it.is_gem { it.quality >= 20.0 } else { it.quality > 20.5 && (plain || unique) },
                 Target::Num(_, "map_tier") => it.base_en.is_empty(),
                 Target::Num("map_filters", _) => true, // и шанс выпадения: Overwolf его тоже отмечает (PoE Overlay II 1.47.0)
                 Target::Num(..) => best.contains(&i),
@@ -1047,8 +1061,10 @@ impl Plan {
             q["name"] = json!(n);
         }
         // У распознанного уника имя однозначно задаёт предмет на trade2 (включая Runemastered/Runeforged версии
-        // и уники со сменившейся базой вроде Zerphi's Serape). `type` нужен только если имени нет.
-        let by_base = self.name_en.is_none() && (self.category.is_none() || self.on(Target::Base));
+        // и уники со сменившейся базой вроде Zerphi's Serape). Исключение — Grand Spectrum, у которого Ruby /
+        // Sapphire / Emerald имеют одно имя, но разную цену: для него `type` обязателен всегда.
+        let need_type = self.name_en.as_deref() == Some("Grand Spectrum");
+        let by_base = need_type || (self.name_en.is_none() && (self.category.is_none() || self.on(Target::Base)));
         match (&self.type_en, by_base, self.category) {
             (Some(b), true, _) => q["type"] = json!(b),
             (_, _, Some(c)) if self.name_en.is_none() => put("type_filters", "category", json!({"option": c})),
@@ -1076,7 +1092,7 @@ impl Plan {
         if self.on(Target::Corrupted) {
             put("misc_filters", "corrupted", json!({"option": if self.corrupted { "true" } else { "false" }}));
         }
-        if it.unidentified {
+        if self.on(Target::Unidentified) {
             put("misc_filters", "identified", json!({"option": "false"}));
         }
         if !shop.currency.is_empty() {

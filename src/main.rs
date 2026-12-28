@@ -20,6 +20,7 @@ mod tags;
 #[cfg(test)]
 mod tests;
 mod trade;
+mod unid;
 mod uniq;
 mod update;
 mod waters;

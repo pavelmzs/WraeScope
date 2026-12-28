@@ -1349,6 +1349,7 @@ fn query_is_what_the_window_shows() {
                         }
                     }
                     Target::Corrupted => assert_eq!(f("misc_filters", "corrupted").is_null(), !r.on, "{n}"),
+                    Target::Unidentified => assert_eq!(f("misc_filters", "identified").is_null(), !r.on, "{n}"),
                     _ => {}
                 }
             }
@@ -2103,8 +2104,11 @@ mod ritual {
         for name in &names {
             if let Some(u) = pack.item(Ns::Unique, name) {
                 let s = match u.en {
-                    "Morior Invictus" => 4,
-                    "Tabula Rasa" => 6,
+                    "Eshtera's Path" | "Safrin's Resolve" | "Zaida's Longevity" => 1,
+                    "Darkness Enthroned" | "Mahuxotl's Machination" => 2,
+                    "Serle's Grit" => 3,
+                    "Morior Invictus" | "Greymake" | "The Bringer of Rain" => 4,
+                    "Tabula Rasa" | "Atziri's Splendour" | "Skin of the Loyal" => 6,
                     _ => {
                         let cat = if !u.unique_base.is_empty() {
                             pack.item(Ns::Item, u.unique_base).map(|e| e.category).unwrap_or(u.category)
@@ -5111,4 +5115,256 @@ fn uniq_v2_estimate_matrix_guards() {
     // div_ratio <= 0.15 forces trust=1 without scaling down to garbage
     let e_div = estimate_unique(&pack, &qs_wide, "L", &pl, &base_it, 30.0, 10100).unwrap();
     assert_eq!((e_div.trust, e_div.low), (1, 20.0));
+}
+
+#[test]
+fn unid_candidates_and_special_bases() {
+    use crate::icons::Icons;
+    use crate::unid::{apply, candidates};
+    let pack = Pack::load();
+    let icons = Icons::shared();
+
+    // 1. Diamond: 8 уников, все есть в ritual.bin и дают валидный RGBA preview.
+    let dia = parse(&pack, "Класс предмета: Самоцветы\nРедкость: Уникальный\nАлмаз\n--------\nНеопознано\n--------\nОсквернено\n").unwrap();
+    let dc = candidates(&pack, &dia);
+    assert_eq!(dc.len(), 8, "Diamond должен иметь 8 уников: {dc:?}");
+    for c in &dc {
+        let img = icons.preview(&c.en, &c.base_en).unwrap_or_else(|| panic!("нет превью для {}", c.en));
+        assert_eq!(img.px.len(), img.w * img.h * 4);
+    }
+
+    // 2. Grand Spectrum на всех 3 базах самоцветов + правильный цвет превью.
+    for (base, want_n, dom_ch) in [("Ruby", 2, 0usize), ("Emerald", 1, 1), ("Sapphire", 2, 2)] {
+        let it = parse(&pack, &format!("Item Class: Jewels\nRarity: Unique\n{base}\n--------\nUnidentified\n")).unwrap();
+        let cs = candidates(&pack, &it);
+        assert_eq!(cs.len(), want_n, "{base}: {cs:?}");
+        let gs = cs.iter().find(|c| c.en == "Grand Spectrum").unwrap_or_else(|| panic!("нет Grand Spectrum на {base}"));
+        let img = icons.preview(&gs.en, &gs.base_en).unwrap();
+        let mut sum = [0u64; 3];
+        for px in img.px.chunks_exact(4) {
+            if px[3] > 200 {
+                for ch in 0..3 {
+                    sum[ch] += px[ch] as u64;
+                }
+            }
+        }
+        assert!(sum[dom_ch] >= sum[(dom_ch + 1) % 3] && sum[dom_ch] >= sum[(dom_ch + 2) % 3], "{base} превью не того цвета: {sum:?}");
+    }
+
+    // 3. Русская коллизия «Барьерный боевой посох»: 2 кандидата (Ako's Answer + Duality) и точная база в apply().
+    let ru_staff = parse(&pack, "Класс предмета: Боевые посохи\nРедкость: Уникальный\nБарьерный боевой посох\n--------\nНеопознано\n").unwrap();
+    let sc = candidates(&pack, &ru_staff);
+    assert_eq!(sc.len(), 2, "Барьерный боевой посох должен давать 2 кандидата: {sc:?}");
+    let ako = sc.iter().find(|c| c.en == "Ako's Answer").unwrap();
+    let dua = sc.iter().find(|c| c.en == "Duality").unwrap();
+    assert_eq!(apply(&pack, &ru_staff, ako).base_en, "Barrier Quarterstaff");
+    assert_eq!(apply(&pack, &ru_staff, dua).base_en, "Warding Quarterstaff");
+
+    // 4. Runemastered Heavy Belt (1 уник: Waistgate) vs обычный Heavy Belt (3 уника).
+    let rm = parse(&pack, "Item Class: Belts\nRarity: Unique\nRunemastered Heavy Belt\n--------\nUnidentified\n").unwrap();
+    let rmc = candidates(&pack, &rm);
+    assert_eq!(rmc.len(), 1);
+    assert_eq!(rmc[0].en, "Waistgate");
+    let hb = parse(&pack, "Item Class: Belts\nRarity: Unique\nHeavy Belt\n--------\nUnidentified\n").unwrap();
+    assert_eq!(candidates(&pack, &hb).len(), 3);
+
+    // 5. Time-Lost Diamond -> 1-в-1 Against the Darkness.
+    let tld = parse(&pack, "Item Class: Jewels\nRarity: Unique\nTime-Lost Diamond\n--------\nUnidentified\n").unwrap();
+    let tldc = candidates(&pack, &tld);
+    assert_eq!(tldc.len(), 1);
+    assert_eq!(tldc[0].en, "Against the Darkness");
+}
+
+#[test]
+fn unid_eval_uniq_and_lot_rules() {
+    use crate::eval::{plan, Shop, Target};
+    use crate::lot::Lot;
+    use crate::unid::{apply, candidates};
+    use crate::uniq::{estimate_unique, expected_sockets, sight, Quote, QuoteV2, Quotes};
+    let pack = Pack::load();
+
+    // 1. Prism of Belief: лотерейный (Target::Unidentified = true), ilvl >= 80 автоотмечается, ilvl 76 — нет.
+    let dia82 = parse(&pack, "Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nItem Level: 82\n--------\nUnidentified\n--------\nCorrupted\n").unwrap();
+    let prism_c = candidates(&pack, &dia82).into_iter().find(|c| c.en == "Prism of Belief").unwrap();
+    let prism82 = apply(&pack, &dia82, &prism_c);
+    let mut p82 = plan(&pack, &prism82, 0.1, None);
+    assert!(p82.rows.iter().any(|r| r.target == Target::Unidentified && r.on));
+    assert!(p82.rows.iter().any(|r| r.target == Target::Num("type_filters", "ilvl") && r.on));
+    let q_on = p82.query(&prism82, &Shop::default(), 0);
+    assert_eq!(q_on["query"]["filters"]["misc_filters"]["filters"]["identified"]["option"], "false");
+    for r in &mut p82.rows {
+        if r.target == Target::Unidentified {
+            r.on = false;
+        }
+    }
+    let q_off = p82.query(&prism82, &Shop::default(), 0);
+    assert!(q_off["query"]["filters"]["misc_filters"]["filters"]["identified"].is_null());
+
+    let dia76 = parse(&pack, "Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nItem Level: 76\n--------\nUnidentified\n").unwrap();
+    let prism76 = apply(&pack, &dia76, &prism_c);
+    let p76 = plan(&pack, &prism76, 0.1, None);
+    assert!(p76.rows.iter().any(|r| r.target == Target::Num("type_filters", "ilvl") && !r.on));
+
+    // 2. Grand Spectrum: всегда шлёт `type`, Target::Unidentified = false, estimate_unique & sight = None.
+    let ruby_raw = parse(&pack, "Item Class: Jewels\nRarity: Unique\nRuby\n--------\nUnidentified\n").unwrap();
+    let gs_c = candidates(&pack, &ruby_raw).into_iter().find(|c| c.en == "Grand Spectrum").unwrap();
+    let gs_ruby = apply(&pack, &ruby_raw, &gs_c);
+    let mut gs_plan = plan(&pack, &gs_ruby, 0.1, None);
+    assert!(gs_plan.rows.iter().any(|r| r.target == Target::Unidentified && !r.on));
+    for r in &mut gs_plan.rows {
+        if r.target == Target::Base {
+            r.on = false;
+        }
+    }
+    let gs_q = gs_plan.query(&gs_ruby, &Shop::default(), 0);
+    assert_eq!(gs_q["query"]["name"], "Grand Spectrum");
+    assert_eq!(gs_q["query"]["type"], "Ruby");
+
+    let mut qs = Quotes::default();
+    let q_flat = |low: f32| Quote {
+        low,
+        high: low,
+        varied: false,
+        when: 10000,
+        draft: false,
+        v2: Some(QuoteV2 { checked: 10000, snap_div: 300.0, total: 50, sellers: 20, clean: true, ..Default::default() }),
+    };
+    qs.put("L", "Grand Spectrum", q_flat(10.0));
+    qs.put("L", "Megalomaniac", q_flat(10.0));
+    qs.put("L", "Igniferis", q_flat(5.0));
+    assert!(estimate_unique(&pack, &qs, "L", &gs_plan, &gs_ruby, 300.0, 10100).is_none());
+
+    // 3. Megalomaniac: исключён из estimate_unique, а Allocates (Kind::Enchant) отмечается.
+    let mega_c = candidates(&pack, &dia82).into_iter().find(|c| c.en == "Megalomaniac").unwrap();
+    let mega = apply(&pack, &dia82, &mega_c);
+    let mega_plan = plan(&pack, &mega, 0.1, None);
+    assert!(mega_plan.rows.iter().any(|r| r.target == Target::Unidentified && !r.on));
+    assert!(estimate_unique(&pack, &qs, "L", &mega_plan, &mega, 300.0, 10100).is_none());
+
+    // 4. Дешёвый плоский осквернённый неопознанный уник: чип «Неопознано», НИКОГДА «Осквернено (Ctrl+Alt+C)».
+    let ign_raw = parse(&pack, "Класс предмета: Амулеты\nРедкость: Уникальный\nАлый амулет\n--------\nНеопознано\n--------\nОсквернено\n").unwrap();
+    let ign_c = candidates(&pack, &ign_raw).into_iter().find(|c| c.en == "Igniferis").unwrap();
+    let ign = apply(&pack, &ign_raw, &ign_c);
+    let ign_plan = plan(&pack, &ign, 0.1, None);
+    assert!(ign_plan.rows.iter().any(|r| r.target == Target::Unidentified && !r.on));
+    let est = estimate_unique(&pack, &qs, "L", &ign_plan, &ign, 300.0, 10100).unwrap();
+    assert!(est.chips.iter().any(|c| c == "Неопознано"), "нет чипа Неопознано: {:?}", est.chips);
+    assert!(!est.chips.iter().any(|c| c.contains("Ctrl+Alt+C")), "лишний Ctrl+Alt+C: {:?}", est.chips);
+    // sight() всегда возвращает None для неопознанного.
+    let dummy_found = crate::trade::Found::default();
+    assert!(sight(&ign_plan, &ign, &Shop::default(), &dummy_found, None).is_none());
+
+    // 5. Врождённые гнёзда (expected_sockets) и Exceptional.
+    let dark_raw = parse(&pack, "Item Class: Belts\nRarity: Unique\nFine Belt\n--------\nSockets: S S\n--------\nUnidentified\n").unwrap();
+    let dark_c = candidates(&pack, &dark_raw).into_iter().find(|c| c.en == "Darkness Enthroned").unwrap();
+    let dark = apply(&pack, &dark_raw, &dark_c);
+    assert_eq!(expected_sockets(&dark, None), Some(2));
+    let dark_plan = plan(&pack, &dark, 0.1, None);
+    assert!(dark_plan.rows.iter().any(|r| r.target == Target::Unidentified && r.on));
+    assert!(dark_plan.rows.iter().all(|r| r.target != Target::Num("equipment_filters", "rune_sockets") || !r.on));
+
+    // 6. Lot::badge() для осквернённого + неопознанного лота.
+    let mut lot = Lot::default();
+    lot.unidentified = true;
+    lot.corrupted = true;
+    assert_eq!(lot.badge(true), Some("неоп·оскв"));
+    assert_eq!(lot.badge(false), Some("unid·corr"));
+}
+
+#[test]
+fn unid_visual_matcher_accuracy_and_guards() {
+    use crate::icons::{Frame, Icons};
+    use crate::unid::{candidates, match_icon};
+    let pack = Pack::load();
+    let icons = Icons::shared();
+
+    // Хелпер: нарисовать иконку из `Icons::preview` на BGRA холст с фоном и опциональной ховер-рамкой / гнёздами.
+    let draw_on = |buf: &mut [u8], fw: usize, fh: usize, x0: usize, y0: usize, cell: usize, en: &str, base: &str, bg: [u8; 3], hover_border: bool, h_sockets: bool| {
+        let img = icons.preview(en, base).unwrap();
+        let ic = *icons.icons_for(en, base).first().unwrap();
+        let (pw, ph) = (ic.w * cell, ic.h * cell);
+        for dy in 0..ph {
+            for dx in 0..pw {
+                let (x, y) = (x0 + dx, y0 + dy);
+                if x >= fw || y >= fh {
+                    continue;
+                }
+                let sx = (dx * img.w / pw).min(img.w - 1);
+                let sy = (dy * img.h / ph).min(img.h - 1);
+                let p = &img.px[(sy * img.w + sx) * 4..][..4];
+                let a = p[3] as f32 / 255.0;
+                let mut r = p[0] as f32 * a + bg[0] as f32 * (1.0 - a);
+                let mut g = p[1] as f32 * a + bg[1] as f32 * (1.0 - a);
+                let mut b = p[2] as f32 * a + bg[2] as f32 * (1.0 - a);
+                if hover_border && (dx < 2 || dy < 2 || dx + 2 >= pw || dy + 2 >= ph) {
+                    (r, g, b) = (210.0, 185.0, 130.0);
+                }
+                if h_sockets {
+                    let fx = dx as f32 / cell as f32 - ic.w as f32 * 0.5;
+                    let fy = dy as f32 / cell as f32 - ic.h as f32 * 0.5;
+                    for scx in [-0.46f32, 0.46f32] {
+                        let d2 = (fx - scx) * (fx - scx) + fy * fy;
+                        if d2 < 0.30 * 0.30 {
+                            (r, g, b) = (18.0, 18.0, 22.0);
+                        } else if d2 < 0.38 * 0.38 {
+                            (r, g, b) = (165.0, 160.0, 150.0);
+                        }
+                    }
+                }
+                let o = (y * fw + x) * 4;
+                buf[o] = b.clamp(0.0, 255.0) as u8;
+                buf[o + 1] = g.clamp(0.0, 255.0) as u8;
+                buf[o + 2] = r.clamp(0.0, 255.0) as u8;
+                buf[o + 3] = 255;
+            }
+        }
+    };
+
+    // 1. Осквернённый Prism of Belief на красном фоне + ховер-рамка -> AUTO.
+    let dia = parse(&pack, "Item Class: Jewels\nRarity: Unique\nDiamond\n--------\nUnidentified\n--------\nCorrupted\n").unwrap();
+    let dc = candidates(&pack, &dia);
+    let cell = 53usize; // 1080p
+    let (fw, fh) = (200, 200);
+    let mut bgra = vec![20u8; fw * fh * 4];
+    draw_on(&mut bgra, fw, fh, 70, 70, cell, "Prism of Belief", "Diamond", [95, 18, 18], true, false);
+    let r1 = match_icon(icons, &Frame { w: fw, h: fh, px: &bgra }, (96.0, 96.0), 1920, 1080, dc.clone(), 0, false);
+    assert_eq!(r1.auto, Some(0), "{}", r1.log_line);
+    assert_eq!(r1.ranked[0].en, "Prism of Belief");
+
+    // 2. Соседняя клетка при курсоре на самом краю (cx = 94% левой клетки): 0 прыжков на соседа!
+    let mut bgra2 = vec![15u8; fw * fh * 4];
+    draw_on(&mut bgra2, fw, fh, 40, 70, cell, "The Adorned", "Diamond", [75, 18, 18], true, false);
+    draw_on(&mut bgra2, fw, fh, 40 + cell, 70, cell, "Controlled Metamorphosis", "Diamond", [22, 26, 38], false, false);
+    let r2 = match_icon(icons, &Frame { w: fw, h: fh, px: &bgra2 }, (40.0 + 0.94 * cell as f32, 96.0), 1920, 1080, dc.clone(), 0, false);
+    assert_eq!(r2.auto, Some(0), "{}", r2.log_line);
+    assert_eq!(r2.ranked[0].en, "The Adorned", "перепрыгнул на соседа: {}", r2.log_line);
+
+    // 3. Darkness Enthroned 2×1 с 2 горизонтальными гнёздами -> AUTO.
+    let belt = parse(&pack, "Item Class: Belts\nRarity: Unique\nFine Belt\n--------\nSockets: S S\n--------\nUnidentified\n").unwrap();
+    let bc = candidates(&pack, &belt);
+    let mut bgra3 = vec![16u8; 260 * 180 * 4];
+    draw_on(&mut bgra3, 260, 180, 70, 60, cell, "Darkness Enthroned", "Fine Belt", [25, 35, 55], true, true);
+    let r3 = match_icon(icons, &Frame { w: 260, h: 180, px: &bgra3 }, (120.0, 86.0), 1920, 1080, bc, 2, false);
+    assert_eq!(r3.auto, Some(0), "{}", r3.log_line);
+    assert_eq!(r3.ranked[0].en, "Darkness Enthroned");
+
+    // 4. Неразличимые близнецы Shrine Sceptre (Guiding Palm <-> Guiding Palm of the Heart) -> строгий отказ auto == None.
+    let scep = parse(&pack, "Item Class: Sceptres\nRarity: Unique\nShrine Sceptre\n--------\nUnidentified\n").unwrap();
+    let sc = candidates(&pack, &scep);
+    let mut bgra4 = vec![14u8; 320 * 340 * 4];
+    draw_on(&mut bgra4, 320, 340, 100, 80, cell, "Guiding Palm of the Heart", "Shrine Sceptre", [20, 24, 34], false, false);
+    let r4 = match_icon(icons, &Frame { w: 320, h: 340, px: &bgra4 }, (150.0, 160.0), 1920, 1080, sc, 0, false);
+    assert!(r4.auto.is_none(), "неразличимые близнецы не должны автовыбираться: {}", r4.log_line);
+
+    // 5. Квад-сундук (0.5× = 26 px @ 1080p) -> AUTO.
+    let mut bgra5 = vec![16u8; 160 * 160 * 4];
+    draw_on(&mut bgra5, 160, 160, 60, 60, 26, "From Nothing", "Diamond", [22, 30, 48], false, false);
+    let r5 = match_icon(icons, &Frame { w: 160, h: 160, px: &bgra5 }, (73.0, 73.0), 1920, 1080, dc.clone(), 0, false);
+    assert_eq!(r5.auto, Some(0), "{}", r5.log_line);
+    assert_eq!(r5.ranked[0].en, "From Nothing");
+
+    // 6. Негатив (пустой шум без иконки) -> auto == None.
+    let empty = vec![24u8; 160 * 160 * 4];
+    let r6 = match_icon(icons, &Frame { w: 160, h: 160, px: &empty }, (80.0, 80.0), 1920, 1080, dc, 0, false);
+    assert!(r6.auto.is_none(), "пустой кадр дал ложный AUTO: {}", r6.log_line);
 }

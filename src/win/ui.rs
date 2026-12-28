@@ -70,6 +70,16 @@ pub enum Act {
     Similar,
     /// Искать и осквернённые, и обычные вещи.
     Any,
+    /// Снять фильтр «Неопознан» и искать включая опознанные лоты.
+    AnyUnid,
+    /// Выбрать кандидата неопознанного уника из сетки.
+    UnidChoose(usize),
+    /// Открыть сетку выбора неопознанного уника («Не тот? Выбрать» / «← Другой»).
+    UnidPick,
+    /// Вернуться из сетки обратно к уже выбранной карточке без нового поиска.
+    UnidBack,
+    /// Искать неопознанный уник по базе без выбора конкретного имени.
+    UnidRaw,
     /// Список: 0 — валюта цены, 1 — кто продаёт, 2 — когда выставлено.
     Pick(u8),
     /// Раскрыть лот.
@@ -221,6 +231,8 @@ pub struct Panel {
     pub ritual: Option<Vec<crate::uniq::Reward>>,
     /// Карточка «Неизведанные воды» («Слухи об острове»).
     pub waters: Option<crate::waters::PricedReport>,
+    /// Контекст неопознанного уника (автовыбор / сетка «Выбрать предмет» / возврат назад).
+    pub unid: Option<crate::unid::Picker>,
     /// Сколько разных вещей в нём без цены и что с их поиском.
     pub unpriced: usize,
     pub hunt: Hunt,
@@ -278,6 +290,7 @@ impl Panel {
             scan: None,
             ritual: None,
             waters: None,
+            unid: None,
             unpriced: 0,
             hunt: Hunt::None,
             strange: vec![],
@@ -285,8 +298,16 @@ impl Panel {
         }
     }
 
+    /// Открыта ли сейчас сетка выбора неопознанного уника.
+    pub fn picking(&self) -> bool {
+        self.unid.as_ref().is_some_and(|u| u.picking)
+    }
+
     /// Валюте и другим простым вещам колонка полей не нужна.
     pub fn width(&self) -> f32 {
+        if self.picking() {
+            return MAIN;
+        }
         let fields = self.plan.as_ref().is_some_and(|p| p.rows.iter().any(|r| r.value.is_some() || r.is_mod()));
         if fields { WIDE } else { MAIN }
     }
@@ -341,7 +362,7 @@ impl Panel {
     }
 
     /// Рисует панель и возвращает высоту, которая нужна содержимому.
-    pub fn draw(&mut self, c: &mut Canvas, market: &Market, pack: &Pack, view_h: f32) -> f32 {
+    pub fn draw(&mut self, c: &mut Canvas, market: &Market, quotes: &crate::uniq::Quotes, pack: &Pack, view_h: f32) -> f32 {
         self.hits.clear();
         let x0 = MARGIN;
         let width = self.width();
@@ -354,6 +375,7 @@ impl Panel {
             .item
             .as_ref()
             .map(|i| i.russian)
+            .or_else(|| self.unid.as_ref().map(|u| u.raw.russian))
             .or_else(|| self.waters.as_ref().map(|w| w.report.russian))
             .unwrap_or(true);
         let t = |r: &'static str, e: &'static str| if ru { r } else { e };
@@ -430,28 +452,53 @@ impl Panel {
         // ---------------------------------------------------------- название: база крупно, щелчок включает её в поиск
         let plate = Rect::new(x0 + 10.0, y, width - 20.0, 36.0);
         c.fill(plate, 7.0, CARD);
-        let (name, tint) = match &self.item {
-            Some(i) if i.rarity == Rarity::Unique && i.name != i.base => (format!("{}  ·  {}", i.name, i.base), rarity_color(i)),
-            Some(i) => (i.base.clone(), rarity_color(i)),
-            None if self.ritual.is_some() => (t("Награды ритуала", "Ritual rewards").to_string(), TEXT),
-            None if self.scan.is_some() => (t("Награды экспедиции", "Expedition rewards").to_string(), TEXT),
-            None if self.waters.is_some() => (t("Неизведанные воды", "Uncharted Waters").to_string(), TEXT),
-            None if ch_open => (format!("WraeScope  ·  {}", crate::update::named_channel(self.channel)), TEXT),
-            None => (t("Предмет не прочитан", "Item not read").to_string(), TEXT),
-        };
-        let base = self.plan.as_ref().and_then(|p| p.rows.iter().position(|r| r.target == Target::Base).map(|i| (i, p.rows[i].on, p.category.is_some())));
-        let f_name = font(17.0, true);
-        let nw = c.measure(&name, f_name, plate.w - 20.0, false).0.min(plate.w - 20.0);
-        if let Some((i, on, choose)) = base {
-            let hot = choose && self.hit(plate, Act::Row(i));
-            if on {
-                c.fill(Rect::new(plate.x + (plate.w - nw) / 2.0 - 8.0, plate.y + 5.0, nw + 16.0, 26.0), 5.0, Color(0xE0AE4F, 0.2));
-            } else if hot {
-                c.fill(plate, 7.0, CARD_HOT);
+        if self.picking() {
+            let (base_name, tint, can_back) = {
+                let u = self.unid.as_ref().unwrap();
+                (u.raw.base.clone(), rarity_color(&u.raw), u.origin != crate::unid::Origin::Pending && self.item.is_some())
+            };
+            if can_back {
+                let back = Rect::new(plate.x + 6.0, plate.y + 5.0, 68.0, 26.0);
+                let hot = self.hit(back, Act::UnidBack);
+                c.fill(back, 5.0, if hot { CARD_HOT } else { Color(BG.0, 0.7) });
+                c.stroke(back, 5.0, 1.0, if hot { GOLD } else { LINE });
+                c.text(t("← Назад", "← Back"), F_SMALL, back, Align::Center, false, if hot { TEXT } else { DIM });
+                let title = format!("{base_name}  ·  {}", t("Выбрать", "Pick"));
+                let tr = Rect::new(back.x + back.w + 8.0, plate.y, plate.w - back.w - 22.0, plate.h);
+                c.text(&title, font(15.0, true), tr, Align::Left, false, tint);
+            } else {
+                let title = format!("{base_name}  ·  {}", t("Выбрать предмет", "Select item"));
+                c.text(&title, font(15.5, true), plate.inset(6.0), Align::Center, false, tint);
             }
+        } else {
+            let (name, tint) = match &self.item {
+                Some(i) if i.rarity == Rarity::Unique && i.name != i.base => (format!("{}  ·  {}", i.name, i.base), rarity_color(i)),
+                Some(i) => (i.base.clone(), rarity_color(i)),
+                None if self.ritual.is_some() => (t("Награды ритуала", "Ritual rewards").to_string(), TEXT),
+                None if self.scan.is_some() => (t("Награды экспедиции", "Expedition rewards").to_string(), TEXT),
+                None if self.waters.is_some() => (t("Неизведанные воды", "Uncharted Waters").to_string(), TEXT),
+                None if ch_open => (format!("WraeScope  ·  {}", crate::update::named_channel(self.channel)), TEXT),
+                None => (t("Предмет не прочитан", "Item not read").to_string(), TEXT),
+            };
+            let base = self.plan.as_ref().and_then(|p| p.rows.iter().position(|r| r.target == Target::Base).map(|i| (i, p.rows[i].on, p.category.is_some())));
+            let f_name = font(17.0, true);
+            let nw = c.measure(&name, f_name, plate.w - 20.0, false).0.min(plate.w - 20.0);
+            if let Some((i, on, choose)) = base {
+                let hot = choose && self.hit(plate, Act::Row(i));
+                if on {
+                    c.fill(Rect::new(plate.x + (plate.w - nw) / 2.0 - 8.0, plate.y + 5.0, nw + 16.0, 26.0), 5.0, Color(0xE0AE4F, 0.2));
+                } else if hot {
+                    c.fill(plate, 7.0, CARD_HOT);
+                }
+            }
+            c.text(&name, f_name, plate, Align::Center, false, tint);
         }
-        c.text(&name, f_name, plate, Align::Center, false, tint);
         y += 36.0 + 6.0;
+
+        // ---------------------------------------------------------- полоса возврата для неопознанного уника (над скроллом)
+        if !self.picking() && self.unid.is_some() {
+            y = self.unid_bar(c, x0, y, width, ru);
+        }
 
         // ---------------------------------------------------------- всё остальное прокручивается
         let bottom = MARGIN + full.h - 8.0;
@@ -461,49 +508,53 @@ impl Panel {
         let top = y - self.scroll;
         let mut y = top;
         let mut pinned = None;
-        if let Some(m) = self.message.clone() {
-            let h = c.measure(&m, F_ROW, width - 40.0, true).1;
-            c.text(&m, F_ROW, Rect::new(x0 + 20.0, y + 6.0, width - 40.0, h), Align::Center, true, DIM);
-            y += h + 16.0;
-        }
-        if let Some(list) = self.scan.clone().filter(|l| !l.is_empty()) {
-            y = scan_rows(c, &list, market, x0, y, width);
-            y = self.hunt_button(c, x0, y, width, ru);
-        }
-        if let Some(list) = self.ritual.take() {
-            y = ritual_rows(c, &list, &self.strange, market, x0, y, width);
-            self.ritual = Some(list);
-            y = self.hunt_button(c, x0, y, width, ru);
-        }
-        if let Some(w) = self.waters.take() {
-            y = waters_rows(c, &w, market, x0, y, width);
-            self.waters = Some(w);
-            y = self.hunt_button(c, x0, y, width, ru);
-        }
-        if let Some(plan) = self.plan.clone() {
-            y = self.item_rows(c, &plan, x0, y, ru);
-            if plan.category.is_some() && plan.rows.iter().any(|r| r.is_mod() || r.sect == Sect::Props) {
-                y = self.presets(c, &plan, x0, y, ru);
+        if self.picking() {
+            y = self.unid_grid(c, market, quotes, x0, y, width, ru);
+        } else {
+            if let Some(m) = self.message.clone() {
+                let h = c.measure(&m, F_ROW, width - 40.0, true).1;
+                c.text(&m, F_ROW, Rect::new(x0 + 20.0, y + 6.0, width - 40.0, h), Align::Center, true, DIM);
+                y += h + 16.0;
             }
-        }
-        if self.item.is_some() {
-            // не помещается на экране — кнопка и цена стоят внизу окна, а строки прокручиваются над ними
-            let h = self.foot_height();
-            if y + h > bottom + 0.5 && h < body.h * 0.7 {
-                pinned = Some(bottom - h);
-                y += h;
-            } else {
-                y = self.foot(c, market, x0, y, width, ru);
+            if let Some(list) = self.scan.clone().filter(|l| !l.is_empty()) {
+                y = scan_rows(c, &list, market, x0, y, width);
+                y = self.hunt_button(c, x0, y, width, ru);
             }
-            if self.plan.as_ref().is_some_and(|p| p.searchable()) {
-                y = self.market_bar(c, x0, y, width, ru);
-                let (found, fresh) = match (&self.state, &self.old) {
-                    (State::Done(f, _), _) => (Some(f.clone()), !self.dirty),
-                    (State::Busy | State::Limit | State::Ask, Some(f)) => (Some(f.clone()), false),
-                    _ => (None, true),
-                };
-                if let Some(f) = found {
-                    y = self.table(c, pack, &f, x0, y, width, ru, fresh);
+            if let Some(list) = self.ritual.take() {
+                y = ritual_rows(c, &list, &self.strange, market, x0, y, width);
+                self.ritual = Some(list);
+                y = self.hunt_button(c, x0, y, width, ru);
+            }
+            if let Some(w) = self.waters.take() {
+                y = waters_rows(c, &w, market, x0, y, width);
+                self.waters = Some(w);
+                y = self.hunt_button(c, x0, y, width, ru);
+            }
+            if let Some(plan) = self.plan.clone() {
+                y = self.item_rows(c, &plan, x0, y, ru);
+                if plan.category.is_some() && plan.rows.iter().any(|r| r.is_mod() || r.sect == Sect::Props) {
+                    y = self.presets(c, &plan, x0, y, ru);
+                }
+            }
+            if self.item.is_some() {
+                // не помещается на экране — кнопка и цена стоят внизу окна, а строки прокручиваются над ними
+                let h = self.foot_height();
+                if y + h > bottom + 0.5 && h < body.h * 0.7 {
+                    pinned = Some(bottom - h);
+                    y += h;
+                } else {
+                    y = self.foot(c, market, x0, y, width, ru);
+                }
+                if self.plan.as_ref().is_some_and(|p| p.searchable()) {
+                    y = self.market_bar(c, x0, y, width, ru);
+                    let (found, fresh) = match (&self.state, &self.old) {
+                        (State::Done(f, _), _) => (Some(f.clone()), !self.dirty),
+                        (State::Busy | State::Limit | State::Ask, Some(f)) => (Some(f.clone()), false),
+                        _ => (None, true),
+                    };
+                    if let Some(f) = found {
+                        y = self.table(c, pack, &f, x0, y, width, ru, fresh);
+                    }
                 }
             }
         }
@@ -582,6 +633,175 @@ impl Panel {
         }
         c.text(&status, F_SMALL, Rect::new(box_r.x + 10.0, y + 33.0, inner_w - 20.0, sh), Align::Center, true, s_col);
         y + box_h + 6.0
+    }
+
+    /// Закреплённая под шапкой полоса для неопознанного уника: статус и возврат к выбору в 1 клик.
+    fn unid_bar(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32, ru: bool) -> f32 {
+        use crate::unid::Origin;
+        let t = |r: &'static str, e: &'static str| if ru { r } else { e };
+        let Some(u) = self.unid.as_ref() else { return y };
+        let n = u.candidates.len();
+        let origin = u.origin;
+        let chosen_info = u.chosen_candidate().map(|cand| (cand.en.clone(), cand.base_en.clone(), cand.preview.clone()));
+        let single_name = u.candidates.first().map(|c| c.display_name(ru).to_string()).unwrap_or_default();
+
+        let bar = Rect::new(x0 + 10.0, y, width - 20.0, 28.0);
+        c.fill(bar, 6.0, CARD);
+        c.stroke(bar, 6.0, 1.0, if origin == Origin::Auto { Color(RUNE.0, 0.55) } else { LINE });
+
+        let (btn_lbl, btn_act): (String, Act) = match (origin, n) {
+            (Origin::Auto, _) if n >= 2 => (format!("{} ({n})", t("Не тот? Выбрать", "Wrong? Pick")), Act::UnidPick),
+            (Origin::Manual, _) if n >= 2 => (format!("{} ({n})", t("← Другой", "← Change")), Act::UnidPick),
+            (Origin::RawBase, _) if n >= 2 => (format!("{} ({n})", t("Выбрать предмет", "Pick item")), Act::UnidPick),
+            (Origin::Single, _) => (t("По базе", "By base").into(), Act::UnidRaw),
+            (Origin::RawBase, _) => (format!("{} {single_name}", t("Вернуть", "Use")), Act::UnidChoose(0)),
+            _ => (format!("{} ({n})", t("Выбрать", "Pick")), Act::UnidPick),
+        };
+        let bw = (c.measure(&btn_lbl, F_SMALL, 190.0, false).0 + 16.0).clamp(64.0, (bar.w * 0.52).max(90.0));
+        let br = Rect::new(bar.x + bar.w - bw - 4.0, bar.y + 3.0, bw, 22.0);
+        let hot = self.hit(br, btn_act);
+        c.fill(br, 5.0, if hot { CARD_HOT } else { Color(BG.0, 0.65) });
+        c.stroke(br, 5.0, 1.0, if hot { GOLD } else { LINE });
+        c.text(&btn_lbl, F_SMALL, br, Align::Center, false, if hot { TEXT } else { DIM });
+
+        let mut lx = bar.x + 8.0;
+        if matches!(origin, Origin::Auto | Origin::Manual) {
+            if let Some((en, base_en, prev)) = chosen_info {
+                let ir = Rect::new(lx, bar.y + 4.0, 20.0, 20.0);
+                super::art::draw_or(c, super::art::unique_icon_path(&en, &base_en), prev.as_deref(), ir, 1.0);
+                lx += 25.0;
+            }
+        } else if origin == Origin::Single {
+            c.dot(lx + 4.0, bar.y + 14.0, 3.0, RUNE);
+            lx += 13.0;
+        }
+        let status = match origin {
+            Origin::Auto => t("По иконке", "Auto-detected"),
+            Origin::Manual => t("Выбран вручную", "Selected"),
+            Origin::Single => t("Неопознан · единств. на базе", "Unidentified · unique base"),
+            Origin::RawBase => t("Поиск по базе", "Base search"),
+            Origin::Pending => t("Неопознан", "Unidentified"),
+        };
+        let sw = (br.x - lx - 6.0).max(40.0);
+        c.text(status, F_SMALL, Rect::new(lx, bar.y, sw, bar.h), Align::Left, false, if origin == Origin::Auto { RUNE } else { DIM });
+        y + 28.0 + 6.0
+    }
+
+    /// Сетка «Выбрать предмет» для неопознанного уника (2 или 3 колонки, мгновенные иконки + цены из `Quotes`).
+    fn unid_grid(&mut self, c: &mut Canvas, market: &Market, quotes: &crate::uniq::Quotes, x0: f32, mut y: f32, width: f32, ru: bool) -> f32 {
+        use crate::unid::Origin;
+        let t = |r: &'static str, e: &'static str| if ru { r } else { e };
+        let Some(u) = self.unid.clone() else { return y };
+
+        let hint = if u.origin == Origin::Auto {
+            t("Определено по иконке — выбери другой, если ошибка", "Auto-detected — pick another if wrong")
+        } else if u.visual_ranked {
+            t("Не удалось точно определить — самые похожие сверху", "Could not detect reliably — closest matches first")
+        } else {
+            t("Неопознанный предмет — выбери нужный вариант", "Unidentified unique — pick the matching item")
+        };
+        let hh = c.measure(hint, F_SMALL, width - 28.0, true).1.max(16.0);
+        c.text(hint, F_SMALL, Rect::new(x0 + 14.0, y + 2.0, width - 28.0, hh), Align::Center, true, DIM);
+        y += hh + 8.0;
+
+        let cols = if u.candidates.len() <= 4 { 2 } else { 3 };
+        let gap = 8.0;
+        let inner_w = width - 20.0;
+        let card_w = (inner_w - gap * (cols - 1) as f32) / cols as f32;
+
+        let (league, now) = (self.league.clone(), self.now);
+        let fmt_quote = |cand: &crate::unid::Candidate| -> (String, Color) {
+            if cand.en == "Grand Spectrum" {
+                return (u.raw.base.clone(), FAINT);
+            }
+            let Some(q) = quotes.get(&league, &cand.en, now).filter(|q| q.low > 0.0) else {
+                return (u.raw.base.clone(), FAINT);
+            };
+            let div = if market.league == league && market.divine > 0.0 {
+                market.divine
+            } else {
+                q.v2.as_ref().map_or(0.0, |v| v.snap_div)
+            };
+            let fmt_one = |ex: f32| {
+                let (v, unit) = pretty(ex, div);
+                format!("{v} {}", coin::short(unit))
+            };
+            let text = if q.varied || q.draft || cand.en == "Megalomaniac" || crate::unid::is_lottery_name(&cand.en, &u.raw.category) {
+                format!("{} {}", t("от", "from"), fmt_one(q.low))
+            } else if q.high > q.low * 1.3 {
+                let ((lo, lu), (hi, hu)) = (pretty(q.low, div), pretty(q.high, div));
+                if lu == hu {
+                    format!("{lo}–{hi} {}", coin::short(hu))
+                } else {
+                    format!("{lo} {}–{hi} {}", coin::short(lu), coin::short(hu))
+                }
+            } else {
+                format!("≈ {}", fmt_one(q.low))
+            };
+            let expensive = q.low >= 50.0 || (div > 0.0 && q.low >= div * 0.25);
+            (text, if expensive { GOLD } else { DIM })
+        };
+
+        for row_start in (0..u.candidates.len()).step_by(cols) {
+            let row_end = (row_start + cols).min(u.candidates.len());
+            let mut row_metrics: Vec<(Font, f32)> = Vec::with_capacity(row_end - row_start);
+            let mut max_name_h = 18.0f32;
+            for cand in &u.candidates[row_start..row_end] {
+                let nm = cand.display_name(ru);
+                let h_sm = c.measure(nm, F_SMALL, card_w - 10.0, true).1;
+                let (f, h) = if h_sm > 32.0 {
+                    (F_TINY, c.measure(nm, F_TINY, card_w - 10.0, true).1)
+                } else {
+                    (F_SMALL, h_sm)
+                };
+                max_name_h = max_name_h.max(h);
+                row_metrics.push((f, h));
+            }
+            let row_h = 8.0 + 42.0 + 5.0 + max_name_h + 4.0 + 15.0 + 6.0;
+
+            for (col, idx) in (row_start..row_end).enumerate() {
+                let cand = &u.candidates[idx];
+                let (nf, nh) = row_metrics[col];
+                let cr = Rect::new(x0 + 10.0 + col as f32 * (card_w + gap), y, card_w, row_h);
+                let hot = self.hit(cr, Act::UnidChoose(idx));
+                let is_cur = u.chosen == Some(idx) && u.origin != Origin::RawBase;
+                let is_auto = u.auto_idx == Some(idx);
+
+                c.fill(cr, 7.0, if hot { CARD_HOT } else if is_cur { Color(RUNE.0, 0.14) } else { CARD });
+                c.stroke(cr, 7.0, 1.0, if hot { GOLD } else if is_cur { RUNE } else { LINE });
+
+                if is_cur || is_auto {
+                    let badge = if is_cur { t("выбран", "active") } else { t("авто", "auto") };
+                    let bw = c.measure(badge, F_TINY, 56.0, false).0 + 8.0;
+                    let br = Rect::new(cr.x + cr.w - bw - 4.0, cr.y + 4.0, bw, 14.0);
+                    c.fill(br, 3.0, Color(RUNE.0, 0.22));
+                    c.text(badge, F_TINY, br, Align::Center, false, RUNE);
+                }
+
+                let ir = Rect::new(cr.x + (cr.w - 42.0) / 2.0, cr.y + 8.0, 42.0, 42.0);
+                super::art::draw_or(c, super::art::unique_icon_path(&cand.en, &cand.base_en), cand.preview.as_deref(), ir, 1.0);
+
+                let ny = cr.y + 55.0 + (max_name_h - nh) * 0.5;
+                c.text(cand.display_name(ru), nf, Rect::new(cr.x + 5.0, ny, cr.w - 10.0, nh + 2.0), Align::Center, true, TEXT);
+
+                let (sub, sub_col) = fmt_quote(cand);
+                c.text(&sub, F_TINY, Rect::new(cr.x + 5.0, cr.y + row_h - 20.0, cr.w - 10.0, 15.0), Align::Center, false, sub_col);
+            }
+            y += row_h + gap;
+        }
+
+        let raw_lbl = if ru {
+            format!("Искать по базе «{}» без выбора", u.raw.base)
+        } else {
+            format!("Search by \"{}\" base without picking", u.raw.base)
+        };
+        let rr = Rect::new(x0 + 20.0, y + 2.0, width - 40.0, 26.0);
+        let hot = self.hit(rr, Act::UnidRaw);
+        if hot {
+            c.fill(rr, 5.0, CARD_HOT);
+        }
+        c.text(&raw_lbl, F_SMALL, rr, Align::Center, false, if hot { TEXT } else { DIM });
+        y + 32.0
     }
 
     // ------------------------------------------------------------------ предмет
@@ -760,19 +980,36 @@ impl Panel {
     }
 
     fn row(&mut self, c: &mut Canvas, r: &Row, i: usize, x0: f32, y: f32, ru: bool, cont: bool) -> f32 {
-        // «Осквернён» видно сразу, а рядом написано, что при этом ищется: пометка сама по себе ничего не отсекает
+        // «Осквернён» и «Неопознан» видно сразу, а рядом написано, что при этом ищется
         let stained = r.target == Target::Corrupted && self.item.as_ref().is_some_and(|i| i.corrupted);
-        let said = stained.then(|| Row {
-            text: format!("{}:", r.text),
-            val: match (r.on, ru) {
-                (false, true) => "искать любые",
-                (true, true) => "только осквернённые",
-                (false, _) => "search any",
-                _ => "corrupted only",
-            }
-            .into(),
-            ..r.clone()
-        });
+        let unid_row = r.target == Target::Unidentified && self.item.as_ref().is_some_and(|i| i.unidentified);
+        let said = if stained {
+            Some(Row {
+                text: format!("{}:", r.text),
+                val: match (r.on, ru) {
+                    (false, true) => "искать любые",
+                    (true, true) => "только осквернённые",
+                    (false, _) => "search any",
+                    _ => "corrupted only",
+                }
+                .into(),
+                ..r.clone()
+            })
+        } else if unid_row {
+            Some(Row {
+                text: format!("{}:", r.text),
+                val: match (r.on, ru) {
+                    (false, true) => "искать любые",
+                    (true, true) => "только неопознанные",
+                    (false, _) => "search any",
+                    _ => "unidentified only",
+                }
+                .into(),
+                ..r.clone()
+            })
+        } else {
+            None
+        };
         let r = said.as_ref().unwrap_or(r);
         let known = r.target != Target::Unknown;
         let (tx, tw) = (x0 + 44.0, MAIN - 94.0);
@@ -797,6 +1034,8 @@ impl Panel {
         }
         if stained {
             c.stroke(mark, 4.0, 1.0, Color(BAD.0, 0.6));
+        } else if unid_row {
+            c.stroke(mark, 4.0, 1.0, Color(RUNE.0, 0.6));
         }
         let own = match r.sect {
             Sect::State if stained => BAD,
@@ -898,7 +1137,16 @@ impl Panel {
 
     /// Точных лотов меньше трёх, а мягче без спроса не ищем.
     fn lonely(&self) -> bool {
-        !self.dirty && self.plan.as_ref().is_some_and(|p| p.strict()) && matches!(&self.state, State::Done(f, _) if f.total < 3)
+        !self.dirty
+            && self.plan.as_ref().is_some_and(|p| p.strict() && p.active() > 0)
+            && matches!(&self.state, State::Done(f, _) if f.total < 3)
+    }
+
+    /// Искали только неопознанные, и лотов почти нет (0–2).
+    fn unid_only(&self) -> bool {
+        !self.dirty
+            && matches!(&self.state, State::Done(f, _) if f.total < 3)
+            && self.plan.as_ref().is_some_and(|p| p.rows.iter().any(|r| r.on && r.target == Target::Unidentified))
     }
 
     /// Поиск прошёл, условия те же, а лотов ни одного.
@@ -909,7 +1157,7 @@ impl Panel {
     /// Самая неважная из отмеченных строк: её и стоит снять первой. Снимает только сам игрок.
     /// У уникальных вещей оценка значит удачность числа, а не важность, там не подсказываем.
     fn weak(&self) -> Option<usize> {
-        if !self.empty() || self.spotless() || self.item.as_ref().is_none_or(|i| i.rarity == Rarity::Unique) {
+        if !self.empty() || self.spotless() || self.unid_only() || self.item.as_ref().is_none_or(|i| i.rarity == Rarity::Unique) {
             return None;
         }
         let rows = &self.plan.as_ref()?.rows;
@@ -927,7 +1175,7 @@ impl Panel {
     // ------------------------------------------------------------------ кнопка, цена и что делать дальше
     fn foot_height(&self) -> f32 {
         let go = if self.plan.as_ref().is_some_and(|p| p.searchable()) { 46.0 } else { 0.0 };
-        go + self.card_height() + 8.0 + if self.spotless() || self.lonely() { 44.0 } else { 0.0 }
+        go + self.card_height() + 8.0 + if self.spotless() || self.unid_only() || self.lonely() { 44.0 } else { 0.0 }
     }
 
     fn foot(&mut self, c: &mut Canvas, market: &Market, x0: f32, mut y: f32, width: f32, ru: bool) -> f32 {
@@ -947,17 +1195,21 @@ impl Panel {
         y += r.h + 8.0;
         // под ценой, отдельно от кнопки поиска и другого цвета: вместо «Обновить» её не нажать
         let spotless = self.spotless();
-        if spotless || self.lonely() {
+        let unid_only = !spotless && self.unid_only();
+        if spotless || unid_only || self.lonely() {
             let ready = self.wait() == 0;
             let r = Rect::new(x0 + (width - 300.0) / 2.0, y, 300.0, 34.0);
-            let hot = ready && self.hit(r, if spotless { Act::Any } else { Act::Similar });
+            let act = if spotless { Act::Any } else if unid_only { Act::AnyUnid } else { Act::Similar };
+            let hot = ready && self.hit(r, act);
             let ink = if ready { RUNE } else { FAINT };
             c.fill(r, 8.0, Color(ink.0, if hot { 0.4 } else if ready { 0.22 } else { 0.06 }));
             c.stroke(r, 8.0, 1.0, ink);
-            let s = match (spotless, ru) {
-                (true, true) => "Искать любые",
-                (true, _) => "Search any",
-                (_, true) => "Показать похожие",
+            let s = match (spotless, unid_only, ru) {
+                (true, _, true) => "Искать любые",
+                (true, _, _) => "Search any",
+                (_, true, true) => "Искать с опознанными",
+                (_, true, _) => "Include identified",
+                (_, _, true) => "Показать похожие",
                 _ => "Show similar",
             };
             c.text(s, font(15.0, true), r, Align::Center, false, if ready { TEXT } else { DIM });
@@ -1262,6 +1514,8 @@ impl Panel {
                     (t("Лотов нет", "Nothing for sale"), t("Условия те же, ответ почти наверняка будет тот же. Нажми ещё раз, если нужен повтор", "Same filters, most likely the same answer. Press again to repeat"))
                 } else if self.spotless() {
                     (t("Лотов нет", "Nothing for sale"), t("Осквернённых таких вещей не продают. «Искать любые» добавит неосквернённые", "No corrupted items like this. Search any adds uncorrupted ones"))
+                } else if self.unid_only() && f.total == 0 {
+                    (t("Лотов нет", "Nothing for sale"), t("Неопознанных таких вещей не продают. «Искать с опознанными» покажет все лоты", "No unidentified items like this. Include identified shows all listings"))
                 } else if self.lonely() && f.total == 0 {
                     (t("Лотов нет", "Nothing for sale"), if weak {
                         t("Точно таких вещей не продают. Нажми «Показать похожие» или сними строку в рамке", "Nothing exactly like this. Press Show similar or untick the framed line")

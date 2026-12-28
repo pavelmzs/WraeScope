@@ -7,6 +7,12 @@ pub struct Img {
     pub px: Vec<u8>,
 }
 
+impl std::fmt::Debug for Img {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Img").field("w", &self.w).field("h", &self.h).finish()
+    }
+}
+
 /// Картинки вещей маленькие; снимки для проверок выше.
 const MAX: usize = if cfg!(test) { 1024 } else { 512 };
 

@@ -10,7 +10,7 @@ static PACKED: &[u8] = include_bytes!("../data/ritual.bin");
 pub const COLS: usize = 12;
 pub const ROWS: usize = 10;
 /// Сторона клетки и верх сетки в долях высоты окна игры.
-const PITCH: f32 = 0.048_813;
+pub(crate) const PITCH: f32 = 0.048_813;
 const TOP: f32 = 0.246_8;
 /// Насколько верх сетки может отличаться от расчётного, в клетках. Больше нельзя: сетка тайника
 /// такая же, но сдвинута на две трети клетки.
@@ -35,7 +35,7 @@ const FRAME: f32 = 0.12;
 const BADGE: (f32, f32) = (0.22, 0.2);
 const BADGE_R: f32 = 0.19;
 /// Оттенок слабее этого — значок серый.
-const GREY: f32 = 0.2;
+pub(crate) const GREY: f32 = 0.2;
 
 /// Товары биржи, кроме предзнаменований, узнаём строже: их сотни, и кусок незнакомой большой вещи
 /// легко принять за один из них.
@@ -48,22 +48,22 @@ const SURE_TOP: f32 = 0.8;
 const PLATE: f32 = 0.62;
 
 #[cfg_attr(test, derive(Clone))]
-struct Icon {
-    en: String,
-    w: usize,
-    h: usize,
+pub(crate) struct Icon {
+    pub(crate) en: String,
+    pub(crate) w: usize,
+    pub(crate) h: usize,
     /// Точек на клетку: у мелких вещей больше.
-    n: usize,
+    pub(crate) n: usize,
     /// Товар биржи: не уникальная вещь и не предзнаменование.
-    goods: bool,
+    pub(crate) goods: bool,
     /// Яркость и непрозрачность, 0..1.
-    lum: Vec<f32>,
-    mask: Vec<f32>,
+    pub(crate) lum: Vec<f32>,
+    pub(crate) mask: Vec<f32>,
     /// Оттенок: насколько красный, зелёный и синий отличаются от яркости.
-    tint: [f32; 3],
+    pub(crate) tint: [f32; 3],
     /// Цвет каждой точки (красный и синий минус яркость), только у вещей в одну клетку:
     /// предзнаменования различаются искрами.
-    hue: Vec<[f32; 2]>,
+    pub(crate) hue: Vec<[f32; 2]>,
 }
 
 pub struct Icons {
@@ -109,13 +109,13 @@ impl Seen {
 }
 
 /// Суммы по прямоугольникам: среднее любой области за четыре обращения.
-struct Sums {
+pub(crate) struct Sums {
     w: usize,
     v: Vec<u32>,
 }
 
 impl Sums {
-    fn new(f: &Frame) -> Sums {
+    pub(crate) fn new(f: &Frame) -> Sums {
         let w = f.w + 1;
         let mut v = vec![0u32; w * (f.h + 1)];
         for y in 0..f.h {
@@ -158,6 +158,68 @@ impl Sums {
         };
         let (x1, y1) = (x0 + side, y0 + side);
         (sum(x1, y1) + sum(x0, y0) - sum(x0, y1) - sum(x1, y0)) / (side * side)
+    }
+
+    /// Быстрая батчевая выборка сетки `gw × gh` ячеек со стороной `step` начиная от `(x0, y0)`.
+    /// Вычисляет узлы `(gw + 1) × (gh + 1)` ровно один раз (в ~4× быстрее попиксельного `exact`).
+    pub(crate) fn sample_grid(&self, x0: f32, y0: f32, step: f32, gw: usize, gh: usize, out: &mut Vec<f32>) {
+        out.clear();
+        out.reserve(gw * gh);
+        if gw == 0 || gh == 0 || step <= 1e-4 {
+            out.resize(gw * gh, 0.0);
+            return;
+        }
+        let h = self.v.len() / self.w - 1;
+        let ox = (x0.max(0.0) as usize).min(self.w - 1);
+        let oy = (y0.max(0.0) as usize).min(h);
+        let max_x = self.w as f32 - 1.0;
+        let max_y = h as f32;
+        let origin_val = self.v[oy * self.w + ox];
+        let mut xs = Vec::with_capacity(gw + 1);
+        for ix in 0..=gw {
+            let x = (x0 + ix as f32 * step).clamp(ox as f32, max_x);
+            let i = (x as usize).min(self.w - 2);
+            let u = x - i as f32;
+            xs.push((i, u));
+        }
+        let mut ys = Vec::with_capacity(gh + 1);
+        for iy in 0..=gh {
+            let y = (y0 + iy as f32 * step).clamp(oy as f32, max_y);
+            let j = (y as usize).min(h - 1);
+            let w = y - j as f32;
+            ys.push((j, w));
+        }
+        let nw = gw + 1;
+        let mut nodes = vec![0.0f32; nw * (gh + 1)];
+        for (iy, &(j, w)) in ys.iter().enumerate() {
+            if j < oy {
+                continue;
+            }
+            let row0 = j * self.w;
+            let row1 = (j + 1) * self.w;
+            let a0 = self.v[row0 + ox];
+            let a1 = self.v[row1 + ox];
+            for (ix, &(i, u)) in xs.iter().enumerate() {
+                if i < ox {
+                    continue;
+                }
+                let b0 = self.v[oy * self.w + i];
+                let b1 = self.v[oy * self.w + i + 1];
+                let n00 = self.v[row0 + i].wrapping_add(origin_val).wrapping_sub(a0).wrapping_sub(b0) as f32;
+                let n10 = self.v[row0 + i + 1].wrapping_add(origin_val).wrapping_sub(a0).wrapping_sub(b1) as f32;
+                let n01 = self.v[row1 + i].wrapping_add(origin_val).wrapping_sub(a1).wrapping_sub(b0) as f32;
+                let n11 = self.v[row1 + i + 1].wrapping_add(origin_val).wrapping_sub(a1).wrapping_sub(b1) as f32;
+                nodes[iy * nw + ix] = (n00 * (1.0 - u) + n10 * u) * (1.0 - w) + (n01 * (1.0 - u) + n11 * u) * w;
+            }
+        }
+        let inv = 1.0 / (step * step);
+        for iy in 0..gh {
+            let r0 = iy * nw;
+            let r1 = (iy + 1) * nw;
+            for ix in 0..gw {
+                out.push((nodes[r1 + ix + 1] + nodes[r0 + ix] - nodes[r0 + ix + 1] - nodes[r1 + ix]) * inv);
+            }
+        }
     }
 }
 
@@ -232,7 +294,7 @@ fn patch(s: &Sums, g: &Grid, col: usize, row: usize, w: usize, h: usize, n: usiz
 }
 
 /// Сходство рисунков от -1 до 1. Общая яркость и контраст значения не имеют.
-fn alike(a: &[f32], b: impl Fn(usize) -> f32, weight: impl Fn(usize) -> f32) -> f32 {
+pub(crate) fn alike(a: &[f32], b: impl Fn(usize) -> f32, weight: impl Fn(usize) -> f32) -> f32 {
     let (mut s, mut sa, mut sb, mut saa, mut sbb, mut sab) = (1e-6, 0.0, 0.0, 0.0, 0.0, 0.0);
     for (i, a) in a.iter().enumerate() {
         let (w, b) = (weight(i), b(i));
@@ -249,21 +311,21 @@ fn alike(a: &[f32], b: impl Fn(usize) -> f32, weight: impl Fn(usize) -> f32) -> 
 
 impl Icon {
     /// Половина оценки за рисунок внутри вещи, половина за её очертания.
-    fn score(&self, p: &[f32], seen: &[f32]) -> f32 {
+    pub(crate) fn score(&self, p: &[f32], seen: &[f32]) -> f32 {
         let inside = alike(p, |i| self.lum[i], |i| self.mask[i] * seen[i]);
         let whole = alike(p, |i| self.lum[i] * self.mask[i], |i| seen[i]);
         (inside + whole) / 2.0
     }
 
     /// Цвет точки: красный, зелёный, синий.
-    fn rgb(&self, i: usize) -> [f32; 3] {
+    pub(crate) fn rgb(&self, i: usize) -> [f32; 3] {
         let (l, [r, b]) = (self.lum[i], self.hue[i]);
         [l + r, l - (0.3 * r + 0.11 * b) / 0.59, l + b]
     }
 }
 
 /// Обведена ли вещь рамкой отложенной награды: со всех четырёх сторон ровная полоса ярче того, что внутри.
-fn framed(s: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize) -> bool {
+pub(crate) fn framed(s: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize) -> bool {
     let k = g.cell;
     let (x0, y0, x1, y1) = (g.x + c as f32 * k, g.y + r as f32 * k, g.x + (c + w) as f32 * k, g.y + (r + h) as f32 * k);
     let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -282,7 +344,7 @@ fn framed(s: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize) -> bool {
 }
 
 /// Точки, не закрытые рамкой и знаком отложенной награды.
-fn unmarked(w: usize, h: usize, n: usize) -> Vec<f32> {
+pub(crate) fn unmarked(w: usize, h: usize, n: usize) -> Vec<f32> {
     (0..w * n * h * n)
         .map(|i| {
             let (x, y) = (((i % (w * n)) as f32 + 0.5) / n as f32, ((i / (w * n)) as f32 + 0.5) / n as f32);
@@ -587,6 +649,97 @@ impl Icons {
         let close = who.iter().map(|&k| far(k)).fold(f32::MAX, f32::min);
         who.into_iter().filter(|&k| far(k) <= close * 1.4 + 0.04).collect()
     }
+
+    /// Все образцы для уника с учётом спецправила выбора цвета для `Grand Spectrum`.
+    pub(crate) fn icons_for<'a>(&'a self, en: &str, base_en: &str) -> Vec<&'a Icon> {
+        let v: Vec<&Icon> = self.list.iter().filter(|i| i.en == en).collect();
+        if en == "Grand Spectrum" && v.len() > 1 {
+            let ch = match base_en {
+                "Ruby" => Some(0usize),
+                "Emerald" => Some(1),
+                "Sapphire" => Some(2),
+                _ => None,
+            };
+            if let Some(ch) = ch {
+                if let Some(&best) = v.iter().max_by(|a, b| a.tint[ch].total_cmp(&b.tint[ch])) {
+                    return vec![best];
+                }
+            }
+        }
+        v
+    }
+
+    /// Мгновенное цветное превью уника в прямом RGBA прямо из `ritual.bin` (0 мс, работает офлайн).
+    pub fn preview(&self, en: &str, base_en: &str) -> Option<crate::png::Img> {
+        let icon = *self.icons_for(en, base_en).first()?;
+        let (w, h) = (icon.w * icon.n, icon.h * icon.n);
+        let mut px = Vec::with_capacity(w * h * 4);
+        let one_cell = icon.w * icon.h == 1 && icon.hue.len() == w * h;
+        for i in 0..w * h {
+            let rgb = if one_cell {
+                icon.rgb(i).map(|v| v.clamp(0.0, 1.0))
+            } else {
+                let c = [0, 1, 2].map(|ch| icon.lum[i] * (1.0 + icon.tint[ch]).max(0.0));
+                let mx = c[0].max(c[1]).max(c[2]);
+                if mx > 1.0 { c.map(|v| v / mx) } else { c }
+            };
+            let a = (icon.mask[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+            px.push((rgb[0] * 255.0).round() as u8);
+            px.push((rgb[1] * 255.0).round() as u8);
+            px.push((rgb[2] * 255.0).round() as u8);
+            px.push(a);
+        }
+        Some(crate::png::Img { w, h, px })
+    }
+
+    /// Кластерное сравнение близнецов `1×1` в произвольном боксе `(x0, y0, cell)` без `Grid` и `framed()`.
+    /// Возвращает ошибку `miss` для каждого кандидата из `cands` (меньше — лучше).
+    pub(crate) fn spark_misses(&self, f: &Frame, x0: f32, y0: f32, cell: f32, cands: &[&Icon]) -> Vec<f32> {
+        if cands.len() < 2 {
+            return vec![0.0; cands.len()];
+        }
+        let n = cands[0].n;
+        let [re, gr, b] = backdrop_rgb(f, x0, y0, cell);
+        let looks: Vec<Vec<[f32; 3]>> = cands
+            .iter()
+            .map(|i| {
+                (0..n * n)
+                    .map(|p| {
+                        let (c, m) = (i.rgb(p).map(|v| v.clamp(0.0, 1.0)), i.mask[p]);
+                        [c[0] * m + re * (1.0 - m), c[1] * m + gr * (1.0 - m), c[2] * m + b * (1.0 - m)]
+                    })
+                    .collect()
+            })
+            .collect();
+        let weight: Vec<f32> = (0..n * n)
+            .map(|p| {
+                (0..3)
+                    .map(|ch| looks.iter().map(|l| l[p][ch]).fold(0.0f32, f32::max) - looks.iter().map(|l| l[p][ch]).fold(1.0f32, f32::min))
+                    .sum()
+            })
+            .collect();
+        let mut shots = Vec::with_capacity(9);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                shots.push(colours_at(f, x0 + dx as f32 * 0.02 * cell, y0 + dy as f32 * 0.02 * cell, cell, n));
+            }
+        }
+        let mut miss = vec![f32::MAX; cands.len()];
+        for (look, m) in looks.iter().zip(&mut miss) {
+            for shot in &shots {
+                let (mut ab, mut aa, mut bb) = (0.0f32, 1e-6f32, 1e-6f32);
+                for ((l, s), w) in look.iter().zip(shot).zip(&weight) {
+                    for ch in 0..3 {
+                        ab += w * l[ch] * s[ch];
+                        aa += w * l[ch] * l[ch];
+                        bb += w * s[ch] * s[ch];
+                    }
+                }
+                *m = m.min(1.0 - ab * ab / (aa * bb));
+            }
+        }
+        miss
+    }
 }
 
 /// Сдвиги рисунка внутри клетки, в долях клетки.
@@ -596,16 +749,23 @@ fn shifts() -> impl Iterator<Item = (f32, f32)> {
 
 /// Цветной кусок снимка в одну клетку, приведённый к размеру образца: красный, зелёный, синий, 0..1.
 fn colours(f: &Frame, g: &Grid, col: usize, row: usize, n: usize, shift: (f32, f32)) -> Vec<[f32; 3]> {
-    let step = g.cell / n as f32;
     let (x0, y0) = (g.x + (col as f32 + shift.0) * g.cell, g.y + (row as f32 + shift.1) * g.cell);
-    // доли пикселей, попавшие в точку образца
+    colours_at(f, x0, y0, g.cell, n)
+}
+
+/// Цветной кусок снимка в произвольном квадрате `(x0, y0, cell)` размера `n × n`: RGB 0..1.
+pub(crate) fn colours_at(f: &Frame, x0: f32, y0: f32, cell: f32, n: usize) -> Vec<[f32; 3]> {
+    let step = cell / n as f32;
     let parts = |from: f32, max: usize| -> Vec<(usize, f32)> {
         let to = from + step;
-        (from.max(0.0) as usize..=to.max(0.0) as usize).map(|p| (p.min(max - 1), (to.min(p as f32 + 1.0) - from.max(p as f32)).max(0.0))).collect()
+        (from.max(0.0) as usize..=to.max(0.0) as usize)
+            .map(|p| (p.min(max - 1), (to.min(p as f32 + 1.0) - from.max(p as f32)).max(0.0)))
+            .collect()
     };
     let across: Vec<_> = (0..n).map(|i| parts(x0 + i as f32 * step, f.w)).collect();
     let down: Vec<_> = (0..n).map(|i| parts(y0 + i as f32 * step, f.h)).collect();
     let mut out = Vec::with_capacity(n * n);
+    let inv = 1.0 / (step * step * 255.0).max(1e-6);
     for ys in &down {
         for xs in &across {
             let mut sum = [0f32; 3];
@@ -615,13 +775,13 @@ fn colours(f: &Frame, g: &Grid, col: usize, row: usize, n: usize, shift: (f32, f
                     (0..3).for_each(|ch| sum[ch] += p[2 - ch] as f32 * w * h);
                 }
             }
-            out.push(sum.map(|v| v / (step * step * 255.0)));
+            out.push(sum.map(|v| v * inv));
         }
     }
     out
 }
 
-fn tint(c: [f32; 3]) -> [f32; 3] {
+pub(crate) fn tint(c: [f32; 3]) -> [f32; 3] {
     let l = (0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]).max(1e-3);
     c.map(|v| v / l - 1.0)
 }
@@ -647,11 +807,17 @@ fn taken(f: &Frame, g: &Grid, c: usize, r: usize) -> bool {
 /// Цвет тёмных мест клетки (синий, зелёный, красный): там виден фон, а не вещь.
 fn backdrop(f: &Frame, g: &Grid, c: usize, r: usize) -> [usize; 3] {
     let (x0, y0) = (g.x + (c as f32 + 0.1) * g.cell, g.y + (r as f32 + 0.1) * g.cell);
-    let side = (g.cell * 0.8) as usize;
+    backdrop_at(f, x0, y0, (g.cell * 0.8) as usize)
+}
+
+fn backdrop_at(f: &Frame, x0: f32, y0: f32, side: usize) -> [usize; 3] {
+    if side == 0 {
+        return [0, 0, 0];
+    }
     let dark = |ch: usize| {
         let mut n = [0usize; 256];
         for i in 0..side * side {
-            let (x, y) = (x0 as usize + i % side, y0 as usize + i / side);
+            let (x, y) = (x0.max(0.0) as usize + i % side, y0.max(0.0) as usize + i / side);
             if x < f.w && y < f.h {
                 n[f.px[(y * f.w + x) * 4 + ch] as usize] += 1;
             }
@@ -660,4 +826,10 @@ fn backdrop(f: &Frame, g: &Grid, c: usize, r: usize) -> [usize; 3] {
         n.iter().position(|k| { let done = *k > left; left = left.saturating_sub(*k); done }).unwrap_or(0)
     };
     [dark(0), dark(1), dark(2)]
+}
+
+/// Тёмный фон произвольной клетки `(x0, y0, cell)` в явном порядке `[R, G, B]` (0..1).
+pub(crate) fn backdrop_rgb(f: &Frame, x0: f32, y0: f32, cell: f32) -> [f32; 3] {
+    let bg = backdrop_at(f, x0 + 0.1 * cell, y0 + 0.1 * cell, (cell * 0.8).max(1.0) as usize);
+    [bg[2] as f32 / 255.0, bg[1] as f32 / 255.0, bg[0] as f32 / 255.0]
 }
