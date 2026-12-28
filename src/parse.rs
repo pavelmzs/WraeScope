@@ -91,9 +91,12 @@ pub struct Item {
     pub gem_level: u32,
     pub sockets: u32,
     pub corrupted: bool,
+    pub double_corrupted: bool,
+    pub exceptional: bool,
     pub mirrored: bool,
     pub sanctified: bool,
     pub unidentified: bool,
+    pub skill_level: u32,
     /// Игра показала разброс и тиры (Ctrl+Alt+C). Иначе не понять, какое число постоянное, а какое выпало.
     pub detailed: bool,
     /// Сколько префиксов и суффиксов занято на предмете (только при Ctrl+Alt+C, по заголовкам `{ ... }`).
@@ -410,15 +413,59 @@ fn line_mark(l: &str) -> (&str, Option<Kind>) {
 }
 
 fn strip_name(s: &str) -> &str {
-    let s = s.trim();
-    let s = s.strip_prefix("Superior ").or_else(|| s.strip_prefix("Exceptional ")).unwrap_or(s);
-    let s = s.strip_suffix(" высокого качества").unwrap_or(s);
-    for p in ["Образцовый ", "Образцовая ", "Образцовое ", "Образцовые "] {
-        if let Some(r) = s.strip_prefix(p) {
-            return r;
+    let mut s = s.trim();
+    loop {
+        if let Some(r) = s.strip_prefix("Superior ").or_else(|| s.strip_prefix("Exceptional ")) {
+            s = r;
+            continue;
         }
+        if let Some(r) = s.strip_suffix(" высокого качества") {
+            s = r;
+            continue;
+        }
+        let mut cut = None;
+        for p in ["Образцовый ", "Образцовая ", "Образцовое ", "Образцовые "] {
+            if let Some(r) = s.strip_prefix(p) {
+                cut = Some(r);
+                break;
+            }
+        }
+        if let Some(r) = cut {
+            s = r;
+            continue;
+        }
+        break;
     }
     s
+}
+
+fn is_exceptional_raw(raw_base: &str) -> bool {
+    let s = raw_base.trim().strip_prefix("Superior ").unwrap_or(raw_base.trim());
+    let s = s.strip_suffix(" высокого качества").unwrap_or(s).trim();
+    s.starts_with("Exceptional ")
+        || ["Образцовый ", "Образцовая ", "Образцовое ", "Образцовые "].iter().any(|p| s.starts_with(p))
+}
+
+fn parse_skill_level(line: &str) -> Option<u32> {
+    if let Some((_, rest)) = line.split_once("Level ") {
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(v) = num.parse::<u32>() {
+            return (v > 0).then_some(v);
+        }
+    }
+    if let Some((before, _)) = line.split_once(" уровня") {
+        let word = before.split_whitespace().last()?;
+        if let Ok(v) = word.parse::<u32>() {
+            return (v > 0).then_some(v);
+        }
+    }
+    if let Some((_, rest)) = line.split_once("ур. ") {
+        let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(v) = num.parse::<u32>() {
+            return (v > 0).then_some(v);
+        }
+    }
+    None
 }
 
 /// База внутри имени волшебного предмета: самый длинный кусок, который есть в базе.
@@ -484,9 +531,11 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         }
     }
     let first_name = names.first().copied().ok_or("У предмета нет имени")?;
+    let raw_base = names.get(1).copied().unwrap_or(first_name).trim();
+    let exceptional = rarity != Rarity::Currency && is_exceptional_raw(raw_base);
     // у валюты качества не бывает, «Exceptional» в её имени настоящее
     let strip = if rarity == Rarity::Currency { str::trim } else { strip_name };
-    let base_line = strip(names.get(1).copied().unwrap_or(first_name));
+    let base_line = strip(raw_base);
 
     let mut it = Item {
         russian,
@@ -507,9 +556,12 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         gem_level: 0,
         sockets: 0,
         corrupted: false,
+        double_corrupted: false,
+        exceptional,
         mirrored: false,
         sanctified: false,
         unidentified: false,
+        skill_level: 0,
         detailed: false,
         prefixes: None,
         suffixes: None,
@@ -583,6 +635,9 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         s.retain(|l| {
             let skill = l.starts_with("Дарует умение") || l.starts_with("Grants Skill");
             if skill {
+                if let Some(lv) = parse_skill_level(l) {
+                    it.skill_level = it.skill_level.max(lv);
+                }
                 if let Some(f) = match_line(pack, l, Kind::Skill, &it) {
                     it.lines.push(Line { text: l.to_string(), kind: Kind::Skill, tier: None, suffix: None, mod_id: 0, found: Some(f) });
                 }
@@ -673,7 +728,11 @@ fn property(it: &mut Item, l: &str) -> bool {
     }
     let low = l.trim_end().to_lowercase();
     match low.as_str() {
-        "corrupted" | "осквернено" | "twice corrupted" | "дважды осквернено" => it.corrupted = true,
+        "corrupted" | "осквернено" => it.corrupted = true,
+        "twice corrupted" | "дважды осквернено" => {
+            it.corrupted = true;
+            it.double_corrupted = true;
+        }
         "mirrored" | "отражено" => it.mirrored = true,
         "sanctified" | "освящено" => it.sanctified = true,
         "fractured item" | "расколотый предмет" => {}

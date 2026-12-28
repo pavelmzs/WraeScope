@@ -273,7 +273,7 @@ pub fn tier_of(it: &Item) -> Option<u8> {
     None
 }
 
-fn div_ramp(x: f64, snap_div: f64, live_div: f64) -> f64 {
+pub fn div_ramp(x: f64, snap_div: f64, live_div: f64) -> f64 {
     let r = live_div / snap_div;
     let alpha = ((x.max(1e-9) / (0.25 * snap_div)).ln() / 8.0f64.ln()).clamp(0.0, 1.0);
     x * r.powf(alpha)

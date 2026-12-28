@@ -2099,7 +2099,31 @@ mod ritual {
         };
         // чем платят на trade2: код валюты и её название на бирже
         let tags: std::collections::BTreeMap<&str, &str> = pack.entries().filter(|e| e.ns == Ns::Item && !e.tag.is_empty() && e.category == "Currency").map(|e| (e.tag, e.en)).collect();
-        std::fs::write(std::env::var("UNIQUES_OUT").unwrap(), serde_json::to_string_pretty(&json!({"names": names, "less_is_better": of(-1), "any_is_fine": of(0), "currency": tags})).unwrap()).unwrap();
+        let mut usual_sockets: std::collections::BTreeMap<&str, i8> = std::collections::BTreeMap::new();
+        for name in &names {
+            if let Some(u) = pack.item(Ns::Unique, name) {
+                let s = match u.en {
+                    "Morior Invictus" => 4,
+                    "Tabula Rasa" => 6,
+                    _ => {
+                        let cat = if !u.unique_base.is_empty() {
+                            pack.item(Ns::Item, u.unique_base).map(|e| e.category).unwrap_or(u.category)
+                        } else {
+                            u.category
+                        };
+                        crate::uniq::category_usual_sockets(cat)
+                    }
+                };
+                if s >= 0 {
+                    usual_sockets.insert(name.as_str(), s);
+                }
+            }
+        }
+        std::fs::write(
+            std::env::var("UNIQUES_OUT").unwrap(),
+            serde_json::to_string_pretty(&json!({"names": names, "less_is_better": of(-1), "any_is_fine": of(0), "currency": tags, "usual_sockets": usual_sockets})).unwrap(),
+        )
+        .unwrap();
     }
 
     /// Уники, которых нет в Exiled Exchange 2 или у которых там имя с ошибкой (tools/uniques_extra.json).
@@ -2133,7 +2157,7 @@ mod ritual {
 
     #[test]
     fn quotes_survive_the_file() {
-        let q = |low, when, draft| Quote { low, high: low * 2.0, varied: false, when, draft };
+        let q = |low, when, draft| Quote { low, high: low * 2.0, varied: false, when, draft, v2: None };
         let mut a = Quotes::default();
         a.put("L", "Redbeak", q(1.0, 1000, false));
         a.put("L", "Leer Cast", q(2.0, 1000, true));
@@ -2218,14 +2242,14 @@ mod ritual {
         let list = (0..lots).map(|i| crate::price::Listing { ex: Some(30.0 + i as f32), seller: format!("s{i}"), ..Default::default() }).collect();
         let mut found = crate::trade::Found::default();
         (found.total, found.list, found.relaxed) = (lots as u64, list, relaxed);
-        sight(&plan, &item, &shop, &found)
+        sight(&plan, &item, &shop, &found, None)
     }
 
     #[test]
     fn only_honest_prices_are_shared() {
         let none = |_: &mut crate::eval::Plan, _: &mut crate::eval::Shop| {};
         let s = check(false, 0, 20, none).unwrap();
-        assert_eq!((s.name.as_str(), s.price, s.rolled), ("Ventor's Gamble", 32.25, false));
+        assert_eq!((s.name.as_str(), s.price, s.rolled, s.clean), ("Ventor's Gamble", 32.25, false, true));
         assert!(check(true, 0, 20, none).unwrap().rolled);
         assert!(!check(true, 2, 20, none).unwrap().rolled); // нашли только по имени
         assert_eq!(check_roll(45, true, 0, 20, none), None); // средняя вещь: её цена не обычная и не удачная
@@ -2235,13 +2259,13 @@ mod ritual {
         assert_eq!(check(false, 0, 20, |_, s| s.listed = "1week"), None);
         assert_eq!(check(false, 0, 20, |_, s| s.currency = "divine"), None);
         let v: serde_json::Value = serde_json::from_str(&letter("L", &[s], &["Redbeak".into()])).unwrap();
-        assert_eq!(v, json!({"league": "L", "seen": [{"name": "Ventor's Gamble", "price": 32.25, "rolled": false}], "want": ["Redbeak"]}));
+        assert_eq!(v, json!({"league": "L", "seen": [{"name": "Ventor's Gamble", "price": 32.25, "rolled": false, "clean": true}], "want": ["Redbeak"]}));
     }
 
     #[test]
     fn own_checks_fill_the_list() {
         let mut q = Quotes::default();
-        let s = |price, rolled| Sight { name: "Redbeak".into(), price, rolled };
+        let s = |price, rolled| Sight { name: "Redbeak".into(), price, rolled, clean: false };
         let mut see = |x| {
             q.learn("L", &x, 5);
             q.get("L", "Redbeak", 5).map(|q| (q.low, q.high, q.draft))
@@ -2503,8 +2527,8 @@ fn in_person_price_is_not_shared() {
     let lot = |n: u32| crate::price::Listing { ex: Some(n as f32), amount: n as f32, currency: "exalted".into(), seller: n.to_string(), ..Default::default() };
     let mut f = crate::trade::Found::default();
     (f.total, f.list) = (6, (1..7).map(lot).collect());
-    assert!(crate::uniq::sight(&p, &it, &Shop::default(), &f).is_some());
-    assert!(crate::uniq::sight(&p, &it, &Shop { status: "online", ..Default::default() }, &f).is_none());
+    assert!(crate::uniq::sight(&p, &it, &Shop::default(), &f, None).is_some());
+    assert!(crate::uniq::sight(&p, &it, &Shop { status: "online", ..Default::default() }, &f, None).is_none());
 }
 
 #[test]
@@ -4521,8 +4545,8 @@ mod waters_tests {
         assert!(want1.contains(&"Rakiata's Flow (Support)".to_string()));
 
         // 3. Непродаваемый `Olroth's Resolve` (`low == 0.0`) НЕ отображается как `~0 ex` и НЕ запрашивается повторно.
-        q.learn("L", &Sight { name: "Olroth's Resolve".into(), price: 0.0, rolled: false }, 1000);
-        q.learn("L", &Sight { name: "Rakiata's Flow (Support)".into(), price: 600.0, rolled: false }, 1000);
+        q.learn("L", &Sight { name: "Olroth's Resolve".into(), price: 0.0, rolled: false, clean: false }, 1000);
+        q.learn("L", &Sight { name: "Rakiata's Flow (Support)".into(), price: 600.0, rolled: false, clean: false }, 1000);
         assert!(unpriced(&pack, &market, &q, "L", 1000, &rep).is_empty());
 
         let priced = price(&pack, &market, &q, "L", 1000, rep);
@@ -4908,4 +4932,162 @@ fn unique_ru_base_collision_and_omitted_type() {
     let ako = parse(&pack, ako_ru).unwrap();
     assert_eq!(ako.unique_en.as_deref(), Some("Ako's Answer"));
     assert_eq!(ako.base_en, "Barrier Quarterstaff");
+}
+
+#[test]
+fn uniq_v2_roundtrip_and_stable_merge() {
+    use crate::uniq::{Quote, QuoteV2, Quotes};
+    let text = "P2UNIQ2\nU\tL\tAstramentis\t10000\t300\t120\t300\t900\t45\t18\t2\t0\t18\t40\n";
+    let mut q = Quotes::load(text);
+    assert!(q.has_v2("L"));
+    let row = q.get("L", "Astramentis", 10000).unwrap();
+    assert_eq!((row.low, row.high, row.varied, row.draft), (120.0, 900.0, false, false));
+    let v2 = row.v2.as_ref().unwrap();
+    assert_eq!((v2.mid, v2.total, v2.sellers, v2.want, v2.usual_sockets, v2.trend_pct), (300.0, 45, 18, 2, 0, Some(18)));
+    assert!(v2.has_mid && v2.clean && !v2.high_missing && !v2.vaal_only);
+    // Roundtrip v2 keeps all fields intact, v1 stays strictly 6 columns
+    let v2_rt = Quotes::load(&q.save_v2());
+    assert_eq!(v2_rt.get("L", "Astramentis", 10000).unwrap().v2, Some(v2.clone()));
+    let v1_saved = q.save();
+    assert!(v1_saved.starts_with("P2UNIQ1\n"));
+    assert_eq!(v1_saved.lines().nth(1).unwrap().split('\t').count(), 6);
+    // Slightly newer P2UNIQ1 must NOT clobber fresh clean P2UNIQ2 (< 48h old)
+    let mut v1 = Quotes::default();
+    v1.put("L", "Astramentis", Quote { low: 19.0, high: 19.0, varied: false, when: 10000 + 3600, draft: false, v2: None });
+    q.merge(v1, 10000 + 3600);
+    assert!(q.get("L", "Astramentis", 10000 + 3600).unwrap().is_clean_v2());
+    // But once v2 is >= 48h old and v1 is > 6h fresher, v1 may replace it
+    let mut v1_new = Quotes::default();
+    let later = 10000 + 50 * 3600;
+    v1_new.put("L", "Astramentis", Quote { low: 150.0, high: 400.0, varied: false, when: later, draft: false, v2: None });
+    q.merge(v1_new, later);
+    assert!(!q.get("L", "Astramentis", later).unwrap().is_clean_v2());
+    assert_eq!(q.get("L", "Astramentis", later).unwrap().low, 150.0);
+    // Clean v2 with mid clamped/dropped when learn moves low above mid
+    let mut q2 = Quotes::load(text);
+    q2.learn("L", &crate::uniq::Sight { name: "Astramentis".into(), price: 500.0, rolled: false, clean: true }, 10500);
+    assert!(!q2.get("L", "Astramentis", 10500).unwrap().v2.as_ref().unwrap().has_mid);
+    let _ = QuoteV2::default();
+}
+
+#[test]
+fn uniq_v2_math_and_parse_special_flags() {
+    use crate::uniq::{binomial_u0, category_usual_sockets, interp_unique_price};
+    // Binomial u_0 stays inside [0.01, 0.30] and decreases as total grows
+    let u_small = binomial_u0(3, 2, 15);
+    let u_big = binomial_u0(3, 2, 500);
+    assert!((0.01..=0.30).contains(&u_small) && (0.01..=0.30).contains(&u_big));
+    assert!(u_big <= u_small);
+    // Piecewise log-linear interpolator is strictly monotone on [u_0, 0.75]
+    let mut prev = interp_unique_price(0.0, u_big, 10.0, 50.0, 500.0);
+    for i in 1..=20 {
+        let u = i as f64 * 0.05;
+        let cur = interp_unique_price(u, u_big, 10.0, 50.0, 500.0);
+        assert!(cur + 1e-9 >= prev, "non-monotone at u={u}: {prev} -> {cur}");
+        prev = cur;
+    }
+    assert!((interp_unique_price(0.50, u_big, 10.0, 50.0, 500.0) - 50.0).abs() < 1e-6);
+    assert!((interp_unique_price(0.75, u_big, 10.0, 50.0, 500.0) - 500.0).abs() < 1e-6);
+    // Socket table matches PoE 2
+    assert_eq!(category_usual_sockets("Body Armour"), 2);
+    assert_eq!(category_usual_sockets("Focus"), 1);
+    assert_eq!(category_usual_sockets("Ring"), 0);
+    assert_eq!(category_usual_sockets("Unknown"), -1);
+    // Parse double_corrupted, Superior Exceptional, and skill_level
+    let pack = Pack::load();
+    let ex = parse(
+        &pack,
+        "Item Class: Body Armours\nRarity: Unique\nTabula Rasa\nSuperior Exceptional Garment\n--------\nQuality: +24%\nSockets: S S S S S S\n--------\nGrants Skill: Level 19 Spark\n--------\nTwice Corrupted\n",
+    )
+    .unwrap();
+    assert!(ex.exceptional && ex.corrupted && ex.double_corrupted);
+    assert_eq!(ex.skill_level, 19);
+    assert_eq!(ex.base_en, "Garment");
+    // Currency named "Exceptional ..." must NOT be flagged exceptional
+    let ru_ex = parse(
+        &pack,
+        "Класс предмета: Кольца\nРедкость: Уникальный\nИгниферис\nОбразцовое рубиновое кольцо\n--------\nДарует умение: Лужа крови 19 уровня\n--------\nДважды осквернено\n",
+    )
+    .unwrap();
+    assert!(ru_ex.exceptional && ru_ex.corrupted && ru_ex.double_corrupted);
+    assert_eq!(ru_ex.skill_level, 19);
+}
+
+#[test]
+fn uniq_v2_estimate_matrix_guards() {
+    use crate::uniq::{estimate_unique, Quote, QuoteV2, Quotes};
+    let pack = Pack::load();
+    let base_it = parse(
+        &pack,
+        "Item Class: Rings\nRarity: Unique\nIgniferis\nRuby Ring\n--------\nItem Level: 80\n",
+    )
+    .unwrap();
+    let pl = plan(&pack, &base_it, 0.1, None);
+    let make_q = |low: f32, high: f32, high_missing: bool, total: u32, clean: bool| {
+        let mut qs = Quotes::default();
+        qs.put(
+            "L",
+            "Igniferis",
+            Quote {
+                low,
+                high,
+                varied: false,
+                when: 10000,
+                draft: false,
+                v2: Some(QuoteV2 {
+                    checked: 10000,
+                    snap_div: 300.0,
+                    mid: 0.0,
+                    total,
+                    sellers: 10,
+                    want: 0,
+                    usual_sockets: 0,
+                    trend_pct: Some(25),
+                    vaal_only: false,
+                    has_mid: false,
+                    has_random_mod: false,
+                    clean,
+                    high_missing,
+                }),
+            },
+        );
+        qs
+    };
+    // Flat clean unique with total >= 10 and detailed -> trust 3 (or 2 when not detailed)
+    let qs = make_q(5.0, 5.0, false, 30, true);
+    let mut det = base_it.clone();
+    det.detailed = true;
+    let e = estimate_unique(&pack, &qs, "L", &pl, &det, 300.0, 10100).unwrap();
+    assert_eq!((e.trust, e.prefix, e.is_range, e.trend_pct), (3, "≈ ", false, Some(25)));
+    // high_missing NEVER gets trust 3 (forces trust 1 + chip)
+    let qs_miss = make_q(5.0, 5.0, true, 30, true);
+    let e_miss = estimate_unique(&pack, &qs_miss, "L", &pl, &det, 300.0, 10100).unwrap();
+    assert_eq!((e_miss.trust, e_miss.prefix), (1, "≥ "));
+    assert!(!e_miss.chips.is_empty());
+    // Double corrupted forces trust 1 + chip
+    let mut dc = det.clone();
+    dc.corrupted = true;
+    dc.double_corrupted = true;
+    let e_dc = estimate_unique(&pack, &qs, "L", &pl, &dc, 300.0, 10100).unwrap();
+    assert_eq!((e_dc.trust, e_dc.prefix), (1, "≥ "));
+    // Extra socket forces trust 1 + chip
+    let mut sock = det.clone();
+    sock.sockets = 1;
+    let e_sock = estimate_unique(&pack, &qs, "L", &pl, &sock, 300.0, 10100).unwrap();
+    assert_eq!((e_sock.trust, e_sock.prefix), (1, "≥ "));
+    // Wide unique without detailed shows range with trust 1
+    let qs_wide = make_q(20.0, 400.0, false, 40, true);
+    let e_wide = estimate_unique(&pack, &qs_wide, "L", &pl, &base_it, 300.0, 10100).unwrap();
+    assert_eq!((e_wide.trust, e_wide.is_range), (1, true));
+    // Low total (< 5) caps trust at 1 + chip
+    let qs_few = make_q(5.0, 5.0, false, 3, true);
+    let e_few = estimate_unique(&pack, &qs_few, "L", &pl, &det, 300.0, 10100).unwrap();
+    assert_eq!(e_few.trust, 1);
+    assert!(e_few.chips.iter().any(|c| c.contains("3")));
+    // Aged > 132h on cheap unique sets aged=true and trust=1
+    let e_old = estimate_unique(&pack, &qs, "L", &pl, &det, 300.0, 10000 + 140 * 3600).unwrap();
+    assert!(e_old.aged && e_old.trust == 1);
+    // div_ratio <= 0.15 forces trust=1 without scaling down to garbage
+    let e_div = estimate_unique(&pack, &qs_wide, "L", &pl, &base_it, 30.0, 10100).unwrap();
+    assert_eq!((e_div.trust, e_div.low), (1, 20.0));
 }

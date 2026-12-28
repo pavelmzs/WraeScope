@@ -107,6 +107,7 @@ struct App {
     quotes: uniq::Quotes,
     asked_quotes: u64,
     quotes_due: bool,
+    quotes_v2_missing: bool,
     /// Срез рынка путевых камней (карт) с сайта `/api/maps`.
     maps: maps::Store,
     asked_maps: u64,
@@ -278,11 +279,11 @@ impl App {
             return;
         }
         let custom_filters = self.panel.plan.as_ref().is_some_and(|p| p.chosen) || self.panel.edit.is_some() || self.panel.dirty;
-        if !custom_filters && self.approx_map() {
+        if !custom_filters && self.approx_item() {
             return;
         }
-        if was_approx || (custom_filters && self.panel.item.as_ref().is_some_and(|i| i.category == "Map")) {
-            // Ручные фильтры на карте сохранены, живой поиск не запускаем без клика игрока
+        if was_approx || (custom_filters && self.panel.item.as_ref().is_some_and(|i| i.category == "Map" || i.rarity == crate::parse::Rarity::Unique)) {
+            // Ручные фильтры сохранены, живой поиск не запускаем без клика игрока
             self.panel.dirty = true;
             return;
         }
@@ -398,7 +399,7 @@ impl App {
         self.ask_maps();
         self.panel.league = self.league();
         self.replan();
-        if self.panel.item.is_some() && !self.exchange() && !self.approx_map() {
+        if self.panel.item.is_some() && !self.exchange() && !self.approx_item() {
             self.search();
         }
         self.show();
@@ -594,7 +595,13 @@ impl App {
     /// Взять у сайта готовые цены уникальных вещей, не чаще раза в полчаса. Старые тем временем уже на экране.
     /// Ждёт цены вещь из открытого списка — раз в минуту: сайт ищет её прямо сейчас, а лимит trade2 это не тратит.
     fn quotes_every(&self) -> u64 {
-        if self.panel.unpriced > 0 || self.panel.hunt == Hunt::Site { 60 } else { 1800 }
+        if self.panel.unpriced > 0 || self.panel.hunt == Hunt::Site {
+            60
+        } else if !self.quotes_v2_missing && !self.quotes.has_v2(&self.league()) {
+            120
+        } else {
+            1800
+        }
     }
 
     fn ask_quotes(&mut self) {
@@ -750,6 +757,7 @@ impl App {
 
     fn save_quotes(&self) {
         let _ = std::fs::write(config::dir().join("uniques.cache"), self.quotes.save());
+        let _ = std::fs::write(config::dir().join("uniques_v2.cache"), self.quotes.save_v2());
     }
 
     /// Пересчитать список с экрана по свежим курсам.
@@ -863,10 +871,28 @@ impl App {
         if let Some(est) = maps::estimate_map(&self.maps, &league, it, live_div, net::now()) {
             self.panel.asked = self.panel.terms();
             self.panel.dirty = false;
-            self.panel.state = State::Approx(est);
+            self.panel.state = State::Approx(ui::Approx::Map(est));
             return true;
         }
         false
+    }
+
+    /// Мгновенная оценка уникального предмета по локальному кэшу `/api/uniques/v2` без запроса к trade2.
+    fn approx_unique(&mut self) -> bool {
+        let (Some(it), Some(plan)) = (&self.panel.item, &self.panel.plan) else { return false };
+        let league = self.league();
+        let live_div = if self.market.league == league { self.market.divine } else { 0.0 };
+        if let Some(est) = uniq::estimate_unique(self.pack, &self.quotes, &league, plan, it, live_div, net::now()) {
+            self.panel.asked = self.panel.terms();
+            self.panel.dirty = false;
+            self.panel.state = State::Approx(ui::Approx::Unique(est));
+            return true;
+        }
+        false
+    }
+
+    fn approx_item(&mut self) -> bool {
+        self.approx_map() || self.approx_unique()
     }
 
     /// Пока в лиге нет среза карт (до 5 попыток), проверяем раз в 2 минуты; затем — раз в 30 минут.
@@ -1576,8 +1602,14 @@ impl App {
             return;
         }
         let (Some(plan), Some(item), State::Done(f, _)) = (&p.plan, &p.item, &p.state) else { return };
-        let Some(s) = uniq::sight(plan, item, &p.shop, f) else { return };
         let league = self.league();
+        let usual_sockets = item
+            .unique_en
+            .as_deref()
+            .and_then(|n| self.quotes.get(&league, n, net::now()))
+            .and_then(|q| q.v2.as_ref())
+            .and_then(|v| (v.usual_sockets >= 0).then_some(v.usual_sockets as u8));
+        let Some(s) = uniq::sight(plan, item, &p.shop, f, usual_sockets) else { return };
         self.quotes.learn(&league, &s, net::now());
         self.save_quotes();
         self.tell(uniq::letter(&league, &[s], &[]));
@@ -1740,8 +1772,11 @@ impl App {
                 }
                 return;
             }
-            Reply::Quotes(q) => {
+            Reply::Quotes(q, v2_missing) => {
                 self.quotes_due = false;
+                if let Some(miss) = v2_missing {
+                    self.quotes_v2_missing = miss;
+                }
                 match q {
                     Some(q) => {
                         log(&format!("цены уникальных вещей с сайта: {}", q.len()));
@@ -2454,9 +2489,15 @@ pub fn run() {
             learning: HashMap::new(),
             asked_affixes: 0,
             affixes_due: false,
-            quotes: uniq::Quotes::load(&std::fs::read_to_string(config::dir().join("uniques.cache")).unwrap_or_default()),
+            quotes: {
+                let mut q = uniq::Quotes::load(&std::fs::read_to_string(config::dir().join("uniques_v2.cache")).unwrap_or_default());
+                let v1 = uniq::Quotes::load(&std::fs::read_to_string(config::dir().join("uniques.cache")).unwrap_or_default());
+                q.merge(v1, net::now());
+                q
+            },
             asked_quotes: 0,
             quotes_due: false,
+            quotes_v2_missing: false,
             maps: maps::Store::load(&std::fs::read_to_string(config::dir().join("maps.cache")).unwrap_or_default()),
             asked_maps: 0,
             maps_due: false,

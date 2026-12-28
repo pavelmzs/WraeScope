@@ -79,7 +79,7 @@ pub enum Reply {
     /// Карточка «Неизведанные воды» («Слухи об острове») и её прямоугольник в координатах окна игры.
     Waters(u32, Result<crate::waters::Report, String>, RECT),
     /// Цены уникальных вещей с сайта. None: сайт молчит или файла у него нет.
-    Quotes(Option<crate::uniq::Quotes>),
+    Quotes(Option<crate::uniq::Quotes>, Option<bool>),
     /// Срез рынка карт с сайта. None: сайт молчит или файла у него нет.
     Maps(Option<crate::maps::Store>),
     /// Ответ фонового потока копирования предмета по горячей клавише.
@@ -394,10 +394,50 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                     post(target, Reply::Affixes(s));
                 }
                 // не дошло — не беда: сайт узнает эту цену от другого игрока или сам
-                PriceJob::Tell { site, letter } => drop(http.tell(&format!("{}/api/uniques", site.trim_end_matches('/')), &letter)),
+                PriceJob::Tell { site, letter } => {
+                    #[cfg(not(feature = "demo"))]
+                    drop(http.tell(&format!("{}/api/uniques", site.trim_end_matches('/')), &letter));
+                    #[cfg(feature = "demo")]
+                    let _ = (&site, &letter);
+                }
                 PriceJob::Uniques { site } => {
-                    let r = http.get(&format!("{}/api/uniques", site.trim_end_matches('/')), 20);
-                    post(target, Reply::Quotes(r.ok().filter(|r| r.status == 200).map(|r| crate::uniq::Quotes::load(&String::from_utf8_lossy(&r.body)))));
+                    #[cfg(feature = "demo")]
+                    let (q, v2_missing) = {
+                        let _ = &site;
+                        (None, None)
+                    };
+                    #[cfg(not(feature = "demo"))]
+                    let (q, v2_missing) = {
+                        let base = site.trim_end_matches('/');
+                        let mut fetch_v1 = false;
+                        let mut missing: Option<bool> = None;
+                        let mut got: Option<crate::uniq::Quotes> = None;
+                        match http.get(&format!("{base}/api/uniques/v2"), 20) {
+                            Ok(r) if r.status == 200 => {
+                                let text = String::from_utf8_lossy(&r.body);
+                                if text.starts_with("P2UNIQ2\n") || text == "P2UNIQ2" {
+                                    got = Some(crate::uniq::Quotes::load(&text));
+                                    missing = Some(false);
+                                } else {
+                                    fetch_v1 = true;
+                                }
+                            }
+                            Ok(r) if matches!(r.status, 404 | 405 | 501) => {
+                                fetch_v1 = true;
+                                missing = Some(true);
+                            }
+                            _ => {}
+                        }
+                        if fetch_v1 {
+                            got = http
+                                .get(&format!("{base}/api/uniques"), 20)
+                                .ok()
+                                .filter(|r| r.status == 200)
+                                .map(|r| crate::uniq::Quotes::load(&String::from_utf8_lossy(&r.body)));
+                        }
+                        (got, missing)
+                    };
+                    post(target, Reply::Quotes(q, v2_missing));
                 }
                 PriceJob::Maps { site } => {
                     #[cfg(feature = "demo")]
