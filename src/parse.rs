@@ -375,7 +375,7 @@ fn mod_header(l: &str) -> (Kind, Option<u32>, Option<bool>) {
         Kind::Crafted
     } else if has("implicit", "собственное") {
         Kind::Implicit
-    } else if has("enhancement", "улучшение") {
+    } else if has("enhancement", "улучшение") || has("enchant", "зачаров") || has("deliri", "делир") || has("abyss", "бездн") {
         Kind::Enchant
     } else {
         Kind::Explicit
@@ -549,6 +549,16 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
     if rarity == Rarity::Unique {
         if let Some(u) = pack.item(Ns::Unique, &it.name) {
             it.unique_en = Some(u.en.into());
+            // Разрешаем коллизии русских названий баз (например, «Барьерный боевой посох» = Barrier / Warding Quarterstaff)
+            if !u.unique_base.is_empty() && it.base_en != u.unique_base {
+                if let Some(be) = pack.item(Ns::Item, u.unique_base) {
+                    if it.base_en.is_empty() || (be.ru == it.base && !it.base_en.starts_with("Runemastered ") && !it.base_en.starts_with("Runeforged ")) {
+                        it.base_en = be.en.into();
+                        it.tagset = be.tagset;
+                        it.base_armour = be.armour;
+                    }
+                }
+            }
         }
     }
     if it.category.is_empty() {

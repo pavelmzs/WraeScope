@@ -1022,7 +1022,7 @@ impl Panel {
         c.fill(r, 8.0, Color(CARD.0, 0.62));
         c.fill(Rect { h: 23.0, ..r }, 8.0, CARD);
         let msg = match self.state {
-            State::Approx(_) => if ru { "Фильтры изменены — оценка по шапке. Нажми «Искать»" } else { "Filters changed — header estimate. Press Search" },
+            State::Approx(_) => if ru { "Фильтры изменены — примерная оценка. Нажми «Искать»" } else { "Filters changed — estimated price. Press Search" },
             _ => if ru { "Это цена по прежним условиям. Нажми «Искать»" } else { "This price is for the previous filters. Press Search" },
         };
         c.text(msg, F_LABEL, Rect::new(r.x + 14.0, r.y + 5.0, r.w - 28.0, 16.0), Align::Center, false, GOLD);
@@ -1101,13 +1101,7 @@ impl Panel {
                     t("Примерная цена", "Estimated price").to_string()
                 };
                 line(c, 5.0, 16.0, &head, F_LABEL, if aged { BAD } else { DIM });
-                let prefix = if e.lower_only {
-                    "≥ "
-                } else if e.ceiling {
-                    "≤ "
-                } else {
-                    "≈ "
-                };
+                let prefix = if e.ceiling { "≤ " } else { "≈ " };
                 self.big(c, r, e.ex, e.divine, prefix);
                 let (word, col) = match e.trust {
                     3 => (t("высокая", "high"), GOOD),
@@ -1118,13 +1112,6 @@ impl Panel {
                 let row = Rect::new(r.x, r.y + 56.0, r.w, 16.0);
                 if e.ceiling {
                     flow(c, row, &[Bit::Text(t("Ориентир по T14", "T14 floor reference"), F_SMALL, DIM), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
-                } else if e.lower_only {
-                    let why = if e.has_extra {
-                        t("Есть зачарование — проверь лоты", "Has enchant — check listings")
-                    } else {
-                        t("Редкое сочетание — проверь лоты", "Rare combo — check listings")
-                    };
-                    flow(c, row, &[Bit::Text(why, F_SMALL, DIM), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
                 } else {
                     let ((lo, lu), (hi, hu)) = (pretty(e.low, e.divine), pretty(e.high, e.divine));
                     let range_lbl = format!("{} ", t("Диапазон:", "Range:"));

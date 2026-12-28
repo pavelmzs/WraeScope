@@ -31,8 +31,6 @@ pub enum PriceJob {
     Tell { site: String, letter: String },
     /// Срез рынка путевых камней (карт), собранный сайтом (`/api/maps`).
     Maps { site: String },
-    /// Рассказать сайту о чистом точном поиске редкой карты (`POST /api/maps`).
-    TellMap { site: String, letter: String },
 }
 
 pub enum TradeJob {
@@ -414,12 +412,6 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                         .filter(|r| r.status == 200)
                         .map(|r| crate::maps::Store::load(&String::from_utf8_lossy(&r.body)));
                     post(target, Reply::Maps(s));
-                }
-                PriceJob::TellMap { site, letter } => {
-                    #[cfg(not(feature = "demo"))]
-                    drop(http.tell(&format!("{}/api/maps", site.trim_end_matches('/')), &letter));
-                    #[cfg(feature = "demo")]
-                    let _ = (&site, &letter);
                 }
             }
         }

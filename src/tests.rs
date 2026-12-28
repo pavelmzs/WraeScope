@@ -4728,26 +4728,20 @@ fn book_skill_ranges_random_currency_uncut_and_special_rewards() {
 // Мгновенная примерная оценка путевых камней (карт) — src/maps.rs
 // =========================================================================
 
-fn golden_map_p2map1(when: u64) -> String {
+fn golden_map_p2map2(when: u64) -> String {
     format!(
-        "P2MAP1\n\
+        "P2MAP2\n\
 M\tL\t{when}\t300\n\
-K\tL\t40,80,120,25\t20,35,15\t30,55,20\t30,55,20\t150,250,120\n\
-W\tL\t0,0.69315,2.48491\t0.4,0.9,1.1,0.5,0.8,0.45,0.85,0.45,0.85,0.25,0.45\t0.35,0.3,0.3,0.25,0.25,0.5,0.15\t0.2\t31\n\
-A\tL\t14\trare\t1\t0\t{when}\t0,0,0,0,0\t1\t0.9\t1.2\t15\t500\n\
-A\tL\t15\tnormal\t1\t0\t{when}\t0,0,0,0,0\t3\t2.5\t3.5\t15\t400\n\
-A\tL\t15\tmagic\t1\t0\t{when}\t0,0,0,0,0\t4\t3.5\t4.8\t15\t300\n\
-A\tL\t15\trare\t0\t0\t{when}\t0,0,0,0,0\t8\t7\t9.5\t12\t200\n\
-A\tL\t15\trare\t1\t0\t{when}\t0,0,0,0,0\t2\t1.8\t2.5\t15\t2000\n\
-A\tL\t15\trare\t1\t0\t{when}\t40,0,0,0,0\t3\t2.5\t3.6\t15\t800\n\
-A\tL\t15\trare\t1\t0\t{when}\t80,0,0,0,0\t7.5\t6.5\t9\t12\t300\n\
-A\tL\t15\trare\t1\t0\t{when}\t120,0,0,0,0\t22\t18\t27\t10\t90\n\
-A\tL\t15\trare\t1\t0\t{when}\t60,20,0,0,0\t9.5\t8\t12\t10\t120\n\
-A\tL\t15\trare\t1\t0\t{when}\t0,0,30,30,0\t11\t9\t14\t10\t110\n\
-A\tL\t15\trare\t1\t0\t{when}\t60,0,30,30,0\t24\t20\t30\t8\t45\n\
-A\tL\t16\trare\t0\t0\t{when}\t0,0,0,0,0\t28\t24\t33\t10\t100\n\
-A\tL\t16\trare\t1\t0\t{when}\t0,0,0,0,0\t12\t10\t15\t15\t400\n\
-A\tL\t16\trare\t1\t0\t{when}\t100,0,0,0,0\t60\t50\t75\t10\t60\n"
+F\tL\t30,15,25,15,90\t1.6\n\
+A\tL\t14\trare\t1\t0\t{when}\t1\t0.9\t1.2\t15\t500\n\
+A\tL\t15\tnormal\t1\t0\t{when}\t17\t15.9\t17.6\t10\t844\n\
+A\tL\t15\tmagic\t1\t0\t{when}\t8\t6.9\t8\t10\t9526\n\
+A\tL\t15\trare\t1\t0\t{when}\t5\t4\t6\t15\t10000\n\
+A\tL\t15\trare\t1\t1\t{when}\t4\t3\t5\t15\t10000\n\
+A\tL\t15\trare\t0\t0\t{when}\t2\t1.8\t2.4\t12\t2000\n\
+A\tL\t15\trare\t0\t1\t{when}\t3\t2.5\t3.6\t12\t3000\n\
+A\tL\t16\trare\t1\t1\t{when}\t160\t130\t190\t15\t10000\n\
+A\tL\t16\trare\t0\t1\t{when}\t700\t550\t850\t12\t30\n"
     )
 }
 
@@ -4781,161 +4775,137 @@ fn maps_tier_of_real_samples() {
 }
 
 #[test]
-fn maps_p2map1_roundtrip_and_sentinel() {
+fn maps_p2map2_roundtrip_and_rejects_p2map1() {
     let now = 1_800_000_000u64;
+    // Старый заголовок P2MAP1 должен полностью игнорироваться
+    assert_eq!(crate::maps::Store::load("P2MAP1\nM\tL\t1800000000\t300\n").len(), 0);
+
     let raw = format!(
         "{}\
-W\tM2\t-,0.69315,-\t0.4,0.9,1.1,0.5,0.8,0.45,0.85,0.45,0.85,0.25,0.45\t0.35,0.3,0.3,0.25,0.25,0.5,0.15\t0.2\t10\n\
-A\tM2\t15\trare\t1\t0\t{}\t0,0,0,0,0\t2\t1.8\t2.5\t10\t100\n\
-A\tBAD\t15\trare\t1\t0\t{}\t0,0,0,0,0\tNaN\t1\t2\t10\t100\n",
-        golden_map_p2map1(now - 3600),
-        now + 500, // часы клиента отстают (из будущего) — saturating_sub не ломает свежесть
+A\tM2\t15\trare\t1\t0\t{}\t2\t1.8\t2.5\t10\t100\n\
+A\tBAD\t15\trare\t1\t0\t{}\tNaN\t1\t2\t10\t100\n",
+        golden_map_p2map2(now - 3600),
+        now + 500, // часы клиента отстают — saturating_sub не ломает свежесть
         now - 100
     );
     let st = crate::maps::Store::load(&raw);
     assert_eq!(st.len(), 2);
-    // b14 == 0.0 (ln 1.0 ex) распознан как Some(0.0), а '-' как None!
-    assert_eq!(st.get("L").unwrap().model.as_ref().unwrap().betas[0], Some(0.0));
-    assert_eq!(st.get("M2").unwrap().model.as_ref().unwrap().betas[0], None);
-    assert_eq!(st.get("M2").unwrap().model.as_ref().unwrap().betas[2], None);
+    assert_eq!(st.get("L").unwrap().anchors.len(), 9);
+    assert_eq!(st.get("L").unwrap().floor_caps, [30.0, 15.0, 25.0, 15.0, 90.0]);
+    assert!((st.get("L").unwrap().load_cap - 1.6).abs() < 1e-4);
     assert!(st.get("BAD").is_none());
 
     let saved = st.save();
     let again = crate::maps::Store::load(&saved);
     assert_eq!(st, again);
 
-    // Слияние отбрасывает устаревшие лиги (> 36h) и обновляет при incoming.when >= existing.when
     let mut dst = crate::maps::Store::default();
     assert_eq!(dst.merge(again.clone(), now), 2);
     assert_eq!(dst.merge(again, now + crate::maps::EXPIRE + 1000), 0);
     assert_eq!(dst.len(), 0);
 }
 
-/// Кросс-языковой золотой тест: Rust `maps::estimate_map` совпадает с Python `map_market.py::estimate_map_py` до <= 1e-4!
 #[test]
-fn maps_golden_parity_with_python() {
+fn maps_honest_hybrid_floors_and_live_fallback() {
     let pack = Pack::load();
     let now = 1_800_000_000u64;
-    let st = crate::maps::Store::load(&golden_map_p2map1(now - 3600));
-    let cases: &[(u8, [f32; 5], f32, f32, f32, f32, u8, bool)] = &[
-        // (tier, stats, live_div, want_ex, want_low, want_high, want_trust, want_lower_only)
-        (15, [10.0, 5.0, 0.0, 0.0, 30.0], 300.0, 2.579188, 2.069845, 3.213870, 3, false),
-        (15, [80.0, 0.0, 0.0, 0.0, 0.0], 300.0, 7.338614, 5.850000, 9.244479, 3, false),
-        (15, [60.0, 0.0, 30.0, 30.0, 0.0], 390.0, 22.080000, 18.000000, 34.500000, 2, false),
-        (16, [0.0, 0.0, 0.0, 0.0, 250.0], 300.0, 24.165113, 19.392958, 30.111586, 1, true),
-        (16, [80.0, 0.0, 0.0, 0.0, 0.0], 300.0, 44.031708, 32.091626, 60.414242, 1, false),
-        (14, [0.0, 0.0, 0.0, 0.0, 0.0], 300.0, 1.000000, 0.810000, 1.246077, 3, false),
-    ];
-    for &(tier, stats, div, w_ex, w_lo, w_hi, w_tr, w_low_only) in cases {
-        let it = fake_map_item(&pack, tier, Rarity::Rare, false, false, stats);
-        let e = crate::maps::estimate_map(&st, "L", &it, div, now).expect("estimate");
-        assert!((e.ex - w_ex).abs() <= 1e-3, "tier {tier} {stats:?}: ex {} vs {w_ex}", e.ex);
-        assert!((e.low - w_lo).abs() <= 1e-3, "tier {tier} {stats:?}: low {} vs {w_lo}", e.low);
-        assert!((e.high - w_hi).abs() <= 1e-3, "tier {tier} {stats:?}: high {} vs {w_hi}", e.high);
-        assert_eq!((e.trust, e.lower_only, e.ceiling), (w_tr, w_low_only, false), "tier {tier} {stats:?}");
-    }
-}
+    let st = crate::maps::Store::load(&golden_map_p2map2(now - 3600));
 
-/// Фазз-тест строгой монотонности всего конвейера и инварианта `low <= ex <= high` на 1500 парах `s1 <= s2`.
-#[test]
-fn maps_strict_monotonicity_and_band_ordering() {
-    let pack = Pack::load();
-    let now = 1_800_000_000u64;
-    let st = crate::maps::Store::load(&golden_map_p2map1(now - 3600));
-    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next_f = || -> f32 {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed & 0xFFFF) as f32 / 65535.0
-    };
-    let caps = [180.0f32, 55.0, 80.0, 80.0, 320.0];
-    let base_items = [
-        fake_map_item(&pack, 14, Rarity::Rare, false, false, [0.0; 5]),
-        fake_map_item(&pack, 15, Rarity::Rare, false, false, [0.0; 5]),
-        fake_map_item(&pack, 16, Rarity::Rare, false, false, [0.0; 5]),
-    ];
-    for i in 0..1500 {
-        let tier_idx = i % 3;
-        let tier = [14u8, 15, 16][tier_idx];
-        let live_div = [30.0f32, 75.0, 300.0, 420.0, 900.0][i % 5];
-        let mut s1 = [0.0f32; 5];
-        let mut s2 = [0.0f32; 5];
-        for k in 0..5 {
-            let a = if next_f() < 0.35 { 0.0 } else { next_f() * caps[k] };
-            let b = a + if next_f() < 0.4 { 0.0 } else { next_f() * (caps[k] - a) };
-            s1[k] = a;
-            s2[k] = b;
-        }
-        let mut it1 = base_items[tier_idx].clone();
-        it1.map = s1;
-        let mut it2 = base_items[tier_idx].clone();
-        it2.map = s2;
-        let e1 = crate::maps::estimate_map(&st, "L", &it1, live_div, now).unwrap();
-        let e2 = crate::maps::estimate_map(&st, "L", &it2, live_div, now).unwrap();
-        assert!(e1.ex <= e2.ex + 1e-4, "monotonicity broken on tier {tier} div {live_div}: {s1:?} ({}) > {s2:?} ({})", e1.ex, e2.ex);
-        assert!(e1.low <= e1.ex + 1e-4 && e1.ex <= e1.high + 1e-4, "band broken e1: {e1:?}");
-        assert!(e2.low <= e2.ex + 1e-4 && e2.ex <= e2.high + 1e-4, "band broken e2: {e2:?}");
-    }
-}
+    // Карта игрока (42/6/66/13/125 за 2 div) -> строго None (сразу живой поиск!)
+    let user_map = fake_map_item(&pack, 15, Rarity::Rare, false, true, [42.0, 6.0, 66.0, 13.0, 125.0]);
+    assert!(crate::maps::estimate_map(&st, "L", &user_map, 360.0, now).is_none());
 
-#[test]
-fn maps_special_cases_extra_mods_and_tier_bounds() {
-    let pack = Pack::load();
-    let now = 1_800_000_000u64;
-    let st = crate::maps::Store::load(&golden_map_p2map1(now - 3600));
-    // T1..T13 -> ceiling по T14 Rare
+    // Двойной предельный пол (30 + 90 -> load = 2.0 > 1.6) -> None
+    let dbl = fake_map_item(&pack, 15, Rarity::Rare, false, false, [30.0, 0.0, 0.0, 0.0, 90.0]);
+    assert!(crate::maps::estimate_map(&st, "L", &dbl, 300.0, now).is_none());
+
+    // Все статы 0 на опознанной редкой (защита от сбоя парсинга) -> None
+    let zero = fake_map_item(&pack, 15, Rarity::Rare, false, false, [0.0; 5]);
+    assert!(crate::maps::estimate_map(&st, "L", &zero, 300.0, now).is_none());
+
+    // Слабый пол T15 clean vs corrupted -> точные раздельные якоря
+    let e_cln = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, false, [20.0, 0.0, 0.0, 0.0, 40.0]), 300.0, now).unwrap();
+    assert!((e_cln.ex - 5.0).abs() < 1e-3 && e_cln.trust == 3 && !e_cln.ceiling);
+    let e_cor = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, true, [20.0, 0.0, 0.0, 0.0, 40.0]), 300.0, now).unwrap();
+    assert!((e_cor.ex - 4.0).abs() < 1e-3 && e_cor.trust == 3);
+
+    // T16: corrupted=true оценивается, corrupted=false -> None
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, false, true, [10.0, 0.0, 0.0, 0.0, 30.0]), 300.0, now).is_some());
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, false, false, [10.0, 0.0, 0.0, 0.0, 30.0]), 300.0, now).is_none());
+    // T14: corrupted=false оценивается, corrupted=true -> None
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 14, Rarity::Rare, false, false, [10.0, 0.0, 0.0, 0.0, 0.0]), 300.0, now).is_some());
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 14, Rarity::Rare, false, true, [10.0, 0.0, 0.0, 0.0, 0.0]), 300.0, now).is_none());
+
+    // T1..T13: чистая -> ceiling (trust = 2); осквернённая / устаревшая / Delirious -> None
     let e10 = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, false, [0.0; 5]), 300.0, now).unwrap();
-    assert!(e10.ceiling && e10.trust == 1 && (e10.ex - 1.0).abs() < 1e-3);
-    // Normal / Magic clean T15 -> базовый якорь, осквернённая -> None (живой поиск)
+    assert!(e10.ceiling && e10.trust == 2 && (e10.ex - 1.0).abs() < 1e-3);
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, true, [0.0; 5]), 300.0, now).is_none());
+    let st_old = crate::maps::Store::load(&golden_map_p2map2(now - 20 * 3600));
+    assert!(crate::maps::estimate_map(&st_old, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, false, [0.0; 5]), 300.0, now).is_none());
+
+    // Enchant / Desecrated / mirrored / sanctified -> None на ВСЕХ тирах включая T10 и T15 unid
+    for tier in [10u8, 15] {
+        let mut ench = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
+        ench.lines.push(crate::parse::Line { text: "30% Delirious".into(), kind: Kind::Enchant, tier: None, suffix: None, mod_id: 0, found: None });
+        assert!(crate::maps::estimate_map(&st, "L", &ench, 300.0, now).is_none());
+        let mut mir = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
+        mir.mirrored = true;
+        assert!(crate::maps::estimate_map(&st, "L", &mir, 300.0, now).is_none());
+        let mut sanc = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
+        sanc.sanctified = true;
+        assert!(crate::maps::estimate_map(&st, "L", &sanc, 300.0, now).is_none());
+    }
+
+    // Normal / Magic clean T15 -> Some, corrupted -> None
     assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Normal, false, false, [0.0; 5]), 300.0, now).is_some());
-    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Normal, false, true, [0.0; 5]), 300.0, now).is_none());
-    // Unidentified T15 / T16 Rare
-    let eu = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, true, true, [0.0; 5]), 300.0, now).unwrap();
-    assert!((eu.ex - 8.0).abs() < 1e-3 && eu.trust == 3);
-    // Зачарование на карте -> has_extra, lower_only, trust = 1
-    let mut ench = fake_map_item(&pack, 15, Rarity::Rare, false, false, [40.0, 0.0, 0.0, 0.0, 0.0]);
-    ench.lines.push(crate::parse::Line { text: "Players in Area are 30% Delirious".into(), kind: Kind::Enchant, tier: None, suffix: None, mod_id: 0, found: None });
-    let ee = crate::maps::estimate_map(&st, "L", &ench, 300.0, now).unwrap();
-    assert!(ee.has_extra && ee.lower_only && ee.trust == 1);
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Magic, false, true, [0.0; 5]), 300.0, now).is_none());
+
+    // Unidentified T15 clean vs corrupted, T16 corrupted vs clean
+    assert!((crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, true, false, [0.0; 5]), 300.0, now).unwrap().ex - 2.0).abs() < 1e-3);
+    assert!((crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, true, true, [0.0; 5]), 300.0, now).unwrap().ex - 3.0).abs() < 1e-3);
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, true, true, [0.0; 5]), 300.0, now).is_some());
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 16, Rarity::Rare, true, false, [0.0; 5]), 300.0, now).is_none());
+    // Дрейф курса div > 35% -> trust = 1 -> None
+    assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, true, false, [0.0; 5]), 450.0, now).is_none());
     // Fallback divine при live_divine == 0
-    assert!((ee.divine - 300.0).abs() < 1e-3);
-    let e0 = crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, false, false, [80.0, 0.0, 0.0, 0.0, 0.0]), 0.0, now).unwrap();
-    assert!((e0.divine - 300.0).abs() < 1e-3);
+    assert!((crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Normal, false, false, [0.0; 5]), 0.0, now).unwrap().divine - 300.0).abs() < 1e-3);
 }
 
 #[test]
-fn maps_sight_guards_and_clean_filter() {
+fn unique_ru_base_collision_and_omitted_type() {
     let pack = Pack::load();
-    let now = 1_800_000_000u64;
-    let m = Market::from_site(format!(r#"{{"league":"L","latest_epoch":{now},"items":[{{"name":"Divine Orb","price_ex":300}},{{"name":"Exalted Orb","price_ex":1}}]}}"#).as_bytes()).unwrap();
-    let text = "Item Class: Waystones\nRarity: Rare\nUnholy Expedition\nWaystone (Tier 15)\n--------\nItem Rarity: +80% (augmented)\nPack Size: +20% (augmented)\n--------\nItem Level: 81\n";
-    let it = parse(&pack, text).unwrap();
-    let mut pl = plan(&pack, &it, 0.1, None);
-    let shop = Shop::default();
+    let duality_ru = "\
+Класс предмета: Боевые посохи
+Редкость: Уникальный
+Двойственность
+Барьерный боевой посох
+--------
+Уровень предмета: 84
+--------
++31 к максимуму рунического барьера (implicit)
+--------
+234% увеличение физического урона
++22% к бонусу критического урона
+13% повышение скорости атаки
+";
+    let it = parse(&pack, duality_ru).unwrap();
+    assert_eq!(it.unique_en.as_deref(), Some("Duality"));
+    assert_eq!(it.base_en, "Warding Quarterstaff");
+    let pl = plan(&pack, &it, 0.1, None);
+    let q = pl.query(&it, &Shop::default(), 0);
+    assert_eq!(q["query"]["name"].as_str(), Some("Duality"));
+    assert!(q["query"].get("type").is_none(), "named unique must not send conflicting type: {q}");
 
-    let mut list: Vec<Listing> = (0..6).map(|i| Listing { amount: 10.0 + i as f32, currency: "exalted".into(), ex: Some(10.0 + i as f32), seller: format!("s{i}"), ..Default::default() }).collect();
-    // Подмешаем 2 грязных лота в начало (mirrored без цены + desecrated): фильтр до `.take(BASIS)` их отсеет
-    list.insert(0, Listing { amount: 1.0, currency: "unknown".into(), ex: None, seller: "bad1".into(), item: crate::lot::Lot { mirrored: true, ..Default::default() }, ..Default::default() });
-    list.insert(1, Listing { amount: 500.0, currency: "exalted".into(), ex: Some(500.0), seller: "bad2".into(), item: crate::lot::Lot { desecrated: true, ..Default::default() }, ..Default::default() });
-    let mut found = crate::trade::Found::default();
-    found.id = "q".into();
-    found.total = 50;
-    found.list = list;
-
-    let s = crate::maps::sight(&pl, &it, &shop, &found, &m, now).expect("clean rare exact sight");
-    assert_eq!((s.tier, s.identified, s.sellers), (15, true, 6));
-    assert!(s.dedup_key("L").starts_with("map:L:15:1:80,20,0,0,0"));
-
-    // Запрет при правках / Preset::Wide / online / Normal / Enchant
-    let mut wide = pl.clone();
-    wide.range(Preset::Wide);
-    assert!(crate::maps::sight(&wide, &it, &shop, &found, &m, now).is_none());
-    pl.chosen = true;
-    assert!(crate::maps::sight(&pl, &it, &shop, &found, &m, now).is_none());
-    pl.chosen = false;
-    assert!(crate::maps::sight(&pl, &it, &Shop { status: "online", ..Default::default() }, &found, &m, now).is_none());
-    let mut ench_it = it.clone();
-    ench_it.lines.push(crate::parse::Line { text: "30% Delirious".into(), kind: Kind::Enchant, tier: None, suffix: None, mod_id: 0, found: None });
-    assert!(crate::maps::sight(&pl, &ench_it, &shop, &found, &m, now).is_none());
+    // Ako's Answer on the same Russian base name keeps Barrier Quarterstaff
+    let ako_ru = "\
+Класс предмета: Боевые посохи
+Редкость: Уникальный
+Ответ Ако
+Барьерный боевой посох
+--------
+Уровень предмета: 84
+";
+    let ako = parse(&pack, ako_ru).unwrap();
+    assert_eq!(ako.unique_en.as_deref(), Some("Ako's Answer"));
+    assert_eq!(ako.base_en, "Barrier Quarterstaff");
 }

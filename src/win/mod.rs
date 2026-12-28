@@ -111,6 +111,7 @@ struct App {
     maps: maps::Store,
     asked_maps: u64,
     maps_due: bool,
+    maps_fast_tries: u8,
     /// Что уже рассказали сайту: второй раз то же самое не шлём.
     told: std::collections::HashSet<String>,
     /// Награды ритуала на экране.
@@ -248,6 +249,8 @@ impl App {
         log(&format!("лига: {league}"));
         self.panel.league = league;
         self.learning.clear();
+        self.maps_fast_tries = 0;
+        self.asked_maps = 0;
         let _ = self.net.trade.send(TradeJob::Only(self.panel.league.clone()));
         self.sweep = 0; // полный обход прежней лиги прекращён
         self.stop_hunt();
@@ -866,16 +869,20 @@ impl App {
         false
     }
 
-    /// Пока модель карт с сайта ещё не собрана, проверяем раз в 2 минуты; когда собрана — раз в 30 минут.
+    /// Пока в лиге нет среза карт (до 5 попыток), проверяем раз в 2 минуты; затем — раз в 30 минут.
     fn maps_every(&self) -> u64 {
-        if self.maps.get(&self.league()).is_none_or(|s| s.model.is_none()) { 120 } else { 1800 }
+        if self.maps.get(&self.league()).is_none() && self.maps_fast_tries < 5 { 120 } else { 1800 }
     }
 
-    /// Запросить свежий срез рынка карт с сайта (раз в 30 минут, пока нет модели или после сбоя — через 2 минуты).
+    /// Запросить свежий срез рынка карт с сайта (раз в 30 минут, или первые 5 попыток при пустой лиге — раз в 2 минуты).
     fn ask_maps(&mut self) {
         let now = net::now();
-        if !self.maps_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_maps) > self.maps_every() {
+        let every = self.maps_every();
+        if !self.maps_due && !self.cfg.site.is_empty() && now.saturating_sub(self.asked_maps) > every {
             self.asked_maps = now;
+            if every == 120 {
+                self.maps_fast_tries = self.maps_fast_tries.saturating_add(1);
+            }
             self.maps_due = self.net.price.send(PriceJob::Maps { site: self.cfg.site.clone() }).is_ok();
         }
     }
@@ -1559,20 +1566,6 @@ impl App {
         }
         self.panel.done(f);
         self.share();
-        self.share_map();
-    }
-
-    /// Проверили редкую карту чистым Exact-поиском — отправляем наблюдение на сайт (защищено кворумом).
-    fn share_map(&mut self) {
-        if !self.cfg.share || self.cfg.site.is_empty() || self.panel.dirty || self.panel.custom {
-            return;
-        }
-        let (Some(plan), Some(item), State::Done(f, _)) = (&self.panel.plan, &self.panel.item, &self.panel.state) else { return };
-        let Some(s) = maps::sight(plan, item, &self.panel.shop, f, &self.market, net::now()) else { return };
-        let league = self.league();
-        if self.told.insert(s.dedup_key(&league)) {
-            let _ = self.net.price.send(PriceJob::TellMap { site: self.cfg.site.clone(), letter: s.letter(&league) });
-        }
     }
 
     /// Проверили уникальную вещь — её цена пригодится всем в списке ритуала.
@@ -1772,13 +1765,17 @@ impl App {
                     Some(s) => {
                         let (all, taken) = (s.len(), self.maps.merge(s, net::now()));
                         log(&format!("рынок карт с сайта: лиг {all}, обновлено {taken}"));
+                        if self.maps.get(&self.league()).is_some() {
+                            self.maps_fast_tries = 0;
+                        }
                         if taken > 0 {
                             self.save_maps();
                         }
                     }
                     None => {
                         log("рынок карт с сайта: сайт молчит, остаются прежние данные");
-                        self.asked_maps = (net::now() + 120).saturating_sub(self.maps_every());
+                        let wait = self.maps_every();
+                        self.asked_maps = (net::now() + wait).saturating_sub(wait);
                     }
                 }
             }
@@ -2463,6 +2460,7 @@ pub fn run() {
             maps: maps::Store::load(&std::fs::read_to_string(config::dir().join("maps.cache")).unwrap_or_default()),
             asked_maps: 0,
             maps_due: false,
+            maps_fast_tries: 0,
             told: Default::default(),
             seen_items: vec![],
             picks: eval::Picks::default(),

@@ -1046,10 +1046,12 @@ impl Plan {
         if let Some(n) = &self.name_en {
             q["name"] = json!(n);
         }
-        let by_base = self.name_en.is_some() || self.category.is_none() || self.on(Target::Base);
+        // У распознанного уника имя однозначно задаёт предмет на trade2 (включая Runemastered/Runeforged версии
+        // и уники со сменившейся базой вроде Zerphi's Serape). `type` нужен только если имени нет.
+        let by_base = self.name_en.is_none() && (self.category.is_none() || self.on(Target::Base));
         match (&self.type_en, by_base, self.category) {
             (Some(b), true, _) => q["type"] = json!(b),
-            (_, _, Some(c)) => put("type_filters", "category", json!({"option": c})),
+            (_, _, Some(c)) if self.name_en.is_none() => put("type_filters", "category", json!({"option": c})),
             _ => {}
         }
         if self.category.is_some() && !unique && !it.is_gem {
