@@ -11,6 +11,7 @@ mod marks;
 mod net;
 mod ocr;
 mod paint;
+mod tray_menu;
 mod ui;
 mod upgrade;
 
@@ -28,6 +29,7 @@ use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use tray_menu::{CloseReason, MenuAct, MenuEvent, MenuSnap, MenuView, WM_MENU_EVENT};
 use ui::{Act, Fresh, Hunt, More, Panel, State, LISTED, MARGIN};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -166,6 +168,10 @@ struct App {
     channel: crate::settings::Channel,
     /// Найденная новая версия программы.
     release: Option<crate::update::Release>,
+    /// Идёт фоновая проверка обновлений на GitHub (защита от повторного клика).
+    checking_update: bool,
+    /// Собственное тёмное меню трея и кнопки настроек оверлея.
+    tray_menu: tray_menu::TrayMenu,
     /// Запущенная новая версия: ждёт, пока закроется эта.
     next: Option<crate::update::Started>,
 }
@@ -255,6 +261,7 @@ impl App {
         let _ = self.net.trade.send(TradeJob::Only(self.panel.league.clone()));
         self.sweep = 0; // полный обход прежней лиги прекращён
         self.stop_hunt();
+        self.sync_tray_menu();
         if self.panel.scan.is_some() || self.panel.waters.is_some() {
             self.redraw();
         }
@@ -718,6 +725,7 @@ impl App {
             Err(Trouble::Limit(t)) => {
                 self.panel.limit = Some(t);
                 unsafe { SetTimer(Some(self.hwnd), T_LIMIT, 1000, None) };
+                self.sync_tray_menu();
                 fail = Some("Остальные цены можно найти, когда лимит пройдёт.".to_string());
             }
             Err(Trouble::Other(e)) => fail = Some(e),
@@ -1197,6 +1205,9 @@ impl App {
         if unsafe { GetForegroundWindow() } != self.seen {
             self.foreground();
         }
+        if self.tray_menu.is_open() {
+            return;
+        }
         // младший бит: было нажатие с прошлой проверки, иначе быстрый щелчок потеряется
         let raw = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16;
         let fresh = raw & 0x8001 != 0 && !self.press;
@@ -1633,6 +1644,7 @@ impl App {
             let some = "Часть классов trade2 не отдал. Их можно добрать тем же пунктом меню.";
             self.balloon("Рынок изучен", if self.sweep_missed { some } else { all });
         }
+        self.sync_tray_menu();
     }
 
     fn reply(&mut self, r: Reply) {
@@ -1676,7 +1688,8 @@ impl App {
             Reply::Update(n) => return self.news(n),
             Reply::Leagues(l) => {
                 if !l.is_empty() {
-                    self.leagues = l
+                    self.leagues = l;
+                    self.sync_tray_menu();
                 }
             }
             Reply::Learning(class, steps, left) => {
@@ -1696,6 +1709,7 @@ impl App {
                     self.panel.note = "рынок пока не изучен".into();
                 }
                 self.swept(false);
+                self.sync_tray_menu();
             }
             Reply::Learned(c) => {
                 let class = c.name.clone();
@@ -1707,6 +1721,7 @@ impl App {
                 if ours {
                     self.swept(true);
                 }
+                self.sync_tray_menu();
                 if here && self.visible && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
                     self.reweigh();
                 }
@@ -1832,11 +1847,12 @@ impl App {
             }
             Reply::Search(gen, Err(Trouble::Limit(t))) => {
                 self.panel.limit = Some(t);
+                unsafe { SetTimer(Some(self.hwnd), T_LIMIT, 1000, None) };
+                self.sync_tray_menu();
                 if gen != self.panel.gen || !self.visible {
                     return;
                 }
                 self.panel.pace_until = None;
-                unsafe { SetTimer(Some(self.hwnd), T_LIMIT, 1000, None) };
                 // «Показать ещё» упёрлось в лимит: найденное остаётся на экране
                 self.panel.more = More::Ready;
                 if !matches!(self.panel.state, State::Done(..)) {
@@ -1941,6 +1957,7 @@ impl App {
         self.foreground();
         self.switched();
         self.refresh_prices(true);
+        self.sync_tray_menu();
         self.redraw();
         if let Some(ch) = wanted_channel {
             self.switch_channel(ch);
@@ -1961,10 +1978,13 @@ impl App {
             put(&mut n.szTip, &format!("WraeScope ({}): {} над предметом", self.channel.short(), self.cfg.hotkey));
             if let Some((t, b)) = text {
                 n.uFlags |= NIF_INFO;
+                n.dwInfoFlags = NIIF_INFO;
                 put(&mut n.szInfoTitle, t);
                 put(&mut n.szInfo, b);
             }
-            let _ = Shell_NotifyIconW(msg, &n);
+            if !Shell_NotifyIconW(msg, &n).as_bool() && text.is_some() {
+                log("не удалось показать уведомление Windows в трее");
+            }
         }
     }
 
@@ -1972,103 +1992,129 @@ impl App {
         self.tray(NIM_MODIFY, Some((t, b)));
     }
 
-    /// Меню трея; `leagues_only` — короткое меню лиг из панели. Вместе с ним список лиг: пункты меню это номера в нём.
-    fn menu(&self, leagues_only: bool) -> Option<(HMENU, Vec<String>)> {
-        unsafe {
-            let (m, sub) = (CreatePopupMenu().ok()?, CreatePopupMenu().ok()?);
-            let cur = self.league();
-            let mut list = self.leagues.clone();
-            if !list.contains(&cur) {
-                list.insert(0, cur.clone());
+    fn build_menu_snap(&self) -> MenuSnap {
+        let cur = self.league();
+        let mut leagues = Vec::with_capacity(self.leagues.len() + 1);
+        if !cur.is_empty() && !self.leagues.iter().any(|l| l.trim() == cur) {
+            leagues.push(cur.clone());
+        }
+        for l in &self.leagues {
+            let trimmed = l.trim();
+            if !trimmed.is_empty() && !leagues.iter().any(|x| x == trimmed) {
+                leagues.push(trimmed.to_string());
             }
-            let on = |b: bool| if b { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let lm = if leagues_only { m } else { sub };
-            let _ = AppendMenuW(lm, on(self.cfg.league.is_empty()), 100, w!("Как на сайте"));
-            for (i, l) in list.iter().enumerate() {
-                let _ = AppendMenuW(lm, on(!self.cfg.league.is_empty() && *l == cur), 101 + i, &HSTRING::from(l.as_str()));
-            }
-            if !leagues_only {
-                if crate::update::source().is_none() {
-                    let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, &HSTRING::from(format!("Версия {}", crate::update::named_channel(self.channel))));
-                } else if self.panel.fresh == Fresh::Busy {
-                    let _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 7, w!("Обновляю…"));
-                } else if let Some(r) = &self.release {
-                    let _ = AppendMenuW(m, MF_STRING, 7, &HSTRING::from(format!("Обновить {} до {}", self.channel.short(), crate::update::show(r.version))));
-                } else {
-                    let _ = AppendMenuW(m, MF_STRING, 8, &HSTRING::from(format!("Проверить обновления ({})", crate::update::named_channel(self.channel))));
-                }
-                let exe = std::env::current_exe().ok();
-                let busy = self.panel.fresh == Fresh::Busy || matches!(self.panel.switching, ui::Switch::Busy(..));
-                for (id, ch) in [(9usize, crate::settings::Channel::Stable), (10usize, crate::settings::Channel::Beta)] {
-                    let active = self.channel == ch;
-                    let note = match &self.panel.switching {
-                        ui::Switch::Busy(t, true) if *t == ch => "скачиваю (~2 МБ)…",
-                        ui::Switch::Busy(t, false) if *t == ch => "переключаю…",
-                        _ if active => "активна",
-                        _ if exe.as_deref().is_some_and(|e| crate::update::has_channel_exe(e, ch)) => "скачана — переключится сразу",
-                        _ => "будет скачана (~2 МБ)",
-                    };
-                    let mut flags = on(active);
-                    if busy && !active {
-                        flags |= MF_GRAYED;
-                    }
-                    let _ = AppendMenuW(m, flags, id, &HSTRING::from(format!("Канал: {} — {note}", ch.title(true))));
-                }
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(m, MF_STRING, 1, w!("Проверить предмет из буфера"));
-                let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &HSTRING::from(format!("Лига: {cur}")));
-                let reset_label = match self.panel.wait() {
-                    0 => "Сбросить таймер блокировки trade2".to_string(),
-                    left => format!("Сбросить таймер блокировки trade2 ({})", ui::mmss(left)),
-                };
-                let _ = AppendMenuW(m, MF_STRING, 12, &HSTRING::from(reset_label));
-                let done = ALL.iter().filter(|c| self.store.get(&cur, c).is_some_and(|c| c.fresh(net::now(), self.game_stamp))).count();
-                let _ = AppendMenuW(m, on(self.sweep > 0), 6, &HSTRING::from(format!("Изучить рынок целиком (готово {done} из {})", ALL.len())));
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(m, MF_STRING, 11, w!("Переключатель канала (в окне)…"));
-                let _ = AppendMenuW(m, MF_STRING, 2, w!("Открыть настройки (settings.ini)"));
-                let _ = AppendMenuW(m, MF_STRING, 3, w!("Перечитать настройки"));
-                let _ = AppendMenuW(m, on(autostart(None)), 4, w!("Запускать вместе с Windows"));
-                let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(m, MF_STRING, 5, w!("Выход"));
-            }
-            if leagues_only {
-                let _ = DestroyMenu(sub);
-            }
-            Some((m, list))
+        }
+        let other_ready = std::env::current_exe().ok().is_some_and(|e| crate::update::has_channel_exe(&e, self.channel.other()));
+        let done = ALL.iter().filter(|c| self.store.get(&cur, c).is_some_and(|c| c.fresh(net::now(), self.game_stamp))).count();
+        MenuSnap {
+            channel: self.channel,
+            version_text: crate::update::VERSION.to_string(),
+            source_enabled: crate::update::source().is_some(),
+            fresh: self.panel.fresh,
+            has_release: self.release.is_some(),
+            checking_update: self.checking_update,
+            switching: self.panel.switching.clone(),
+            other_ready,
+            league_cur: cur,
+            league_auto: self.cfg.league.is_empty(),
+            leagues,
+            wait_secs: self.panel.wait(),
+            sweep_active: self.sweep > 0,
+            sweep_done: done,
+            sweep_total: ALL.len(),
+            autostart: autostart(None),
         }
     }
 
-    /// Выбран пункт меню трея.
-    fn chosen(&mut self, id: usize, list: &[String]) {
+    fn open_tray_menu(&mut self, view: MenuView, from_overlay: bool) {
+        if self.panel.edit.is_some() {
+            self.commit(false);
+            self.redraw();
+        }
+        let snap = self.build_menu_snap();
+        if snap.wait_secs > 0 {
+            unsafe { SetTimer(Some(self.hwnd), T_LIMIT, 1000, None) };
+        }
+        let return_game = if self.front { self.game } else { HWND::default() };
+        self.tray_menu.open(snap, view, from_overlay, return_game);
+    }
+
+    fn sync_tray_menu(&mut self) {
+        if !self.tray_menu.is_open() {
+            return;
+        }
+        let snap = self.build_menu_snap();
+        if snap.wait_secs > 0 {
+            unsafe { SetTimer(Some(self.hwnd), T_LIMIT, 1000, None) };
+        }
+        self.tray_menu.sync(snap, false);
+    }
+
+    fn sync_tray_menu_tick(&mut self) {
+        if !self.tray_menu.is_open() {
+            return;
+        }
+        let snap = self.build_menu_snap();
+        self.tray_menu.sync(snap, true);
+    }
+
+    fn handle_menu_event(&mut self, ev: MenuEvent) {
+        match ev {
+            MenuEvent::Closed => {
+                // Снимаем старые биты 0x0001 клавиш, чтобы закрытие меню не спрятало оверлей.
+                unsafe {
+                    let _ = GetAsyncKeyState(VK_LBUTTON.0 as i32);
+                    let _ = GetAsyncKeyState(VK_ESCAPE.0 as i32);
+                    let _ = GetAsyncKeyState(VK_SPACE.0 as i32);
+                }
+                self.press = input::down(VK_LBUTTON);
+                self.marks.reset_keys();
+                if !self.visible {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), T_LIMIT);
+                    }
+                }
+            }
+            MenuEvent::Act(act) => self.exec_menu_act(act),
+        }
+    }
+
+    fn exec_menu_act(&mut self, act: MenuAct) {
         let cur = self.league();
         unsafe {
-            match id {
-                1 => self.check(true),
-                2 => open(&config::path().to_string_lossy()),
-                3 => self.reload(),
-                4 => drop(autostart(Some(!autostart(None)))),
-                5 => drop(PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))),
-                7 => self.upgrade(),
-                8 => upgrade::check(self.hwnd, self.channel, true),
-                9 => self.switch_channel(crate::settings::Channel::Stable),
-                10 => self.switch_channel(crate::settings::Channel::Beta),
-                12 => self.reset_trade_limit(),
-                11 => {
-                    self.panel.show_channels = true;
-                    self.refresh_channel_state();
-                    if !self.visible {
-                        self.from_game = false;
-                        self.panel.pinned = true;
-                        if self.panel.item.is_none() && self.panel.ritual.is_none() && self.panel.scan.is_none() && self.panel.waters.is_none() && self.panel.message.is_none() {
-                            self.panel.message = Some("Оба канала лежат рядом и используют одни и те же настройки, кэш и папку icons/.".into());
-                        }
-                        self.show();
-                    } else {
+            match act {
+                MenuAct::CheckClipboard => self.check(true),
+                MenuAct::OpenSettings => open(&config::path().to_string_lossy()),
+                MenuAct::Reload => self.reload(),
+                MenuAct::ToggleAutostart => {
+                    let next = !autostart(None);
+                    if !autostart(Some(next)) {
+                        self.balloon("Автозапуск", "Не удалось изменить запись автозапуска в реестре Windows.");
+                    }
+                    self.sync_tray_menu();
+                }
+                MenuAct::Exit => drop(PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))),
+                MenuAct::Update => self.upgrade(),
+                MenuAct::CheckUpdate => {
+                    if upgrade::check(self.hwnd, self.channel, true) {
+                        self.checking_update = true;
+                        self.sync_tray_menu();
+                    }
+                }
+                MenuAct::SwitchChannel(ch) => self.switch_channel(ch),
+                MenuAct::DismissSwitchError => {
+                    if matches!(self.panel.switching, ui::Switch::Failed(..)) {
+                        self.panel.switching = ui::Switch::Idle;
+                        self.refresh_channel_state();
+                        self.sync_tray_menu();
                         self.redraw();
                     }
                 }
-                6 => {
+                MenuAct::ResetLimit => self.reset_trade_limit(),
+                MenuAct::Sweep => {
+                    if self.sweep > 0 {
+                        return;
+                    }
                     let now = net::now();
                     let need: Vec<&str> = ALL.iter().copied().filter(|c| !self.store.get(&cur, c).is_some_and(|c| c.fresh(now, self.game_stamp))).collect();
                     if need.is_empty() {
@@ -2079,13 +2125,13 @@ impl App {
                     for c in need {
                         let _ = self.net.trade.send(TradeJob::Learn { league: cur.clone(), class: c.into(), game: self.game_stamp, urgent: false });
                     }
+                    self.sync_tray_menu();
                     self.balloon("Изучаю рынок", "Иду по всем классам в фоне, небольшими запросами. Это займёт около часа, играть не мешает.");
                 }
-                100.. => {
-                    self.cfg.league = if id == 100 { String::new() } else { list.get(id - 101).cloned().unwrap_or_default() };
+                MenuAct::SetLeague(choice) => {
+                    self.cfg.league = choice.unwrap_or_default();
                     self.cfg.save();
                     if self.league() != cur {
-                        // фильтры собираем заново под новую лигу
                         if let Some(p) = &mut self.panel.plan {
                             p.chosen = false;
                         }
@@ -2094,7 +2140,6 @@ impl App {
                     self.refresh_prices(true);
                     self.redraw();
                 }
-                _ => {}
             }
         }
     }
@@ -2113,6 +2158,7 @@ impl App {
         }
         let _ = self.net.trade.send(TradeJob::ResetLimit);
         log(&format!("сброс таймера блокировки trade2 из меню (оставалось {had} с)"));
+        self.sync_tray_menu();
         self.redraw();
         self.balloon("Таймер блокировки сброшен", "Ограничение запросов trade2 снято. Можно искать снова.");
     }
@@ -2150,13 +2196,11 @@ unsafe fn track(hwnd: HWND, m: HMENU, back: HWND) -> usize {
 
 /// Меню окна и трея. `app` берётся заново после каждого шага: см. `track`.
 unsafe fn menu(app: *mut App, what: usize) {
-    let (hwnd, game) = ((*app).hwnd, (*app).game);
     if what < 2 {
-        let Some((m, list)) = (*app).menu(what == 1) else { return };
-        let id = track(hwnd, m, if what == 1 { game } else { HWND::default() });
-        (*app).press = input::down(VK_LBUTTON);
-        return (*app).chosen(id, &list);
+        (*app).open_tray_menu(if what == 1 { MenuView::Leagues } else { MenuView::Main }, true);
+        return;
     }
+    let (hwnd, game) = ((*app).hwnd, (*app).game);
     let (n, gen) = (what as u8 - 2, (*app).panel.gen);
     let ((list, now), scale) = ((*app).picks(n), (*app).scale());
     let i = popup(hwnd, game, &list, now, scale);
@@ -2243,8 +2287,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     let k = app.scale();
     let at = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as f32 / k, (lp.0 >> 16 & 0xFFFF) as i16 as f32 / k);
     match m {
-        WM_HOTKEY if wp.0 as i32 == HOT_CHECK => app.check(false),
+        WM_HOTKEY if wp.0 as i32 == HOT_CHECK => {
+            if app.tray_menu.is_open() {
+                app.tray_menu.close(CloseReason::OutsideClick, false);
+                return LRESULT(0);
+            }
+            app.check(false);
+        }
         WM_HOTKEY if wp.0 as i32 == HOT_ESC => {
+            if app.tray_menu.is_open() {
+                app.tray_menu.close(CloseReason::Esc, true);
+                return LRESULT(0);
+            }
             if app.panel.edit.is_some() {
                 app.commit(false);
                 app.redraw();
@@ -2260,6 +2314,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
         WM_FOREGROUND => app.foreground(),
         WM_MENU => menu(ptr, wp.0),
+        WM_MENU_EVENT => {
+            while let Some(ev) = app.tray_menu.pop_event() {
+                app.handle_menu_event(ev);
+            }
+        }
         // книгу прокрутили: строки уехали от своих плашек
         WM_INPUT => {
             if marks::wheel(lp) && app.over_book() {
@@ -2277,24 +2336,29 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         WM_TIMER if wp.0 == T_LIMIT => {
-            if !app.visible || app.panel.wait() == 0 {
+            let wait = app.panel.wait();
+            if (!app.visible && !(app.tray_menu.is_open() && wait > 0)) || wait == 0 {
                 let _ = KillTimer(Some(h), T_LIMIT);
             }
-            app.redraw();
+            if app.visible {
+                app.redraw();
+            }
+            app.sync_tray_menu_tick();
         }
         WM_TIMER if wp.0 == T_REST => {
             let _ = KillTimer(Some(h), T_REST);
             if !app.visible {
                 app.canvas = None;
-                if !app.front && !is_game(GetForegroundWindow()) {
+                if !app.tray_menu.is_open() && !app.front && !is_game(GetForegroundWindow()) {
                     trim_memory();
                 }
             }
         }
-        WM_TRAY => match lp.0 as u32 & 0xFFFF {
-            WM_RBUTTONUP | WM_LBUTTONUP => menu(ptr, 0),
-            _ => {}
-        },
+        WM_TRAY => {
+            if app.tray_menu.on_tray_msg(lp.0 as u32 & 0xFFFF) {
+                app.open_tray_menu(MenuView::Main, false);
+            }
+        }
         WM_MOUSEMOVE if app.moving.is_some() => app.drag_to(),
         WM_MOUSEMOVE => {
             if !app.tracking {
@@ -2329,6 +2393,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
             let p = at(lp);
+            if app.tray_menu.is_open() {
+                let a = app.panel.at(p.0, p.1);
+                app.tray_menu.close(CloseReason::OutsideClick, false);
+                if matches!(a, Act::Gear | Act::League) {
+                    return LRESULT(0);
+                }
+            }
             if app.panel.at(p.0, p.1) == Act::Drag {
                 // тащим сами: системное перетаскивание делает окно активным и отбирает клавиши у игры
                 let mut c = POINT::default();
@@ -2357,6 +2428,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             app.dropped();
         }
         WM_RBUTTONDOWN => {
+            if app.tray_menu.is_open() {
+                app.tray_menu.close(CloseReason::OutsideClick, false);
+            }
             // правый щелчок по числу убирает границу, а по пилюле свободных слотов (2+) переключает минимум
             let p = at(lp);
             let a = app.panel.at(p.0, p.1);
@@ -2375,6 +2449,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         WM_MOUSEWHEEL => {
+            if app.tray_menu.is_open() {
+                app.tray_menu.close(CloseReason::OutsideClick, false);
+            }
             let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: (lp.0 >> 16 & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(h, &mut p);
             app.wheel(p.x as f32 / k, p.y as f32 / k, (wp.0 >> 16) as i16 > 0);
@@ -2400,7 +2477,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             app.free_esc();
             app.digits(false);
             app.marks.clear();
+            app.tray_menu.destroy();
             app.tray(NIM_DELETE, None);
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(h, m, wp, lp),
@@ -2538,6 +2617,8 @@ pub fn run() {
             spot: Spot::None,
             channel: active_channel,
             release: None,
+            checking_update: false,
+            tray_menu: tray_menu::TrayMenu::new(hwnd),
             next: None,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);

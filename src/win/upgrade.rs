@@ -16,13 +16,13 @@ pub enum News {
     SwitchFailed(Channel, String),
 }
 
-fn background(hwnd: HWND, f: impl FnOnce() -> News + Send + 'static) {
+fn background(hwnd: HWND, f: impl FnOnce() -> News + Send + 'static) -> bool {
     let target = hwnd.0 as isize;
-    let _ = std::thread::Builder::new().name("update".into()).stack_size(1 << 20).spawn(move || post(target, Reply::Update(f())));
+    std::thread::Builder::new().name("update".into()).stack_size(1 << 20).spawn(move || post(target, Reply::Update(f()))).is_ok()
 }
 
-pub fn check(hwnd: HWND, channel: Channel, asked: bool) {
-    let Some(src) = update::source() else { return };
+pub fn check(hwnd: HWND, channel: Channel, asked: bool) -> bool {
+    let Some(src) = update::source() else { return false };
     background(hwnd, move || {
         let r = WinHttp::new().get(src.api_for(channel), 20).and_then(|r| match r.status {
             200 => update::newer_for(&src, &r.body, channel, update::version(update::VERSION).unwrap_or_default()),
@@ -31,7 +31,7 @@ pub fn check(hwnd: HWND, channel: Channel, asked: bool) {
             s => Err(format!("GitHub ответил {s}")),
         });
         News::Checked(channel, r, asked)
-    });
+    })
 }
 
 fn install(r: &Release) -> Result<Started, String> {
@@ -80,8 +80,9 @@ impl App {
         let Some(r) = self.release.clone().filter(|_| self.panel.fresh != Fresh::Busy) else { return };
         log(&format!("обновление {} до {}: качаю", self.channel.code(), update::show(r.version)));
         self.panel.fresh = Fresh::Busy;
+        self.sync_tray_menu();
         self.redraw();
-        background(self.hwnd, move || match install(&r) {
+        let _ = background(self.hwnd, move || match install(&r) {
             Ok(s) => News::Installed(s),
             Err(e) => News::Failed(e),
         });
@@ -96,12 +97,13 @@ impl App {
         log(&format!("переключение канала {} -> {} ({})", self.channel.code(), target.code(), if local { "уже скачан" } else { "качаю с GitHub" }));
         self.panel.switching = ui::Switch::Busy(target, !local);
         self.refresh_channel_state();
+        self.sync_tray_menu();
         if !local && !self.visible {
             self.balloon(&format!("Скачиваю {} (~2 МБ)…", target.short()), "Проверю контрольную сумму и переключу WraeScope.");
         }
         self.redraw();
         let cur = self.channel;
-        background(self.hwnd, move || match switch_to(cur, target) {
+        let _ = background(self.hwnd, move || match switch_to(cur, target) {
             Ok((path, s)) => News::Switched(target, path, s),
             Err(e) => News::SwitchFailed(target, e),
         });
@@ -109,12 +111,24 @@ impl App {
 
     pub fn news(&mut self, n: News) {
         let again = |min: u32| unsafe { SetTimer(Some(self.hwnd), T_UPDATE, min * 60_000, None) };
+        let cleared_check = if matches!(&n, News::Checked(ch, ..) if *ch == self.channel) {
+            std::mem::take(&mut self.checking_update)
+        } else {
+            false
+        };
         match n {
-            News::Checked(ch, ..) if ch != self.channel || self.panel.fresh == Fresh::Busy || matches!(self.panel.switching, ui::Switch::Busy(..)) => return,
+            News::Checked(ch, ..) if ch != self.channel || self.panel.fresh == Fresh::Busy || matches!(self.panel.switching, ui::Switch::Busy(..)) => {
+                if cleared_check {
+                    self.sync_tray_menu();
+                }
+                return;
+            }
             News::Checked(_, Ok(None), asked) => {
                 again(360);
                 if asked {
-                    self.balloon("Обновлений нет", &format!("Канал {}: стоит последняя версия ({}).", self.channel.short(), update::named()));
+                    let msg = format!("Канал {}: стоит последняя версия ({}).", self.channel.short(), update::named());
+                    self.tray_menu.show_check_note(format!("Обновлений нет · {}", update::VERSION), tray_menu::CheckTone::Good);
+                    self.balloon("Обновлений нет", &msg);
                 }
             }
             News::Checked(_, Ok(Some(r)), asked) => {
@@ -123,6 +137,9 @@ impl App {
                 if asked || self.release.as_ref() != Some(&r) {
                     log(&format!("вышла версия {v} ({})", self.channel.code()));
                     self.panel.fresh = Fresh::Ready(r.version);
+                    if asked {
+                        self.tray_menu.show_check_note(format!("Доступна версия {v}"), tray_menu::CheckTone::Gold);
+                    }
                     self.balloon(&format!("Вышла версия {v} ({})", self.channel.short()), "Нажми значок WraeScope у часов и выбери «Обновить».");
                 }
                 self.release = Some(r);
@@ -132,6 +149,7 @@ impl App {
                 again(if soon { 5 } else { 30 });
                 log(&format!("проверка обновлений ({}): {e}", self.channel.code()));
                 if asked {
+                    self.tray_menu.show_check_note(e.clone(), tray_menu::CheckTone::Bad);
                     self.balloon(if soon { "Обновление скоро выйдет" } else { "Не удалось проверить обновления" }, &e);
                 }
             }
@@ -139,7 +157,7 @@ impl App {
                 log("новая версия запущена, закрываюсь");
                 self.next = Some(s);
                 unsafe {
-                    let _ = DestroyWindow(self.hwnd);
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 return;
             }
@@ -157,7 +175,7 @@ impl App {
                 }
                 self.next = Some(s);
                 unsafe {
-                    let _ = DestroyWindow(self.hwnd);
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 return;
             }
@@ -168,6 +186,7 @@ impl App {
                 self.balloon(&format!("Не удалось включить {}", target.short()), &format!("Остался канал {}. Причина: {e}", self.channel.short()));
             }
         }
+        self.sync_tray_menu();
         self.redraw();
     }
 }

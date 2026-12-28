@@ -59,6 +59,45 @@ pub fn fit((x, y): (i32, i32), (w, h): (i32, i32), screen: Area) -> (i32, i32) {
     (put(x, w, screen.0, screen.2), put(y, h, screen.1, screen.3))
 }
 
+/// Позиция всплывающего меню по якорю `anchor`, размеру **видимой карточки** `size`,
+/// рабочей области `work` (`rcWork` без панели задач), отступу `margin` и выбранной стороне раскрытия.
+pub fn popup_fit(anchor: (i32, i32), (w, h): (i32, i32), work: Area, margin: i32, grow_up: bool, grow_left: bool) -> (i32, i32) {
+    let x = if grow_left { anchor.0 - w } else { anchor.0 };
+    let y = if grow_up { anchor.1 - h } else { anchor.1 };
+    let inner = (work.0 + margin, work.1 + margin, (work.2 - 2 * margin).max(0), (work.3 - 2 * margin).max(0));
+    fit((x, y), (w, h), inner)
+}
+
 pub fn overlap(a: Area, b: Area) -> bool {
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_fit_corners_and_sides() {
+        let work = (0, 0, 1920, 1040); // панель задач снизу 40px
+        assert_eq!(popup_fit((1850, 1030), (264, 260), work, 6, true, true), (1586, 770));
+        assert_eq!(popup_fit((20, 20), (264, 260), work, 6, false, false), (20, 20));
+        assert_eq!(popup_fit((1910, 10), (264, 260), work, 6, false, true), (1646, 10));
+        assert_eq!(popup_fit((10, 1035), (264, 260), work, 6, true, false), (10, 774));
+    }
+
+    #[test]
+    fn popup_fit_taskbar_and_overflow_clamping() {
+        // панель задач сверху (y=40)
+        assert_eq!(popup_fit((1800, 42), (264, 260), (0, 40, 1920, 1040), 6, false, true), (1536, 46));
+        // панель задач слева (x=60)
+        assert_eq!(popup_fit((62, 500), (264, 260), (60, 0, 1860, 1080), 6, false, false), (66, 500));
+        // переполнение ^ ближе к нижнему краю: при росте меню вверх нижний край остаётся на месте
+        let p1 = popup_fit((1700, 960), (264, 260), (0, 0, 1920, 1040), 6, true, true);
+        let p2 = popup_fit((1700, 960), (264, 382), (0, 0, 1920, 1040), 6, true, true);
+        assert_eq!(p1.1 + 260, p2.1 + 382);
+        // отрицательный X второго монитора
+        assert_eq!(popup_fit((-200, 1030), (264, 260), (-1920, 0, 1920, 1040), 6, true, true), (-464, 770));
+        // меню выше рабочей области: прижимается к верхнему левому углу без паники
+        assert_eq!(popup_fit((100, 100), (400, 900), (0, 0, 300, 400), 6, true, true), (6, 6));
+    }
 }

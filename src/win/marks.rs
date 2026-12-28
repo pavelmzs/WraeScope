@@ -121,6 +121,11 @@ impl Marks {
         }
     }
 
+    /// Сбросить «удержание» клавиш после закрытия всплывающего меню, чтобы Esc/пробел не закрыли плашки.
+    pub fn reset_keys(&mut self) {
+        self.held = true;
+    }
+
     /// Раз в 50 мс, пока открыта панель. true — игрок нажал Esc или пробел, окно игры закрылось.
     pub fn check(&mut self, cursor: POINT) -> bool {
         if self.is_empty() {
