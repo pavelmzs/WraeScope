@@ -184,60 +184,134 @@ struct Num {
     val: f32,
     lo: Option<f32>,
     hi: Option<f32>,
+    decimal: bool,
 }
 
-/// Находит числа вида 34(30-39), +12, -5(-7--3), 7.59(7-7.9).
+/// Находит числа вида 34(30-39), +12, -5(-7--3), 7.59(7-7.9), 1 234(1 000 – 1 500), 1,234.5.
 fn scan(line: &str) -> Vec<Num> {
-    let b = line.as_bytes();
-    let mut out: Vec<Num> = vec![];
-    let mut i = 0;
-    let num = |mut j: usize| -> Option<(usize, f32)> {
-        let s = j;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1
-        }
-        let d = j;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1
-        }
-        if j == d {
-            return None;
-        }
-        if j + 1 < b.len() && (b[j] == b'.' || b[j] == b',') && b[j + 1].is_ascii_digit() {
-            j += 1;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1
+    let is_dash = |c: char| matches!(c, '-' | '–' | '−');
+    let skip_ws = |mut j: usize| -> usize {
+        for (off, ch) in line[j..].char_indices() {
+            if !matches!(ch, ' ' | '\t' | '\u{a0}' | '\u{202f}') {
+                return j + off;
             }
         }
-        let v = line[s..j].replace(',', ".").trim_start_matches('+').parse().ok()?;
-        Some((j, v))
+        j = line.len();
+        j
     };
-    while i < b.len() {
-        let prev_ok = i == 0 || !(b[i - 1].is_ascii_digit() || b[i - 1] == b')');
-        if !prev_ok || !(b[i].is_ascii_digit() || b[i] == b'+' || b[i] == b'-') {
-            i += 1;
+    let num = |start: usize| -> Option<(usize, f32, bool)> {
+        let mut j = start;
+        let mut neg = false;
+        if let Some(ch) = line[j..].chars().next() {
+            if ch == '+' {
+                j += ch.len_utf8();
+            } else if ch == '-' || ch == '−' {
+                neg = true;
+                j += ch.len_utf8();
+            }
+        }
+        let mut clean = String::new();
+        if neg {
+            clean.push('-');
+        }
+        let mut digits = 0usize;
+        let mut group_left = 0usize;
+        let mut has_thousands = false;
+        let mut first_digit: Option<char> = None;
+        let mut decimal = false;
+        while j < line.len() {
+            let ch = line[j..].chars().next()?;
+            if ch.is_ascii_digit() {
+                if first_digit.is_none() {
+                    first_digit = Some(ch);
+                }
+                clean.push(ch);
+                digits += 1;
+                group_left += 1;
+                j += 1;
+                continue;
+            }
+            if matches!(ch, ' ' | '\u{a0}' | '\u{202f}' | ',') {
+                let valid_left = group_left > 0 && group_left <= 3 && !(!has_thousands && group_left == 1 && first_digit == Some('0'));
+                if valid_left {
+                    let after = &line[j + ch.len_utf8()..];
+                    let mut it = after.chars();
+                    let d3 = matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), Some(c)) if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit());
+                    let fourth_digit = it.next().is_some_and(|c| c.is_ascii_digit());
+                    if d3 && !fourth_digit {
+                        clean.push_str(&after[..3]);
+                        digits += 3;
+                        group_left = 3;
+                        has_thousands = true;
+                        j += ch.len_utf8() + 3;
+                        continue;
+                    }
+                }
+            }
+            if ch == '.' || ch == ',' {
+                let after = &line[j + ch.len_utf8()..];
+                if after.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    decimal = true;
+                    clean.push('.');
+                    j += ch.len_utf8();
+                    while j < line.len() {
+                        let d = line[j..].chars().next()?;
+                        if d.is_ascii_digit() {
+                            clean.push(d);
+                            digits += 1;
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if digits == 0 {
+            return None;
+        }
+        let v = clean.parse::<f32>().ok()?;
+        Some((j, v, decimal))
+    };
+
+    let mut out: Vec<Num> = vec![];
+    let mut i = 0usize;
+    let mut prev: Option<char> = None;
+    while i < line.len() {
+        let ch = line[i..].chars().next().unwrap();
+        let prev_ok = prev.is_none_or(|p| !(p.is_ascii_digit() || p == ')'));
+        if !prev_ok || !(ch.is_ascii_digit() || ch == '+' || ch == '-' || ch == '−') {
+            prev = Some(ch);
+            i += ch.len_utf8();
             continue;
         }
-        let Some((mut end, val)) = num(i) else {
-            i += 1;
+        let Some((mut end, val, decimal)) = num(i) else {
+            prev = Some(ch);
+            i += ch.len_utf8();
             continue;
         };
         let lit = line[i..end].to_string();
         let (mut lo, mut hi) = (None, None);
-        if end < b.len() && b[end] == b'(' {
-            if let Some((j, a)) = num(end + 1) {
-                if j < b.len() && b[j] == b')' {
+        if line[end..].starts_with('(') {
+            let p1 = skip_ws(end + 1);
+            if let Some((j0, a, _)) = num(p1) {
+                let j = skip_ws(j0);
+                if line[j..].starts_with(')') {
                     (lo, hi, end) = (Some(a), Some(a), j + 1);
-                } else if j < b.len() && b[j] == b'-' {
-                    if let Some((k, z)) = num(j + 1) {
-                        if k < b.len() && b[k] == b')' {
+                } else if let Some(dch) = line[j..].chars().next().filter(|c| is_dash(*c)) {
+                    let p2 = skip_ws(j + dch.len_utf8());
+                    if let Some((k0, z, _)) = num(p2) {
+                        let k = skip_ws(k0);
+                        if line[k..].starts_with(')') {
                             (lo, hi, end) = (Some(a), Some(z), k + 1);
                         }
                     }
                 }
             }
         }
-        out.push(Num { start: i, end, lit, val, lo, hi });
+        out.push(Num { start: i, end, lit, val, lo, hi, decimal });
+        prev = line[..end].chars().next_back();
         i = end;
     }
     out
@@ -339,7 +413,16 @@ fn match_line(pack: &Pack, text: &str, kind: Kind, item: &Item) -> Option<Found>
         let v: Vec<&Num> = nums.iter().enumerate().filter(|(i, _)| *i < n && mask & (1 << i) == 0).map(|x| x.1).collect();
         let avg = |f: &dyn Fn(&Num) -> f32| v.iter().map(|x| f(x)).sum::<f32>() / v.len() as f32;
         let sign = if m.negate { -1.0 } else { 1.0 };
-        let mut f = Found { off: m.off, twin, value: None, lo: 0.0, hi: 0.0, negate: m.negate, option: m.option, decimal: v.iter().any(|x| x.lit.contains(['.', ','])) };
+        let mut f = Found {
+            off: m.off,
+            twin,
+            value: None,
+            lo: 0.0,
+            hi: 0.0,
+            negate: m.negate,
+            option: m.option,
+            decimal: v.iter().any(|x| x.decimal || x.lo.is_some_and(|a| a.fract() != 0.0) || x.hi.is_some_and(|z| z.fract() != 0.0)),
+        };
         if !v.is_empty() {
             f.value = Some(sign * avg(&|x| x.val));
             let (a, z) = (sign * avg(&|x| x.lo.unwrap_or(x.val)), sign * avg(&|x| x.hi.unwrap_or(x.val)));

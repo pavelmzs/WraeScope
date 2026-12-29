@@ -971,10 +971,17 @@ impl App {
         let Some(it) = &self.panel.item else { return };
         let class = eval::trade_category(&it.category).filter(|c| ALL.contains(c));
         let known = class.and_then(|c| self.store.get(&league, c));
-        let mut plan = eval::plan(self.pack, it, self.cfg.slack / 100.0, known);
-        self.picks.settle(format!("{league}\n{it:?}"), &mut plan, std::time::Instant::now());
-        self.panel.plan = Some(plan);
         let now = net::now();
+        let v2_usual = it
+            .unique_en
+            .as_deref()
+            .and_then(|n| self.quotes.get(&league, n, now))
+            .and_then(|q| q.v2.as_ref())
+            .map(|v| v.usual_sockets)
+            .filter(|&s| s >= 0);
+        let mut plan = eval::plan_with_sockets(self.pack, it, self.cfg.slack / 100.0, known, v2_usual);
+        self.picks.settle(format!("{league}\n{v2_usual:?}\n{it:?}"), &mut plan, std::time::Instant::now());
+        self.panel.plan = Some(plan);
         self.panel.note = match known {
             Some(c) => format!("важность по рынку: {} дорогих и {} дешёвых", c.hi, c.lo),
             None => String::new(),

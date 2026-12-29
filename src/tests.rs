@@ -2074,7 +2074,7 @@ mod ritual {
         names.sort();
         names.dedup();
         let of = |b: i8| {
-            let mut v: Vec<String> = pack.all_stats().into_iter().map(|o| pack.stat_at(o)).filter(|s| s.better == b).flat_map(|s| s.ids.split(' ').filter(|i| i.starts_with("explicit.")).map(str::to_string).collect::<Vec<_>>()).collect();
+            let mut v: Vec<String> = pack.all_stats().into_iter().map(|o| pack.stat_at(o)).filter(|s| s.better == b).flat_map(|s| s.ids.split(' ').filter(|i| i.starts_with("explicit.") || i.starts_with("implicit.")).map(str::to_string).collect::<Vec<_>>()).collect();
             v.sort();
             v.dedup();
             v
@@ -2224,7 +2224,9 @@ mod ritual {
         let mut shop = crate::eval::Shop { status: "securable", ..Default::default() };
         plan.rows.iter_mut().filter(|r| matches!(r.target, crate::eval::Target::Stat(_))).for_each(|r| r.on = on);
         edit(&mut plan, &mut shop);
-        let list = (0..lots).map(|i| crate::price::Listing { ex: Some(30.0 + i as f32), seller: format!("s{i}"), ..Default::default() }).collect();
+        let list = (0..lots)
+            .map(|i| crate::price::Listing { ex: Some(30.0 + i as f32), currency: "exalted".into(), seller: format!("s{i}"), ..Default::default() })
+            .collect();
         let mut found = crate::trade::Found::default();
         (found.total, found.list, found.relaxed) = (lots as u64, list, relaxed);
         sight(&plan, &item, &shop, &found, None)
@@ -5051,11 +5053,12 @@ fn uniq_v2_roundtrip_and_stable_merge() {
 #[test]
 fn uniq_v2_math_and_parse_special_flags() {
     use crate::uniq::{binomial_u0, category_usual_sockets, interp_unique_price};
-    // Binomial u_0 stays inside [0.01, 0.30] and decreases as total grows
+    // Binomial u_0 stays inside [0.002, 0.30] and decreases as total grows
     let u_small = binomial_u0(3, 2, 15);
     let u_big = binomial_u0(3, 2, 500);
-    assert!((0.01..=0.30).contains(&u_small) && (0.01..=0.30).contains(&u_big));
+    assert!((0.002..=0.30).contains(&u_small) && (0.002..=0.30).contains(&u_big));
     assert!(u_big <= u_small);
+    assert!(binomial_u0(3, 3, 500) < 0.01);
     // Piecewise log-linear interpolator is strictly monotone on [u_0, 0.75]
     let mut prev = interp_unique_price(0.0, u_big, 10.0, 50.0, 500.0);
     for i in 1..=20 {
@@ -5126,6 +5129,8 @@ fn uniq_v2_estimate_matrix_guards() {
                     has_random_mod: false,
                     clean,
                     high_missing,
+                    high_noisy: false,
+                    high_stale: false,
                 }),
             },
         );
@@ -5420,4 +5425,124 @@ fn unid_visual_matcher_accuracy_and_guards() {
     let empty = vec![24u8; 160 * 160 * 4];
     let r6 = match_icon(icons, &Frame { w: 160, h: 160, px: &empty }, (80.0, 80.0), 1920, 1080, dc, 0, false);
     assert!(r6.auto.is_none(), "пустой кадр дал ложный AUTO: {}", r6.log_line);
+}
+
+#[test]
+fn unique_pricing_stage1_math_liquidity_and_parser() {
+    use crate::price::{estimate_at, pretty_pair, Liquidity, Listing};
+    use crate::uniq::{estimate_unique, Quote, QuoteV2, Quotes};
+    let pack = Pack::load();
+
+    // 1. SIDE overrides: stat_67637087 is positive (+1), penalty less stats are (-1), Indigon is neutral (0).
+    let find_better = |id: &str| pack.all_stats().into_iter().map(|o| pack.stat_at(o)).find(|s| s.ids.split(' ').next() == Some(id)).map(|s| s.better);
+    assert_eq!(find_better("explicit.stat_67637087"), Some(1));
+    assert_eq!(find_better("explicit.stat_1633735772"), Some(-1));
+    assert_eq!(find_better("explicit.stat_1274947822"), Some(-1));
+    assert_eq!(find_better("explicit.stat_2650053239"), Some(0));
+
+    // 2. Astramentis Sect::Total + Implicit must produce non-empty affix_lucks & roll_pct (NOT fall into Branch 4!).
+    let astra = parse(
+        &pack,
+        "Item Class: Amulets\nRarity: Unique\nAstramentis\nStellar Amulet\n--------\nItem Level: 80\n--------\n{ Implicit Modifier }\n+7(5-7) to all Attributes (implicit)\n--------\n{ Unique Modifier }\n+86(50-100) to all Attributes\n",
+    )
+    .unwrap();
+    let astra_plan = plan(&pack, &astra, 0.1, None);
+    let mut qs = Quotes::default();
+    qs.put(
+        "L",
+        "Astramentis",
+        Quote {
+            low: 100.0,
+            high: 600.0,
+            varied: false,
+            when: 10000,
+            draft: false,
+            v2: Some(QuoteV2 {
+                checked: 10000,
+                snap_div: 300.0,
+                mid: 250.0,
+                total: 200,
+                sellers: 15,
+                want: 1,
+                usual_sockets: 0,
+                has_mid: true,
+                clean: true,
+                ..Default::default()
+            }),
+        },
+    );
+    let ea = estimate_unique(&pack, &qs, "L", &astra_plan, &astra, 300.0, 10100).unwrap();
+    assert!(ea.roll_pct.is_some(), "Astramentis must compute roll_pct from Sect::Total");
+    assert!(ea.ex > 150.0 && !ea.is_range);
+
+    // 3. P2UNIQ2 flags bits 128 (high_noisy) & 256 (high_stale) roundtrip + div_cliff low-mid range on Sands of Silk.
+    let v2_text = "P2UNIQ2\nU\tL\tAlkem Eira\t10000\t360\t2\t359\t3594\t2000\t10\t2\t0\t\t424\n";
+    let loaded = Quotes::load(v2_text);
+    let q_ae = loaded.get("L", "Alkem Eira", 10100).unwrap();
+    let v_ae = q_ae.v2.as_ref().unwrap();
+    assert!(v_ae.high_noisy && v_ae.high_stale && v_ae.has_mid && v_ae.clean);
+    let saved = loaded.save_v2();
+    assert_eq!(saved.lines().nth(1).unwrap().split('\t').count(), 14);
+    assert!(Quotes::load(&saved).get("L", "Alkem Eira", 10100).unwrap().v2.as_ref().unwrap().high_stale);
+
+    // 4. Live Estimate liquidity: Fast, Stale, exact_1div_wall (NOT firing on 100/105/110 div!), and 7 div vs 10 div clearing_low!
+    let now = 1_750_000_000u64;
+    let mk = |amount: f32, cur: &str, ex: f32, seller: &str, age_h: f32| Listing {
+        amount,
+        currency: cur.into(),
+        ex: Some(ex),
+        seller: seller.into(),
+        indexed: now - (age_h * 3600.0) as u64,
+        ..Default::default()
+    };
+    // 7 div @ 2 min vs 10-11 div @ 10-20 h -> clearing_low = 7 div (2100 ex), low = 2100, trust <= 2.
+    let wall = vec![
+        mk(7.0, "divine", 2100.0, "a", 2.0 / 60.0),
+        mk(10.0, "divine", 3000.0, "b", 10.0),
+        mk(10.0, "divine", 3000.0, "c", 15.0),
+        mk(11.0, "divine", 3300.0, "d", 20.0),
+        mk(11.0, "divine", 3300.0, "e", 22.0),
+    ];
+    let ew = estimate_at(&wall, 20, 0, now).unwrap();
+    assert_eq!(ew.clearing_low, Some(2100.0));
+    assert_eq!(ew.low, 2100.0);
+    assert!(ew.trust <= 2 && !ew.exact_1div_wall);
+
+    // Legitimate chase item at 100/105/110 div sitting 60h must NOT be flagged exact_1div_wall and keeps trust 3!
+    let chase: Vec<Listing> = (0..8).map(|i| mk(100.0 + i as f32, "divine", (100.0 + i as f32) * 300.0, &format!("c{i}"), 60.0)).collect();
+    let ec = estimate_at(&chase, 8, 0, now).unwrap();
+    assert!(!ec.exact_1div_wall && ec.trust == 3 && ec.liquidity == Some(Liquidity::Slow));
+
+    // Stale 1-div stub wall with cheap ex listing below -> exact_1div_wall = true, trust = 1.
+    let stub = vec![
+        mk(5.0, "exalted", 5.0, "s0", 10.0),
+        mk(1.0, "divine", 300.0, "s1", 60.0),
+        mk(1.0, "divine", 300.0, "s2", 62.0),
+        mk(1.0, "divine", 300.0, "s3", 65.0),
+        mk(1.0, "divine", 300.0, "s4", 70.0),
+        mk(1.0, "divine", 300.0, "s5", 72.0),
+    ];
+    let es = estimate_at(&stub, 20, 0, now).unwrap();
+    assert!(es.exact_1div_wall && es.trust == 1);
+
+    // Fast liquid market (< 3h) -> Liquidity::Fast.
+    let fast: Vec<Listing> = (0..8).map(|i| mk(50.0 + i as f32, "exalted", 50.0 + i as f32, &format!("f{i}"), 1.0)).collect();
+    assert_eq!(estimate_at(&fast, 50, 0, now).unwrap().liquidity, Some(Liquidity::Fast));
+
+    // 5. pretty_pair: unified div at 0.9–1.1 div, safe on divine == 0 and low > high.
+    assert_eq!(pretty_pair(270.0, 330.0, 300.0), (("0,9".into(), "div"), ("1,1".into(), "div")));
+    assert_eq!(pretty_pair(330.0, 270.0, 300.0), (("0,9".into(), "div"), ("1,1".into(), "div")));
+    assert_eq!(pretty_pair(10.0, 50.0, 0.0), (("10".into(), "ex"), ("50".into(), "ex")));
+
+    // 6. parse.rs scan(): Unicode dash + spaces + thousands separators + "1,234" decimal == false.
+    let parsed_dash = parse(
+        &pack,
+        "Item Class: Rings\nRarity: Unique\nVentor's Gamble\nGold Ring\n--------\nItem Level: 80\n--------\n{ Unique Modifier }\n-10(-20 – -5)% to Fire Resistance\n+1,234 to maximum Life\n",
+    )
+    .unwrap();
+    let res_line = parsed_dash.lines.iter().find(|l| l.text.contains("Fire Resistance")).unwrap().found.as_ref().unwrap();
+    assert_eq!((res_line.value, res_line.lo, res_line.hi), (Some(-10.0), -20.0, -5.0));
+    let life_line = parsed_dash.lines.iter().find(|l| l.text.contains("maximum Life")).unwrap().found.as_ref().unwrap();
+    assert_eq!(life_line.value, Some(1234.0));
+    assert!(!life_line.decimal, "comma thousands separator must not set decimal=true");
 }

@@ -208,6 +208,18 @@ pub struct Listing {
     pub item: crate::lot::Lot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Liquidity {
+    /// Медианный возраст самых дешёвых лотов < 3 ч — активный рынок.
+    Fast,
+    /// 3–48 ч — обычный темп продаж.
+    Normal,
+    /// 48–72 ч — медленный рынок.
+    Slow,
+    /// >= 72 ч — лоты залежались.
+    Stale,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Estimate {
     pub ex: f32,
@@ -219,6 +231,14 @@ pub struct Estimate {
     pub few: bool,
     /// 1 — низкая надёжность, 2 — средняя, 3 — высокая.
     pub trust: u8,
+    /// Медианный возраст самых дешёвых лотов в часах (`None`, если нет данных `indexed` / `now == 0`).
+    pub age_h: Option<u32>,
+    /// Ступень скорости рынка по возрасту лотов.
+    pub liquidity: Option<Liquidity>,
+    /// >= 80% лотов стоят ровно за `1 div` и висят >= 48 ч при неоднородном рынке (стена заглушек).
+    pub exact_1div_wall: bool,
+    /// Самый дешёвый свежий лот (< 2 ч) заметно ниже залежавшейся стены (>= 12 ч): реальная нижняя граница сделки.
+    pub clearing_low: Option<f32>,
 }
 
 /// С таким числом продавцов уже можно говорить о цене.
@@ -234,37 +254,130 @@ fn quantile(s: &[f32], q: f32) -> f32 {
     s[i] + (next - s[i]) * p.fract()
 }
 
-/// Оценка по самым дешёвым лотам.
+fn median_f32(vals: &mut [f32]) -> f32 {
+    vals.sort_by(f32::total_cmp);
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        0.5 * (vals[mid - 1] + vals[mid])
+    }
+}
+
+/// Оценка по самым дешёвым лотам (без учёта возраста `indexed`, для совместимости и тестов).
+pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
+    estimate_at(list, total, relaxed, 0)
+}
+
+/// Оценка по самым дешёвым лотам с анализом ликвидности по `Listing.indexed` относительно `now` (Unix сек).
 /// 1. От одного продавца берём только самый дешёвый лот: иначе один человек задаёт цену.
 /// 2. Цена — четверть списка снизу: по ней вещь реально купят, а не будут держать неделями.
-/// В PoE 2 мгновенный выкуп настоящий, поэтому дешёвые лоты не считаем приманкой.
-/// Диапазон — от десятой части до 40%.
-pub fn estimate(list: &[Listing], total: u64, relaxed: u8) -> Option<Estimate> {
+/// 3. Возраст самых дешёвых лотов определяет ликвидность, стену заглушек `1 div` и сигнал `clearing_low`.
+pub fn estimate_at(list: &[Listing], total: u64, relaxed: u8, now: u64) -> Option<Estimate> {
+    struct Entry<'a> {
+        ex: f32,
+        age_h: Option<f32>,
+        is_1div: bool,
+        currency: &'a str,
+    }
+    // Сначала сортируем по цене, чтобы от каждого продавца гарантированно брать самый дешёвый лот.
+    let mut ranked: Vec<(f32, &Listing)> = list.iter().filter_map(|l| l.ex.filter(|x| x.is_finite() && *x > 0.0).map(|x| (x, l))).collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+
     let mut seen: Vec<&str> = vec![];
-    let mut p: Vec<f32> = vec![];
-    for l in list.iter().take(BASIS) {
-        if let Some(ex) = l.ex {
-            if l.seller.is_empty() || !seen.contains(&l.seller.as_str()) {
+    let mut entries: Vec<Entry<'_>> = vec![];
+    for (ex, l) in ranked {
+        if l.seller.is_empty() || !seen.contains(&l.seller.as_str()) {
+            if !l.seller.is_empty() {
                 seen.push(&l.seller);
-                p.push(ex);
+            }
+            let age_h = if now > 0 && l.indexed > 0 && now.saturating_add(300) >= l.indexed {
+                Some(now.saturating_sub(l.indexed) as f32 / 3600.0)
+            } else {
+                None
+            };
+            let is_1div = l.currency == "divine" && (l.amount - 1.0).abs() < 1e-6;
+            entries.push(Entry { ex, age_h, is_1div, currency: l.currency.as_str() });
+            if entries.len() >= BASIS {
+                break;
             }
         }
     }
-    p.sort_by(f32::total_cmp);
-    if p.is_empty() {
+    if entries.is_empty() {
         return None;
     }
+    let p: Vec<f32> = entries.iter().map(|e| e.ex).collect();
     let s = &p[..];
     let few = s.len() < FEW;
-    let (low, high) = if few { (s[0], s[s.len() - 1]) } else { (quantile(s, 0.1), quantile(s, 0.4)) };
+    let ex = quantile(s, 0.25);
+    let (mut low, high) = if few { (s[0], s[s.len() - 1]) } else { (quantile(s, 0.1), quantile(s, 0.4)) };
     let spread = quantile(s, 0.6) / low.max(1e-6);
-    let trust = match (s.len(), total) {
+    let mut trust = match (s.len(), total) {
         _ if few || relaxed > 0 => 1, // это цена похожих вещей, а не такой же
         (8.., _) if spread <= 2.5 => 3,
         (5.., _) if spread <= 8.0 => 2,
         _ => 1,
     };
-    Some(Estimate { ex: quantile(s, 0.25), low, high, sellers: s.len(), few, trust })
+
+    let mut ages: Vec<f32> = entries.iter().filter_map(|e| e.age_h).collect();
+    let (age_h, liquidity) = if ages.len() >= 3 {
+        let med = median_f32(&mut ages);
+        let liq = if med < 3.0 {
+            Liquidity::Fast
+        } else if med < 48.0 {
+            Liquidity::Normal
+        } else if med < 72.0 {
+            Liquidity::Slow
+        } else {
+            Liquidity::Stale
+        };
+        (Some(med.round() as u32), Some(liq))
+    } else {
+        (None, None)
+    };
+
+    let one_div_share = entries.iter().filter(|e| e.is_1div).count() as f32 / entries.len() as f32;
+    let has_ex_below = entries.iter().any(|e| e.currency == "exalted");
+    // Стена заглушек `1 div` (не трогает честные 100/105/110 div и узкие однородные рынки без ex-лотов)
+    let exact_1div_wall = one_div_share >= 0.80 && age_h.is_some_and(|h| h >= 48) && (spread > 1.5 || has_ex_below);
+
+    // Сигнал `fresh_under_stale`: самый дешёвый лот свежий (< 2 ч), а стена от p25 и выше висит >= 12 ч.
+    let mut clearing_low = None;
+    let above: Vec<&Entry<'_>> = entries.iter().filter(|e| e.ex >= ex * 0.99).collect();
+    if above.len() >= 2 {
+        let mut above_prices: Vec<f32> = above.iter().map(|e| e.ex).collect();
+        let above_ref = median_f32(&mut above_prices);
+        let mut above_ages: Vec<f32> = above.iter().filter_map(|e| e.age_h).collect();
+        if let Some(a0) = entries[0].age_h {
+            if a0 < 2.0 && above_ages.len() >= 2 && median_f32(&mut above_ages) >= 12.0 {
+                let p0 = entries[0].ex;
+                if p0 >= 0.40 * above_ref && p0 < 0.85 * above_ref {
+                    clearing_low = Some(p0);
+                    low = low.min(p0);
+                    trust = trust.min(2);
+                }
+            }
+        }
+    }
+
+    if exact_1div_wall {
+        trust = 1;
+    } else if liquidity == Some(Liquidity::Stale) {
+        trust = trust.min(2);
+    }
+
+    Some(Estimate {
+        ex,
+        low,
+        high,
+        sellers: s.len(),
+        few,
+        trust,
+        age_h,
+        liquidity,
+        exact_1div_wall,
+        clearing_low,
+    })
 }
 
 /// 1234.5 -> "1235", 12.34 -> "12.3", 0.034 -> "0.034"
@@ -284,4 +397,18 @@ pub fn money(v: f32) -> String {
 /// Крупная цена в удобной валюте: от одной божественной показываем в них.
 pub fn pretty(ex: f32, divine: f32) -> (String, &'static str) {
     if divine > 0.0 && ex >= divine * 0.95 { (money(ex / divine), "div") } else { (money(ex), "ex") }
+}
+
+/// Диапазон цен в согласованной валюте: если верх >= 0,95 div и низ >= 0,50 div — обе границы в div (`0,9 – 1,1 div`).
+pub fn pretty_pair(low: f32, high: f32, divine: f32) -> ((String, &'static str), (String, &'static str)) {
+    let mut lo = if low.is_finite() { low.max(0.0) } else { 0.0 };
+    let mut hi = if high.is_finite() { high.max(0.0) } else { 0.0 };
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    if divine > 0.0 && hi >= divine * 0.95 && lo >= divine * 0.50 {
+        ((money(lo / divine), "div"), (money(hi / divine), "div"))
+    } else {
+        (pretty(lo, divine), pretty(hi, divine))
+    }
 }

@@ -90,7 +90,8 @@ pub fn norm(s: &str) -> String {
 }
 
 /// Где в Exiled Exchange 2 лучшая сторона числа не сходится со знаком сайта (проверено поиском на trade2).
-/// «Уменьшение» зарядов, охлаждения, шока и поджога сайт хранит с плюсом: больше значит лучше.
+/// «Уменьшение» зарядов, охлаждения, шока, поджога и получаемого урона (если не получали удар недавно) сайт хранит с плюсом: больше значит лучше.
+/// Штрафные «#% less ...», требования и получаемый урон сайт тоже хранит с плюсом: меньше значит лучше.
 /// «Уменьшение» отравления и шанса крита по вам хранит с минусом: меньше значит лучше.
 const SIDE: &[(&str, i8)] = &[
     ("explicit.stat_1570770415", 1),
@@ -98,8 +99,25 @@ const SIDE: &[(&str, i8)] = &[
     ("explicit.stat_1478653032", 1),
     ("explicit.stat_3801067695", 1),
     ("explicit.stat_1269971728", 1),
+    ("explicit.stat_67637087", 1),    // #% less Damage taken if you have not been Hit Recently (positive on trade2, higher = better)
+    ("explicit.stat_2650053239", 0),  // Indigon: #% increased Cost of Skills per 200 Mana Spent (build-dependent)
     ("explicit.stat_3301100256", -1),
     ("explicit.stat_3923947492", -1),
+    ("explicit.stat_1633735772", -1), // #% less maximum Life
+    ("explicit.stat_1274947822", -1), // #% less Damage
+    ("explicit.stat_537850431", -1),  // #% less Spirit
+    ("explicit.stat_2146799605", -1), // #% less Movement Speed
+    ("explicit.stat_1803659985", -1), // #% less Armour, Evasion and Energy Shield
+    ("explicit.stat_4181072906", -1), // Players have #% less Recovery Rate of Life and Energy Shield
+    ("explicit.stat_3045154261", -1), // #% less maximum Mana
+    ("explicit.stat_3156445245", -1), // #% less Movement and Skill Speed per Dodge Roll
+    ("explicit.stat_1613322341", -1), // Enemies Immobilised by you take #% less Damage
+    ("explicit.stat_295075366", -1),  // #% increased Strength Requirement
+    ("explicit.stat_752930724", -1),  // Equipment and Skill Gems have #% increased Attribute Requirements
+    ("explicit.stat_227374493", -1),  // #% increased Movement Speed Penalty while Readied
+    ("explicit.stat_70236565", -1),   // Every Rage also grants #% increased physical Damage Taken
+    ("explicit.stat_2448633171", -1), // #% of Damage taken bypasses Energy Shield
+    ("explicit.stat_1311130924", -1), // #% of Damage taken from Hits bypasses Energy Shield if ES < half
 ];
 
 impl Pack {

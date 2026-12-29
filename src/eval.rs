@@ -217,6 +217,8 @@ pub struct Plan {
     corrupted: bool,
     /// Запас из настроек: 0.1 — «Расширенный» ищет от 90%.
     pub slack: f32,
+    /// Обычное число гнёзд из `/api/uniques/v2` (если доступно).
+    pub v2_usual: Option<i8>,
     /// Строки или числа менял игрок.
     pub chosen: bool,
     /// Игрок попросил показать похожие.
@@ -394,6 +396,11 @@ fn roll_of(st: Stat, f: &Found, lo: f32, hi: f32) -> Option<Roll> {
 /// `slack` — полный запас: 0.1 значит, что «Расширенный» ищет от 90% значения предмета, а «Быстрая цена» от 95%.
 /// `class` — данные рынка по этому классу вещей; None, пока они не собраны.
 pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
+    plan_with_sockets(pack, it, slack, class, None)
+}
+
+/// То же, что `plan()`, но с известным числом обычных гнёзд из `/api/uniques/v2`.
+pub fn plan_with_sockets(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>, v2_usual: Option<i8>) -> Plan {
     let ru = it.russian;
     let t = |r: &str, e: &str| if ru { r.to_string() } else { e.to_string() };
     let unique = it.rarity == Rarity::Unique;
@@ -557,6 +564,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
                 if let (Some(a), Some(b)) = (old.value, f.value) {
                     old.value = Some(a + b);
                     old.text = sum_text(&old.text, a, a + b);
+                    old.decimal |= f.decimal;
                     old.score = (old.score + 6.0).min(100.0);
                     if !unique && l.tier.is_some_and(|t| t <= 2) {
                         let target = if old.score >= 58.0 { Some(&mut extra_top) } else if old.merged { Some(&mut extra_merged_top) } else { None };
@@ -573,7 +581,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
                         let (lo, hi) = old.roll.map_or((a, a), |r| (r.lo, r.hi));
                         old.roll = roll_of(st, f, lo, hi);
                         old.random |= l.suffix.is_some();
-                        old.fixed &= f.hi - f.lo <= 0.001;
+                        old.fixed = old.fixed && l.suffix.is_none() && f.hi - f.lo <= 0.001;
                         old.score = old.luck().map_or(-1.0, |x| x * 100.0);
                     }
                     continue;
@@ -709,7 +717,7 @@ pub fn plan(pack: &Pack, it: &Item, slack: f32, class: Option<&Class>) -> Plan {
     if unique && it.corrupted {
         rows.iter_mut().for_each(|r| r.shaken = r.own);
     }
-    let mut p = Plan { rows, slots, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, chosen: false, similar: false };
+    let mut p = Plan { rows, slots, preset: Preset::Quick, category, type_en: None, name_en: it.unique_en.clone(), corrupted: it.corrupted, slack, v2_usual, chosen: false, similar: false };
     p.type_en = if !it.base_en.is_empty() { Some(it.base_en.clone()) } else if it.is_gem && it.base.is_ascii() { Some(it.base.clone()) } else { None };
     p.pick(it, extra_top, extra_merged_top);
     // у уникальных и путевых камней пара единиц меняет цену в разы, поэтому первой идёт точная цена (решение пользователя)
@@ -822,7 +830,8 @@ impl Plan {
                 Target::Num(_, "ilvl") => (it.rarity == Rarity::Normal && it.ilvl >= 80) || (it.unidentified && it.unique_en.as_deref() == Some("Prism of Belief") && it.ilvl >= 80),
                 Target::Num(_, "rune_sockets") => {
                     if unique {
-                        (it.exceptional || it.corrupted || it.sockets > 2) && crate::uniq::expected_sockets(it, None).is_some_and(|e| it.sockets > e)
+                        let guarded = self.v2_usual.is_some() || it.exceptional || it.corrupted || it.sockets > 2;
+                        guarded && crate::uniq::expected_sockets(it, self.v2_usual).is_some_and(|e| it.sockets > e)
                     } else {
                         it.sockets > 2
                     }
@@ -1014,8 +1023,13 @@ impl Plan {
                 }
             }
             match &r.target {
+                Target::Num(g, "rune_sockets") if eff_level == 1 && unique && !it.is_gem && crate::uniq::expected_sockets(it, self.v2_usual).is_some_and(|e| it.sockets > e) => {
+                    if !range.is_empty() {
+                        put(g, "rune_sockets", Value::Object(range));
+                    }
+                }
                 Target::Num(..) if eff_level > 0 && r.sect == Sect::Sockets && !it.is_gem => {}
-                Target::Num(g, k) if eff_level > 0 && r.sect == Sect::Props && !it.is_gem => {
+                Target::Num(g, k) if eff_level > 0 && r.sect == Sect::Props && !it.is_gem && *k != "quality" => {
                     // УВС и защиту не выбрасываем совсем: иначе к мечу на 700 подмешиваются мечи на 200
                     if let Some(v) = r.min {
                         put(g, k, json!({"min": number(round_min(v * if eff_level == 1 { 0.85 } else { 0.7 }, r.decimal))}));

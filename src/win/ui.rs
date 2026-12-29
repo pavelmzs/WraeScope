@@ -9,7 +9,7 @@ use crate::eval::{num, Plan, Preset, Row, Sect, Shop, Target};
 use crate::lot::{Lot, Part};
 use crate::pack::Pack;
 use crate::parse::{Item, Kind, Rarity};
-use crate::price::{estimate, money, pretty, Estimate, Market, BASIS};
+use crate::price::{estimate_at, money, pretty, pretty_pair, Estimate, Liquidity, Market, BASIS};
 use crate::settings::Channel;
 use crate::trade::Found;
 use std::time::Instant;
@@ -339,7 +339,8 @@ impl Panel {
     }
 
     pub fn done(&mut self, f: Found) {
-        let e = estimate(&f.list, f.total, f.relaxed);
+        let now = if self.now > 0 { self.now } else { super::net::now() };
+        let e = estimate_at(&f.list, f.total, f.relaxed, now);
         self.old = None;
         self.more = More::Ready;
         self.pace_until = None;
@@ -722,28 +723,40 @@ impl Panel {
             let Some(q) = quotes.get(&league, &cand.en, now).filter(|q| q.low > 0.0) else {
                 return (u.raw.base.clone(), FAINT);
             };
-            let div = if market.league == league && market.divine > 0.0 {
+            let snap_div = q.v2.as_ref().map_or(0.0, |v| v.snap_div);
+            let live_ok = market.league == league && market.divine > 0.0;
+            let scale_ok = snap_div > 0.0 && live_ok && (market.divine / snap_div) > 0.15;
+            let scale = |x: f32| -> f32 {
+                if scale_ok { crate::maps::div_ramp(x as f64, snap_div as f64, market.divine as f64) as f32 } else { x }
+            };
+            let div = if !scale_ok && snap_div > 0.0 {
+                snap_div
+            } else if live_ok {
                 market.divine
             } else {
-                q.v2.as_ref().map_or(0.0, |v| v.snap_div)
+                snap_div
             };
+            let low = scale(q.low);
+            let high = scale(q.high.max(q.low)).max(low);
             let fmt_one = |ex: f32| {
                 let (v, unit) = pretty(ex, div);
                 format!("{v} {}", coin::short(unit))
             };
             let text = if q.varied || q.draft || cand.en == "Megalomaniac" || crate::unid::is_lottery_name(&cand.en, &u.raw.category) {
-                format!("{} {}", t("от", "from"), fmt_one(q.low))
-            } else if q.high > q.low * 1.3 {
-                let ((lo, lu), (hi, hu)) = (pretty(q.low, div), pretty(q.high, div));
-                if lu == hu {
+                format!("{} {}", t("от", "from"), fmt_one(low))
+            } else if high > low * 1.3 {
+                let ((lo, lu), (hi, hu)) = pretty_pair(low, high, div);
+                if (&lo, lu) == (&hi, hu) {
+                    format!("≈ {lo} {}", coin::short(lu))
+                } else if lu == hu {
                     format!("{lo}–{hi} {}", coin::short(hu))
                 } else {
                     format!("{lo} {}–{hi} {}", coin::short(lu), coin::short(hu))
                 }
             } else {
-                format!("≈ {}", fmt_one(q.low))
+                format!("≈ {}", fmt_one(low))
             };
-            let expensive = q.low >= 50.0 || (div > 0.0 && q.low >= div * 0.25);
+            let expensive = low >= 50.0 || (div > 0.0 && low >= div * 0.25);
             (text, if expensive { GOLD } else { DIM })
         };
 
@@ -1173,6 +1186,7 @@ impl Panel {
     fn card_height(&self) -> f32 {
         match &self.state {
             State::Approx(a) => a.card_height(),
+            State::Done(_, Some(e)) if done_liquidity_note(e, true).is_some() => 96.0,
             _ => 78.0,
         }
     }
@@ -1314,14 +1328,14 @@ impl Panel {
     /// Условия уже другие: прежнюю цену гасим и говорим, что она прежняя.
     fn outdated(&self, c: &mut Canvas, r: Rect, ru: bool) {
         c.fill(r, 8.0, Color(CARD.0, 0.62));
-        c.fill(Rect { h: 23.0, ..r }, 8.0, CARD);
+        c.fill(Rect { h: 22.0, ..r }, 8.0, CARD);
         let msg = match &self.state {
             State::Approx(_) if r.w < 430.0 => if ru { "Фильтры изменены — нажми «Искать»" } else { "Filters changed — press Search" },
             State::Approx(Approx::Map(_)) => if ru { "Фильтры изменены — примерная оценка карты. Нажми «Искать»" } else { "Filters changed — estimated map price. Press Search" },
             State::Approx(Approx::Unique(_)) => if ru { "Фильтры изменены — примерная оценка уника. Нажми «Искать»" } else { "Filters changed — estimated unique price. Press Search" },
             _ => if ru { "Это цена по прежним условиям. Нажми «Искать»" } else { "This price is for the previous filters. Press Search" },
         };
-        c.text(msg, F_LABEL, Rect::new(r.x + 14.0, r.y + 5.0, r.w - 28.0, 16.0), Align::Center, false, GOLD);
+        c.text(msg, F_LABEL, Rect::new(r.x + 14.0, r.y + 3.0, r.w - 28.0, 16.0), Align::Center, false, GOLD);
     }
 
     fn price(&mut self, c: &mut Canvas, r: Rect, m: &Market, ru: bool) {
@@ -1409,7 +1423,7 @@ impl Panel {
                 if e.ceiling {
                     flow(c, row, &[Bit::Text(t("Ориентир по полу", "Floor reference"), F_SMALL, DIM), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
                 } else {
-                    let ((lo, lu), (hi, hu)) = (pretty(e.low, e.divine), pretty(e.high, e.divine));
+                    let ((lo, lu), (hi, hu)) = pretty_pair(e.low, e.high, e.divine);
                     let range_lbl = format!("{} ", t("Диапазон:", "Range:"));
                     let mut bits = vec![Bit::Text(&range_lbl, F_SMALL, DIM)];
                     if (&lo, lu) != (&hi, hu) {
@@ -1448,47 +1462,89 @@ impl Panel {
 
                 // Строка 2: главная цена или диапазон `low – high`
                 if e.is_range {
-                    let ((lo, lu), (hi, hu)) = (pretty(e.low, e.divine), pretty(e.high, e.divine));
-                    let f = if !wide && lu != hu { font(22.0, true) } else { font(25.0, true) };
-                    let sz = if !wide && lu != hu { 26.0 } else { 30.0 };
-                    let mut bits = vec![Bit::Text(&lo, f, TEXT)];
-                    if lu != hu {
-                        bits.push(Bit::Coin(lu, sz));
+                    let ((lo, lu), (hi, hu)) = pretty_pair(e.low, e.high, e.divine);
+                    if (&lo, lu) == (&hi, hu) {
+                        self.big(c, r, e.low, e.divine, "≈ ");
+                    } else {
+                        let mut f = if !wide && lu != hu { font(22.0, true) } else { font(25.0, true) };
+                        let mut sz = if !wide && lu != hu { 26.0 } else { 30.0 };
+                        let approx_w = c.measure(&format!("{lo} – {hi}"), f, 500.0, false).0 + sz * if lu != hu { 2.3 } else { 1.2 };
+                        if approx_w > r.w - 24.0 {
+                            f = font(20.0, true);
+                            sz = 24.0;
+                        }
+                        let mut bits = vec![Bit::Text(&lo, f, TEXT)];
+                        if lu != hu {
+                            bits.push(Bit::Coin(lu, sz));
+                        }
+                        bits.extend([Bit::Text(" – ", f, DIM), Bit::Text(&hi, f, TEXT), Bit::Coin(hu, sz)]);
+                        flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &bits);
                     }
-                    bits.extend([Bit::Text(" – ", f, DIM), Bit::Text(&hi, f, TEXT), Bit::Coin(hu, sz)]);
-                    flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &bits);
                 } else {
                     self.big(c, r, e.ex, e.divine, e.prefix);
                 }
 
-                // Строка 3 (только при 96 px): шкала роллов или до 2 чипов причин
+                // Строка 3 (только при 96 px): шкала роллов (+ до 1 приоритетного чипа) или чипы причин
                 let has_row3 = e.roll_pct.is_some() || !e.chips.is_empty();
                 if has_row3 {
                     let ry = r.y + 56.0;
-                    if !e.chips.is_empty() {
-                        let joined = e.chips.join("  ·  ");
-                        c.text(&joined, F_LABEL, Rect::new(r.x + 12.0, ry, r.w - 24.0, 18.0), Align::Center, false, GOLD);
-                    } else if let Some(pct) = e.roll_pct {
-                        let label = if e.has_spike {
-                            format!("{} {pct}%  ·  {}", t("Роллы", "Rolls"), t("топ-ролл", "high roll"))
+                    let max_row_w = r.w - 24.0;
+                    if let Some(pct) = e.roll_pct {
+                        let chip = e.chips.first().map(|s| s.as_str());
+                        let chip_str = chip.map(|s| format!("  ·  {s}")).unwrap_or_default();
+                        let chip_w = if chip.is_some() { c.measure(&chip_str, F_LABEL, max_row_w, false).0 } else { 0.0 };
+                        let base_lbl = format!("{} {pct}%", t("Ключ. ролл", "Key roll"));
+                        let full_lbl = if e.has_spike {
+                            format!("{base_lbl} · {}", t("есть топ", "has top"))
+                        } else if let Some(mx) = e.roll_max_pct.filter(|&m| m >= 70 && pct < 55) {
+                            format!("{base_lbl} · {} {mx}%", t("макс", "max"))
                         } else {
-                            format!("{} {pct}%", t("Роллы", "Rolls"))
+                            base_lbl.clone()
                         };
-                        let lw = c.measure(&label, F_SMALL, 180.0, false).0;
                         let bar_w = 64.0;
-                        let total_w = bar_w + 8.0 + lw;
+                        let gap = 8.0;
+                        let lw_full = c.measure(&full_lbl, F_SMALL, max_row_w, false).0;
+                        let (label, lw) = if bar_w + gap + lw_full + chip_w <= max_row_w {
+                            (full_lbl, lw_full)
+                        } else {
+                            let lw_base = c.measure(&base_lbl, F_SMALL, max_row_w, false).0;
+                            (base_lbl, lw_base)
+                        };
+                        let total_w = (bar_w + gap + lw + chip_w).min(max_row_w);
                         let sx = r.x + (r.w - total_w) * 0.5;
                         let bar = Rect::new(sx, ry + 6.0, bar_w, 5.0);
                         c.fill(bar, 2.5, LINE);
                         let fill_w = (bar_w * (pct as f32 / 100.0).clamp(0.04, 1.0)).max(3.0);
-                        let bcol = if pct >= 75 || e.has_spike { GOOD } else if pct >= 40 { GOLD } else { DIM };
+                        let bcol = if e.has_spike {
+                            GOLD
+                        } else if pct >= 75 {
+                            GOOD
+                        } else if pct >= 40 {
+                            GOLD
+                        } else {
+                            DIM
+                        };
                         c.fill(Rect::new(sx, ry + 6.0, fill_w, 5.0), 2.5, bcol);
-                        c.text(&label, F_SMALL, Rect::new(sx + bar_w + 8.0, ry, lw + 4.0, 18.0), Align::Left, false, DIM);
+                        c.text(&label, F_SMALL, Rect::new(sx + bar_w + gap, ry, lw + 4.0, 18.0), Align::Left, false, DIM);
+                        if chip.is_some() {
+                            let cx = sx + bar_w + gap + lw;
+                            let cw = (r.x + r.w - 12.0 - cx).max(0.0);
+                            if cw > 10.0 {
+                                c.text(&chip_str, F_LABEL, Rect::new(cx, ry, cw, 18.0), Align::Left, false, GOLD);
+                            }
+                        }
+                    } else {
+                        let mut joined = e.chips.join("  ·  ");
+                        if !wide && c.measure(&joined, F_LABEL, 600.0, false).0 > max_row_w {
+                            joined = joined.replace("Осквернено (Ctrl+Alt+C)", "Осквернено").replace("Corrupted (Ctrl+Alt+C)", "Corrupted");
+                        }
+                        let cf = if c.measure(&joined, F_LABEL, 600.0, false).0 > max_row_w { F_SMALL } else { F_LABEL };
+                        c.text(&joined, cf, Rect::new(r.x + 12.0, ry, max_row_w, 18.0), Align::Center, false, GOLD);
                     }
                 }
 
                 // Строка 4: рыночный коридор + надёжность
-                let ((mlo, mlu), (mhi, mhu)) = (pretty(e.market_low, e.divine), pretty(e.market_high, e.divine));
+                let ((mlo, mlu), (mhi, mhu)) = pretty_pair(e.market_low, e.market_high, e.divine);
                 let (word, col) = match (e.trust, wide) {
                     (3, true) => (t("высокая", "high"), GOOD),
                     (3, false) => (t("выс.", "high"), GOOD),
@@ -1570,21 +1626,33 @@ impl Panel {
                 } else if f.relaxed > 0 { t("Цена похожих вещей, не точно такой", "Price of similar items, not exact") } else { t("Оценочная стоимость", "Estimated value") };
                 let aged = f.at.and_then(|t| old(t, ru)).map(|a| format!("{head}  ·  {a}"));
                 line(c, 5.0, 16.0, aged.as_deref().unwrap_or(head), F_LABEL, DIM);
-                if e.few && e.high > e.low * 1.02 {
-                    // две цены рядом честнее одной посередине
-                    let ((lo, lu), (hi, hu)) = (pretty(e.low, m.divine), pretty(e.high, m.divine));
-                    let big = font(25.0, true);
-                    let mut bits = vec![Bit::Text(&lo, big, TEXT)];
-                    if lu != hu {
-                        bits.push(Bit::Coin(lu, 31.0));
+                let head_range = if let Some(cl) = e.clearing_low {
+                    Some((cl, e.ex))
+                } else if e.few && e.high > e.low * 1.02 {
+                    Some((e.low, e.high))
+                } else {
+                    None
+                };
+                if let Some((rlo, rhi)) = head_range {
+                    // две цены рядом честнее одной посередине (мало лотов или свежий лот ниже залежавшейся стены)
+                    let ((lo, lu), (hi, hu)) = pretty_pair(rlo, rhi, m.divine);
+                    if (&lo, lu) == (&hi, hu) {
+                        self.big(c, r, rhi, m.divine, if e.few { "" } else { "≈ " });
+                    } else {
+                        let big = if r.w < 430.0 && lu != hu { font(22.0, true) } else { font(25.0, true) };
+                        let sz = if r.w < 430.0 && lu != hu { 26.0 } else { 31.0 };
+                        let mut bits = vec![Bit::Text(&lo, big, TEXT)];
+                        if lu != hu {
+                            bits.push(Bit::Coin(lu, sz));
+                        }
+                        bits.extend([Bit::Text(" – ", big, DIM), Bit::Text(&hi, big, TEXT), Bit::Coin(hu, sz)]);
+                        flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &bits);
                     }
-                    bits.extend([Bit::Text(" – ", big, DIM), Bit::Text(&hi, big, TEXT), Bit::Coin(hu, 31.0)]);
-                    flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &bits);
                 } else {
                     self.big(c, r, e.ex, m.divine, if e.few { "" } else { "≈ " });
                 }
                 // «Диапазон: 9,8–75 [значок]   Надёжность: средняя» — надёжность и словом, и цветом
-                let ((lo, lu), (hi, hu)) = (pretty(e.low, m.divine), pretty(e.high, m.divine));
+                let ((lo, lu), (hi, hu)) = pretty_pair(e.low, e.high, m.divine);
                 let (word, col) = match e.trust {
                     3 => (t("высокая", "high"), GOOD),
                     2 => (t("средняя", "medium"), GOLD),
@@ -1593,18 +1661,22 @@ impl Panel {
                 let head = format!("{} ", t("Диапазон:", "Range:"));
                 let conf = format!("      {} ", t("Надёжность:", "Confidence:"));
                 if e.few {
-                    return flow(c, Rect::new(r.x, r.y + 56.0, r.w, 16.0), &[Bit::Text(conf.trim_start(), F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
-                }
-                let mut bits = vec![Bit::Text(&head, F_SMALL, DIM)];
-                if (&lo, lu) != (&hi, hu) {
-                    bits.push(Bit::Text(&lo, F_SMALL, TEXT));
-                    if lu != hu {
-                        bits.push(Bit::Coin(lu, 18.0));
+                    flow(c, Rect::new(r.x, r.y + 56.0, r.w, 16.0), &[Bit::Text(conf.trim_start(), F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                } else {
+                    let mut bits = vec![Bit::Text(&head, F_SMALL, DIM)];
+                    if (&lo, lu) != (&hi, hu) {
+                        bits.push(Bit::Text(&lo, F_SMALL, TEXT));
+                        if lu != hu {
+                            bits.push(Bit::Coin(lu, 18.0));
+                        }
+                        bits.push(Bit::Text(" – ", F_SMALL, DIM));
                     }
-                    bits.push(Bit::Text(" – ", F_SMALL, DIM));
+                    bits.extend([Bit::Text(&hi, F_SMALL, TEXT), Bit::Coin(hu, 18.0), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
+                    flow(c, Rect::new(r.x, r.y + 56.0, r.w, 16.0), &bits);
                 }
-                bits.extend([Bit::Text(&hi, F_SMALL, TEXT), Bit::Coin(hu, 18.0), Bit::Text(&conf, F_SMALL, DIM), Bit::Text(word, F_LABEL, col)]);
-                flow(c, Rect::new(r.x, r.y + 56.0, r.w, 16.0), &bits);
+                if let Some((note, ncol)) = done_liquidity_note(&e, ru) {
+                    c.text(&note, F_SMALL, Rect::new(r.x + 12.0, r.y + 75.0, r.w - 24.0, 16.0), Align::Center, false, ncol);
+                }
             }
         }
     }
@@ -1615,10 +1687,10 @@ impl Panel {
         flow(c, Rect::new(r.x, r.y + 19.0, r.w, 36.0), &[Bit::Text(&s, font(25.0, true), TEXT), Bit::Coin(u, 31.0)]);
         if u == "div" && r.w >= 430.0 {
             let v = money(ex);
-            let right = Rect::new(r.x + r.w - 112.0, r.y + 28.0, 100.0, 20.0);
+            let right = Rect::new(r.x + r.w - 130.0, r.y + 28.0, 118.0, 20.0);
             if coin::ready("ex") {
-                c.text(&v, F_SMALL, Rect { w: 78.0, ..right }, Align::Right, false, FAINT);
-                coin::draw(c, "ex", right.x + 90.0, right.y + 10.0, 20.0, 0.9);
+                c.text(&v, F_SMALL, Rect { w: 96.0, ..right }, Align::Right, false, FAINT);
+                coin::draw(c, "ex", right.x + 108.0, right.y + 10.0, 20.0, 0.9);
             } else {
                 c.text(&format!("{v} ex"), F_SMALL, right, Align::Right, false, FAINT);
             }
@@ -1822,13 +1894,17 @@ fn scan_rows(c: &mut Canvas, list: &[crate::scan::Priced], m: &Market, x0: f32, 
         let tint = if top { GOLD } else { TEXT };
         match (lo, hi) {
             (Some(a), Some(b)) if b > a * 1.05 => {
-                let x = coins(c, b, m.divine, right, y, tint);
-                c.text("–", F_ROW, Rect::new(x - 13.0, y, 12.0, 26.0), Align::Center, false, DIM);
-                let ((va, ua), ub) = (pretty(a, m.divine), pretty(b, m.divine).1);
-                if ua == ub {
-                    c.text(&va, F_BOLD, Rect::new(x - 78.0, y, 64.0, 26.0), Align::Right, false, tint);
+                let ((va, ua), (vb, ub)) = pretty_pair(a, b, m.divine);
+                if (&va, ua) == (&vb, ub) {
+                    coins_val(c, &vb, ub, right, y, tint);
                 } else {
-                    coins(c, a, m.divine, x - 14.0, y, tint);
+                    let x = coins_val(c, &vb, ub, right, y, tint);
+                    c.text("–", F_ROW, Rect::new(x - 13.0, y, 12.0, 26.0), Align::Center, false, DIM);
+                    if ua == ub {
+                        c.text(&va, F_BOLD, Rect::new(x - 78.0, y, 64.0, 26.0), Align::Right, false, tint);
+                    } else {
+                        coins_val(c, &va, ua, x - 14.0, y, tint);
+                    }
                 }
             }
             (Some(t), _) => {
@@ -2046,18 +2122,42 @@ fn waters_rows(c: &mut Canvas, w: &crate::waters::PricedReport, m: &Market, x0: 
     y + 22.0
 }
 
-/// Цена от правого края влево: сумма и значок валюты. Возвращает левый край.
-fn coins(c: &mut Canvas, ex: f32, divine: f32, right: f32, y: f32, tint: Color) -> f32 {
-    let (v, u) = pretty(ex, divine);
+/// Короткая подпись ликвидности в 4-й строке живой карточки `State::Done`.
+fn done_liquidity_note(e: &Estimate, ru: bool) -> Option<(String, Color)> {
+    if e.exact_1div_wall {
+        return Some((if ru { "стена 1 div · лоты не выкупают" } else { "1 div stub wall · stale listings" }.into(), BAD));
+    }
+    if e.clearing_low.is_some() {
+        return Some((if ru { "свежий лот ниже залежавшейся стены" } else { "fresh listing below stale wall" }.into(), GOLD));
+    }
+    if e.liquidity == Some(Liquidity::Stale) {
+        let days = (e.age_h.unwrap_or(72) + 12) / 24;
+        let msg = if ru { format!("лоты висят ~{days} дн.") } else { format!("listings sitting ~{days}d") };
+        return Some((msg, GOLD));
+    }
+    if e.liquidity == Some(Liquidity::Fast) {
+        return Some((if ru { "ликвидный рынок · свежие лоты" } else { "liquid market · fresh listings" }.into(), GOOD));
+    }
+    None
+}
+
+/// Цена от правого края влево по готовой паре `(текст, валюта)`. Возвращает левый край.
+fn coins_val(c: &mut Canvas, v: &str, u: &str, right: f32, y: f32, tint: Color) -> f32 {
     if coin::ready(u) {
         coin::draw(c, u, right - 10.0, y + 13.0, 20.0, 1.0);
     } else {
         c.text(coin::short(u), F_SMALL, Rect::new(right - 28.0, y, 28.0, 26.0), Align::Right, false, GOLD);
     }
-    let w = c.measure(&v, F_BOLD, 90.0, false).0.ceil();
+    let w = c.measure(v, F_BOLD, 90.0, false).0.ceil();
     let gap = if coin::ready(u) { 23.0 } else { 31.0 };
-    c.text(&v, F_BOLD, Rect::new(right - gap - w - 2.0, y, w + 2.0, 26.0), Align::Right, false, tint);
+    c.text(v, F_BOLD, Rect::new(right - gap - w - 2.0, y, w + 2.0, 26.0), Align::Right, false, tint);
     right - gap - w - 2.0
+}
+
+/// Цена от правого края влево: сумма и значок валюты. Возвращает левый край.
+fn coins(c: &mut Canvas, ex: f32, divine: f32, right: f32, y: f32, tint: Color) -> f32 {
+    let (v, u) = pretty(ex, divine);
+    coins_val(c, &v, u, right, y, tint)
 }
 
 /// Награды ритуала: место в сетке, название и цена от обычного экземпляра до удачного.
@@ -2069,6 +2169,7 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
         let wide = |p: (f32, f32)| p.1 > p.0 * 1.05;
         let max_days = r.guesses.iter().map(|g| g.days).max().unwrap_or(0);
         let any_thin = r.guesses.iter().any(|g| g.thin);
+        let any_noisy = r.guesses.iter().any(|g| g.noisy);
         let mut notes: Vec<String> = vec![];
         if r.guesses.len() > 1 {
             notes.push("одно из этих: наведи курсор и посмотри".into());
@@ -2083,10 +2184,13 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
         if any_thin {
             notes.push("мало сделок".into());
         }
+        if any_noisy {
+            notes.push("верх шумит".into());
+        }
         if max_days > 0 {
             notes.push(format!("цене {max_days} дн."));
         }
-        let top = i == 0 && known;
+        let top = i == 0 && known && r.guesses.len() == 1;
         let (font, tint) = if top { (F_BOLD, GOLD) } else { (F_ROW, TEXT) };
         // у каждой вещи своя строка и своя цена, длинное название переносится
         let lines: Vec<(f32, f32)> = r
@@ -2098,7 +2202,9 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
                 (room, c.measure(&g.name, font, room, true).1.max(18.0) + 8.0)
             })
             .collect();
-        let h = lines.iter().map(|l| l.1).sum::<f32>() + if notes.is_empty() { 0.0 } else { 15.0 };
+        let notes_joined = notes.join("  ·  ");
+        let notes_h = if notes.is_empty() { 0.0 } else { c.measure(&notes_joined, F_SMALL, right - left_in, true).1.max(15.0) };
+        let h = lines.iter().map(|l| l.1).sum::<f32>() + notes_h;
         c.fill(Rect::new(x0 + 10.0, y, width - 20.0, h), 6.0, if top { Color(0xE0AE4F, 0.2) } else { CARD });
         c.text(&r.place, F_SMALL, Rect::new(left + 4.0, y, 28.0, 26.0), Align::Left, false, FAINT);
         let mut line = y;
@@ -2106,16 +2212,19 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
             c.text(&g.name, font, Rect::new(left_in, line + 4.0, room, nh - 8.0), Align::Left, true, if g.price.is_some() { TEXT } else { DIM });
             match g.price {
                 Some((low, high)) if wide((low, high)) => {
-                    let x = coins(c, high, m.divine, right, line, tint);
-                    c.text("–", F_ROW, Rect::new(x - 14.0, line, 12.0, 26.0), Align::Center, false, DIM);
-                    // одинаковую валюту второй раз не рисуем: «31 – 900»
-                    let ((v, a), b) = (pretty(low, m.divine), pretty(high, m.divine).1);
-                    let lx = if a == b {
-                        let w = c.measure(&v, F_BOLD, 68.0, false).0.ceil();
-                        c.text(&v, F_BOLD, Rect::new(x - 84.0, line, 68.0, 26.0), Align::Right, false, tint);
-                        x - 16.0 - w
+                    let ((va, ua), (vb, ub)) = pretty_pair(low, high, m.divine);
+                    let lx = if (&va, ua) == (&vb, ub) {
+                        coins_val(c, &vb, ub, right, line, tint)
                     } else {
-                        coins(c, low, m.divine, x - 16.0, line, tint)
+                        let x = coins_val(c, &vb, ub, right, line, tint);
+                        c.text("–", F_ROW, Rect::new(x - 14.0, line, 12.0, 26.0), Align::Center, false, DIM);
+                        if ua == ub {
+                            let w = c.measure(&va, F_BOLD, 68.0, false).0.ceil();
+                            c.text(&va, F_BOLD, Rect::new(x - 84.0, line, 68.0, 26.0), Align::Right, false, tint);
+                            x - 16.0 - w
+                        } else {
+                            coins_val(c, &va, ua, x - 16.0, line, tint)
+                        }
                     };
                     if g.draft {
                         c.text("от", F_SMALL, Rect::new(lx - 24.0, line, 20.0, 26.0), Align::Right, false, DIM);
@@ -2132,7 +2241,7 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
             line += nh;
         }
         if !notes.is_empty() {
-            c.text(&notes.join("  ·  "), F_SMALL, Rect::new(left_in, line - 4.0, right - left_in, 16.0), Align::Left, false, DIM);
+            c.text(&notes_joined, F_SMALL, Rect::new(left_in, line - 4.0, right - left_in, notes_h), Align::Left, true, if any_noisy { GOLD } else { DIM });
         }
         y += h + 4.0;
     }

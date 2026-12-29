@@ -730,12 +730,30 @@ impl Client {
             sent = plan.query(it, shop, from - 1).to_string();
         }
         let floor = fallback.as_ref().map_or(0, |f| f.list.len());
+        let has_slots = plan.has_open_slots();
         for level in from..plan.levels() {
+            let eff_level = if has_slots { level.saturating_sub(1) } else { level };
             // Поиск по одному имени даёт цену худших экземпляров. Пара лотов с похожими значениями ближе к правде.
-            if level == 2 && it.rarity == Rarity::Unique && (best.as_ref().is_some_and(|x| !x.1.result.is_empty()) || floor > 0) {
+            if eff_level == 2 && it.rarity == Rarity::Unique && (best.as_ref().is_some_and(|x| !x.1.result.is_empty()) || floor > 0) {
                 break;
             }
-            let q = plan.query(it, shop, level).to_string();
+            let qv = plan.query(it, shop, level);
+            // На униках, если все роллы < 0.5 и на eff_level == 1 не осталось ни статов, ни доп. фильтров
+            // (гнёзда/качество/и т. д.), не делаем лишний запрос под relaxed == 1 — переходим сразу к имени.
+            if it.rarity == Rarity::Unique && eff_level == 1 {
+                let empty_stats = qv["query"]["stats"].as_array().is_some_and(|arr| {
+                    arr.iter().all(|g| g["filters"].as_array().is_none_or(|f| f.is_empty()))
+                });
+                let only_corrupted = qv["query"]["filters"].as_object().is_none_or(|groups| {
+                    groups.iter().all(|(g, v)| {
+                        v["filters"].as_object().is_none_or(|fs| fs.iter().all(|(k, _)| g == "misc_filters" && k == "corrupted"))
+                    })
+                });
+                if empty_stats && only_corrupted {
+                    continue;
+                }
+            }
+            let q = qv.to_string();
             if q == sent {
                 continue;
             }

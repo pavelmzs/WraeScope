@@ -7,7 +7,7 @@
 //! База пополняется и отсюда: когда игрок сам проверил уникальную вещь в чистом точном поиске,
 //! найденная цена (`clean: true`) уходит на сайт для кворумной проверки.
 
-use crate::eval::{Plan, Sect, Shop, Target, LUCKY};
+use crate::eval::{Plan, Shop, Target, LUCKY};
 use crate::icons::Seen;
 use crate::pack::{Ns, Pack};
 use crate::parse::{Item, Kind, Rarity};
@@ -42,6 +42,8 @@ pub struct QuoteV2 {
     pub has_random_mod: bool,
     pub clean: bool,
     pub high_missing: bool,
+    pub high_noisy: bool,
+    pub high_stale: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -139,6 +141,8 @@ impl Quotes {
                 has_random_mod: (flags & 16) != 0,
                 clean: (flags & 32) != 0,
                 high_missing: (flags & 64) != 0,
+                high_noisy: (flags & 128) != 0,
+                high_stale: (flags & 256) != 0,
             };
             out.push((
                 league.into(),
@@ -169,6 +173,8 @@ impl Quotes {
             if v.has_random_mod { flags |= 16; }
             if v.clean { flags |= 32; }
             if v.high_missing { flags |= 64; }
+            if v.high_noisy { flags |= 128; }
+            if v.high_stale { flags |= 256; }
             let trend = v.trend_pct.map(|t| t.to_string()).unwrap_or_default();
             out.push_str(&format!(
                 "U\t{l}\t{n}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{trend}\t{flags}\n",
@@ -198,6 +204,7 @@ impl Quotes {
             Some(q) => Quote { low: s.price, high: if q.high <= q.low { s.price } else { q.high.max(s.price) }, when: now, ..q },
         };
         if let Some(v) = &mut q.v2 {
+            v.clean = false;
             if v.has_mid && !(q.low <= v.mid && v.mid <= q.high) {
                 v.mid = 0.0;
                 v.has_mid = false;
@@ -304,8 +311,15 @@ fn is_over_rolled(pack: &Pack, it: &Item) -> bool {
             if over {
                 return true;
             }
-        } else if (v - f.lo).abs() > 0.01 {
-            return true;
+        } else {
+            let over = match better {
+                1.. => v > f.lo + 0.01,
+                ..=-1 => v < f.lo - 0.01,
+                0 => (v - f.lo).abs() > 0.01,
+            };
+            if over {
+                return true;
+            }
         }
     }
     false
@@ -316,7 +330,8 @@ pub fn binomial_u0(n: usize, k: usize, total: u32) -> f64 {
     if n == 0 || k == 0 || k > n {
         return 0.15;
     }
-    let q_rank = (2.5 / (total as f64).max(10.0)).clamp(0.01, 0.25);
+    let total_eff = if total == 0 { 100.0 } else { (total as f64).max(10.0) };
+    let q_rank = (2.5 / total_eff).clamp(0.0005, 0.25);
     let comb = |n: usize, j: usize| -> f64 {
         let mut r = 1.0f64;
         for i in 0..j {
@@ -341,7 +356,17 @@ pub fn binomial_u0(n: usize, k: usize, total: u32) -> f64 {
             hi = mid;
         }
     }
-    (0.5 * (lo + hi)).clamp(0.01, 0.30)
+    (0.5 * (lo + hi)).clamp(0.002, 0.30)
+}
+
+fn mid_eff_for(low: f64, high: f64, has_mid: bool, mid: f64) -> f64 {
+    if has_mid {
+        mid.clamp(low, high)
+    } else if high > low * 5.0 {
+        low.powf(0.65) * high.powf(0.35)
+    } else {
+        (low * high).sqrt()
+    }
 }
 
 /// Монотонный кусочно-лог-линейный интерполятор по `(u_0 -> low, 0.50 -> mid_eff, 0.75 -> high)`.
@@ -381,6 +406,7 @@ pub struct UniqueEstimate {
     pub divine: f32,
     pub aged: bool,
     pub roll_pct: Option<u8>,
+    pub roll_max_pct: Option<u8>,
     pub has_spike: bool,
     pub trend_pct: Option<i16>,
     pub total: u32,
@@ -409,17 +435,24 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
     let ru = it.russian;
     let snap_div = v2.map_or(0.0, |v| v.snap_div as f64);
     let live_div = live_divine as f64;
-    let div_display = if live_divine > 0.0 { live_divine } else if snap_div > 0.0 { snap_div as f32 } else { 0.0 };
-    let div_ref = if live_div > 0.0 { live_div } else if snap_div > 0.0 { snap_div } else { 300.0 };
-    let exp_thresh = (0.10 * div_ref).max(30.0);
-    let cheap_thresh = (0.05 * div_ref).max(15.0);
-
-    let (r, div_drift, scale_ok) = if snap_div > 0.0 && live_div > 0.0 {
+    let (_r, div_drift, scale_ok) = if snap_div > 0.0 && live_div > 0.0 {
         let ratio = live_div / snap_div;
         (ratio, (ratio - 1.0).abs(), ratio > 0.15)
     } else {
         (1.0, 0.0, false)
     };
+    let div_display = if !scale_ok && snap_div > 0.0 {
+        snap_div as f32
+    } else if live_divine > 0.0 {
+        live_divine
+    } else if snap_div > 0.0 {
+        snap_div as f32
+    } else {
+        0.0
+    };
+    let div_ref = if scale_ok && live_div > 0.0 { live_div } else if snap_div > 0.0 { snap_div } else if live_div > 0.0 { live_div } else { 300.0 };
+    let exp_thresh = (0.10 * div_ref).max(30.0);
+    let cheap_thresh = (0.05 * div_ref).max(15.0);
     let scale = |x: f64| -> f64 {
         if scale_ok { crate::maps::div_ramp(x, snap_div, live_div) } else { x }
     };
@@ -435,17 +468,21 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         return None;
     }
     let mid_live = if has_mid { scale(mid_snap).clamp(low, high) } else { 0.0 };
-    let mid_eff = if has_mid {
-        mid_live
-    } else if high > low * 5.0 {
-        low.powf(0.65) * high.powf(0.35)
+    let mid_eff = mid_eff_for(low, high, has_mid, mid_live);
+    let mid_snap_eff = mid_eff_for(low_snap, high_snap, has_mid, mid_snap);
+
+    let (lo_base, mid_base, hi_base, div_base) = if snap_div > 0.0 {
+        (low_snap, mid_snap, high_snap, snap_div)
     } else {
-        (low * high).sqrt()
+        (low, mid_live, high, div_ref)
     };
+    let div_cliff = div_base > 0.0 && lo_base <= 0.02 * div_base.max(250.0) && hi_base >= 0.90 * div_base && hi_base >= lo_base * 20.0;
 
     let vaal_only = v2.is_some_and(|v| v.vaal_only);
     let has_random_mod = v2.is_some_and(|v| v.has_random_mod);
     let high_missing = v2.is_some_and(|v| v.high_missing);
+    let high_noisy = v2.is_some_and(|v| v.high_noisy);
+    let high_stale = v2.is_some_and(|v| v.high_stale);
     let clean = v2.is_some_and(|v| v.clean);
     let total = v2.map_or(0, |v| v.total);
     let trend_pct = v2.and_then(|v| v.trend_pct).filter(|p| p.abs() >= 10 && total >= 15);
@@ -478,54 +515,60 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         && !it.mirrored
         && !it.exceptional;
 
-    let mut chips: Vec<String> = Vec::new();
-    let mut push_chip = |a: &str, b: &str| {
-        if chips.len() < 2 {
-            chips.push(if ru { a } else { b }.to_string());
+    let mut raw_chips: Vec<(u8, String)> = Vec::new();
+    let mut push_chip = |prio: u8, a: &str, b: &str| {
+        let s = if ru { a } else { b }.to_string();
+        if !raw_chips.iter().any(|(_, t)| *t == s) {
+            raw_chips.push((prio, s));
         }
     };
+    if high_stale {
+        push_chip(100, "Залежались", "Stale lots");
+    } else if high_noisy {
+        push_chip(95, "Верх шумит", "Noisy high");
+    }
     if it.unidentified {
-        push_chip("Неопознано", "Unidentified");
+        push_chip(80, "Неопознано", "Unidentified");
     }
     if it.double_corrupted {
-        push_chip("Осквернено ×2", "Double corrupt");
+        push_chip(78, "Осквернено ×2", "Double corrupt");
     }
     if extra_sockets {
-        push_chip("+1 гнездо", "+1 socket");
+        push_chip(76, "+1 гнездо", "+1 socket");
     }
     if vaal_enchant {
-        push_chip("Ваал-чары", "Vaal enchant");
+        push_chip(74, "Ваал-чары", "Vaal enchant");
     }
     if over_rolled {
-        push_chip("Сверхролл", "Over-rolled");
+        push_chip(72, "Сверхролл", "Over-rolled");
     }
     if it.exceptional {
-        push_chip("Образцовая база", "Exceptional");
+        push_chip(70, "Образцовая база", "Exceptional");
     }
     if it.sanctified {
-        push_chip("Освящено", "Sanctified");
+        push_chip(68, "Освящено", "Sanctified");
     }
     if it.mirrored {
-        push_chip("Зеркало", "Mirrored");
+        push_chip(66, "Зеркало", "Mirrored");
     }
     if high_quality {
-        push_chip("Качество >20%", "Quality >20%");
+        push_chip(64, "Качество >20%", "Quality >20%");
     }
     if high_skill {
-        push_chip("Высок. умение", "High skill");
+        push_chip(62, "Высок. умение", "High skill");
     }
     if high_missing {
-        push_chip("Топ-роллов мало", "Few top rolls");
+        push_chip(60, "Топ-роллов мало", "Few top rolls");
     }
     if has_random_mod {
-        push_chip("Случайный мод", "Random mod");
+        push_chip(58, "Случайный мод", "Random mod");
     }
 
-    // Профиль роллов (только при Ctrl+Alt+C и опознанном предмете)
+    // Профиль роллов (только при Ctrl+Alt+C и опознанном предмете; включает роллимые Implicit и Sect::Total без дублей merged)
     let mut affix_lucks: Vec<f32> = if it.detailed && !it.unidentified {
         plan.rows
             .iter()
-            .filter(|r| r.own && !r.fixed && !r.random && r.kind.is_affix() && r.sect != Sect::Total && r.roll.is_some())
+            .filter(|r| r.own && !r.fixed && !r.random && (r.kind.is_affix() || r.kind == Kind::Implicit) && !r.merged && r.roll.is_some())
             .filter_map(|r| r.luck())
             .collect()
     } else {
@@ -543,11 +586,13 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         let has_spike = n >= 2 && u_max >= 0.75 && u_k < 0.55;
         let u_0 = binomial_u0(n, k, total);
         let p_uk = interp_unique_price(u_k, u_0, low, mid_eff, high);
+        let p_uk_snap = interp_unique_price(u_k, u_0, low_snap, mid_snap_eff, high_snap);
         let roll_pct = (u_k.clamp(0.0, 1.0) * 100.0).round() as u8;
-        Some((u_k, has_spike, p_uk, roll_pct))
+        let roll_max_pct = (u_max.clamp(0.0, 1.0) * 100.0).round() as u8;
+        Some((u_k, has_spike, p_uk, p_uk_snap, roll_pct, roll_max_pct))
     };
 
-    let (ex, disp_lo, disp_hi, prefix, is_range, mut trust, est_snap, roll_pct_out, spike_out): (
+    let (ex, disp_lo, disp_hi, prefix, is_range, mut trust, est_snap, roll_pct_out, roll_max_out, spike_out): (
         f64,
         f64,
         f64,
@@ -556,6 +601,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         u8,
         f64,
         Option<u8>,
+        Option<u8>,
         bool,
     );
 
@@ -563,15 +609,17 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
     if danger_spec || (it.corrupted && !vaal_only && (!plain_corrupted || high > low * 1.3 || high >= exp_thresh)) {
         if it.corrupted && !it.detailed && !vaal_only && !danger_spec {
             if it.unidentified {
-                push_chip("Осквернено", "Corrupted");
+                push_chip(55, "Осквернено", "Corrupted");
             } else {
-                push_chip("Осквернено (Ctrl+Alt+C)", "Corrupted (Ctrl+Alt+C)");
+                push_chip(55, "Осквернено (Ctrl+Alt+C)", "Corrupted (Ctrl+Alt+C)");
             }
         }
-        let base_p = if (over_rolled || high_quality) && profile.is_some() {
-            profile.unwrap().2
+        let use_profile = (over_rolled || high_quality) && profile.is_some() && !(high_noisy && !high_stale) && !div_cliff;
+        let (base_p, base_snap) = if use_profile {
+            let pr = profile.unwrap();
+            (pr.2, pr.3)
         } else {
-            low
+            (low, low_snap)
         };
         ex = base_p;
         disp_lo = base_p;
@@ -579,12 +627,13 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         prefix = "≥ ";
         is_range = false;
         trust = 1;
-        est_snap = low_snap;
+        est_snap = base_snap;
         roll_pct_out = None;
+        roll_max_out = None;
         spike_out = false;
     } else if plain_corrupted && !vaal_only && high <= low * 1.3 && high < exp_thresh {
         // Ветка 2: дешёвый плоский предмет с простым осквернением
-        push_chip("Осквернено", "Corrupted");
+        push_chip(55, "Осквернено", "Corrupted");
         ex = low;
         disp_lo = low;
         disp_hi = low;
@@ -593,6 +642,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         trust = 2;
         est_snap = low_snap;
         roll_pct_out = None;
+        roll_max_out = None;
         spike_out = false;
     } else if high <= low * 1.3 && (!it.unidentified || high < exp_thresh) && (!vaal_only || it.detailed || high < exp_thresh) {
         // Ветка 3: плоский уник
@@ -604,6 +654,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         trust = if !vaal_only && !it.unidentified && it.detailed && clean && total >= 10 { 3 } else { 2 };
         est_snap = low_snap;
         roll_pct_out = None;
+        roll_max_out = None;
         spike_out = false;
     // Ветка 4: широкий/дорогой, но без профиля роллов
     } else if it.unidentified || !it.detailed || profile.is_none() {
@@ -615,7 +666,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             is_range = false;
         } else {
             if !it.detailed {
-                push_chip("Ctrl+Alt+C для роллов", "Ctrl+Alt+C for rolls");
+                push_chip(50, "Ctrl+Alt+C для роллов", "Ctrl+Alt+C for rolls");
             }
             ex = low;
             disp_lo = low;
@@ -626,69 +677,92 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         trust = 1;
         est_snap = high_snap;
         roll_pct_out = None;
+        roll_max_out = None;
         spike_out = false;
     } else {
         // Ветка 5: роллозависимый уник с профилем роллов
-        let (u_k, has_spike, p_uk, roll_pct) = profile.unwrap();
+        let (u_k, has_spike, p_uk, p_uk_snap, roll_pct, roll_max_pct) = profile.unwrap();
         roll_pct_out = Some(roll_pct);
+        roll_max_out = Some(roll_max_pct);
         spike_out = has_spike;
-        est_snap = if scale_ok { p_uk / r.max(1e-6) } else { p_uk };
-        if has_spike {
-            // 5a
-            ex = p_uk;
-            disp_lo = p_uk;
-            disp_hi = high;
+        if div_cliff && u_k < 0.50 && has_mid && mid_base >= 0.90 * div_base {
+            // Экстремальный перекос (например, Sands of Silk / Alkem Eira): показываем честную вилку low – mid
+            push_chip(90, "Сильный разброс", "Wide spread");
+            ex = low;
+            disp_lo = low;
+            disp_hi = mid_live;
             prefix = "";
             is_range = true;
-            trust = if high >= exp_thresh || high > low * 2.5 || vaal_only { 1 } else { 2 };
-        } else if u_k >= 0.85 {
-            // 5b
-            ex = high;
-            disp_lo = high;
-            disp_hi = high;
-            is_range = false;
-            if high >= exp_thresh {
-                prefix = "≥ ";
-                trust = 1;
-            } else {
-                prefix = "≈ ";
-                trust = if high > low * 2.5 || vaal_only { 1 } else { 2 };
-            }
-        } else if u_k >= 0.75 {
-            // 5c
-            ex = p_uk;
-            disp_lo = p_uk;
-            disp_hi = high;
-            prefix = "≈ ";
-            is_range = false;
-            trust = if high >= exp_thresh || vaal_only { 1 } else { 2 };
-        } else if u_k > 0.35 {
-            // 5d
-            ex = p_uk;
-            disp_lo = low;
-            disp_hi = high;
-            prefix = "≈ ";
-            is_range = false;
-            trust = if has_mid && total >= 15 && !vaal_only { 2 } else { 1 };
+            trust = 1;
+            est_snap = low_snap;
         } else {
-            // 5e
-            ex = p_uk;
-            disp_lo = low;
-            disp_hi = high;
-            prefix = "≈ ";
-            is_range = false;
-            let good_curve = total >= 15 && (has_mid || high <= low * 5.0) && !vaal_only;
-            trust = if good_curve && low < cheap_thresh && mid_eff < exp_thresh && clean {
-                3
-            } else if good_curve {
-                2
+            est_snap = p_uk_snap;
+            if div_cliff && u_k > 0.35 {
+                push_chip(90, "Сильный разброс", "Wide spread");
+            }
+            if has_spike {
+                // 5a
+                ex = p_uk;
+                disp_lo = p_uk;
+                disp_hi = high;
+                prefix = "";
+                is_range = true;
+                trust = if high >= exp_thresh || high > low * 2.5 || vaal_only { 1 } else { 2 };
+            } else if u_k >= 0.85 {
+                // 5b
+                ex = high;
+                disp_lo = high;
+                disp_hi = high;
+                is_range = false;
+                if high >= exp_thresh {
+                    prefix = "≥ ";
+                    trust = 1;
+                } else {
+                    prefix = "≈ ";
+                    trust = if high > low * 2.5 || vaal_only { 1 } else { 2 };
+                }
+            } else if u_k >= 0.65 {
+                // 5c (плавное снижение доверия на верхнем сегменте, без скачка 0.749 -> 0.750)
+                ex = p_uk;
+                disp_lo = p_uk;
+                disp_hi = high;
+                prefix = "≈ ";
+                is_range = false;
+                trust = if high >= exp_thresh || vaal_only { 1 } else if has_mid && total >= 15 { 2 } else { 1 };
+            } else if u_k > 0.35 {
+                // 5d (плавный переход 3 -> 2 -> 1)
+                ex = p_uk;
+                disp_lo = low;
+                disp_hi = high;
+                prefix = "≈ ";
+                is_range = false;
+                trust = if (has_mid || high <= low * 3.0) && total >= 15 && !vaal_only { 2 } else { 1 };
             } else {
-                1
-            };
+                // 5e
+                ex = p_uk;
+                disp_lo = low;
+                disp_hi = high;
+                prefix = "≈ ";
+                is_range = false;
+                let good_curve = total >= 15 && (has_mid || high <= low * 3.0) && !vaal_only;
+                trust = if good_curve && low < cheap_thresh && mid_eff < exp_thresh && clean {
+                    3
+                } else if good_curve {
+                    2
+                } else {
+                    1
+                };
+            }
         }
     }
 
     // Пост-коррекции надёжности
+    if high_stale || high_noisy || high > low * 10.0 {
+        trust = 1;
+    }
+    if div_cliff && profile.is_some_and(|pr| pr.0 > 0.35) {
+        trust = 1;
+    }
     let age = now.saturating_sub(q.when);
     let high_tier_thresh = (0.35 * div_ref).max(100.0);
     let (mid_age, old_age) = if high >= high_tier_thresh {
@@ -708,7 +782,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
 
     if total > 0 && total < 5 {
         trust = 1;
-        push_chip(&format!("Мало лотов ({total})"), &format!("Few lots ({total})"));
+        push_chip(85, &format!("Мало лотов ({total})"), &format!("Few lots ({total})"));
     }
     if !clean {
         trust = if high > low * 3.0 || high >= exp_thresh { 1 } else { trust.min(2) };
@@ -727,7 +801,8 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             }
         }
     }
-    let _ = (ex, disp_lo, disp_hi, prefix, is_range, trust, aged, roll_pct_out, spike_out);
+    raw_chips.sort_by(|a, b| b.0.cmp(&a.0));
+    let chips: Vec<String> = raw_chips.into_iter().take(2).map(|(_, s)| s).collect();
     Some(UniqueEstimate {
         ex: ex as f32,
         low: disp_lo as f32,
@@ -741,6 +816,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         divine: div_display,
         aged,
         roll_pct: roll_pct_out,
+        roll_max_pct: roll_max_out,
         has_spike: spike_out,
         trend_pct,
         total,
@@ -772,26 +848,54 @@ pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found, usual_sockets: 
         return None;
     }
     let q = plan.query(it, shop, found.relaxed);
-    let plain_filters = q["query"]["filters"].as_object()?.iter().all(|(g, f)| {
-        f["filters"].as_object().is_some_and(|f| f.iter().all(|(k, v)| g == "misc_filters" && k == "corrupted" && v["option"] == "false"))
-    });
+    let filters_obj = q["query"]["filters"].as_object()?;
+    let has_corrupted_false = filters_obj
+        .get("misc_filters")
+        .and_then(|g| g["filters"].as_object())
+        .and_then(|f| f.get("corrupted"))
+        .is_some_and(|v| v["option"] == "false");
+    let plain_filters = has_corrupted_false
+        && filters_obj.iter().all(|(g, f)| {
+            f["filters"].as_object().is_some_and(|f| f.iter().all(|(k, v)| g == "misc_filters" && k == "corrupted" && v["option"] == "false"))
+        });
     let mut rolled = q["query"]["stats"].as_array()?.iter().any(|g| g["filters"].as_array().is_some_and(|f| !f.is_empty()));
     if rolled {
         let on: Vec<_> = plan.rows.iter().filter(|r| r.on && !r.fixed && r.kind != Kind::Skill && matches!(r.target, Target::Stat(_))).collect();
-        let luck: Vec<f32> = on.iter().filter_map(|r| r.luck()).collect();
-        let good = luck.iter().filter(|l| **l >= LUCKY).count();
-        if on.iter().any(|r| r.random) || luck.len() < on.len() {
+        if on.iter().any(|r| r.random || !r.own || r.luck().is_none()) {
             return None;
-        } else if luck.iter().all(|l| *l <= 1.0 - LUCKY) && (!plan.chosen || luck.is_empty()) {
+        }
+        // Кворум считаем по ВСЕМ неслитым роллимым собственным аффиксам/имплиситам предмета (включая Sect::Total).
+        let luck: Vec<f32> = plan
+            .rows
+            .iter()
+            .filter(|r| r.own && !r.fixed && !r.random && (r.kind.is_affix() || r.kind == Kind::Implicit) && !r.merged && r.roll.is_some())
+            .filter_map(|r| r.luck())
+            .collect();
+        if luck.is_empty() {
+            return None;
+        }
+        let good = luck.iter().filter(|l| **l >= LUCKY).count();
+        if luck.iter().all(|l| *l <= 1.0 - LUCKY) && !plan.chosen {
             rolled = false;
         } else if good * 4 < luck.len() * 3 {
             return None;
         }
     }
-    if !plain_filters || (rolled && found.relaxed > 0) || found.list.len() < if rolled { 3 } else { 2 } {
+    let honest: Vec<_> = found
+        .list
+        .iter()
+        .filter(|l| {
+            !l.item.mirrored
+                && !l.item.twice_corrupted
+                && !l.item.sanctified
+                && matches!(l.currency.as_str(), "exalted" | "divine")
+        })
+        .cloned()
+        .collect();
+    if !plain_filters || (rolled && found.relaxed > 0) || honest.len() < if rolled { 3 } else { 2 } {
         return None;
     }
-    let price = estimate(&found.list[..found.list.len().min(10)], found.total, 0)?.ex;
+    let price = estimate(&honest[..honest.len().min(10)], found.total, 0)?.ex;
     let exp_s = expected_sockets(it, usual_sockets.map(|s| s as i8));
     let extra_sockets = exp_s.is_some_and(|s| it.sockets > s);
     let has_skill_filter = plan.rows.iter().any(|r| r.on && r.kind == Kind::Skill);
@@ -882,6 +986,7 @@ pub struct Guess {
     pub draft: bool,
     pub unsold: bool,
     pub thin: bool,
+    pub noisy: bool,
     pub days: u64,
 }
 
@@ -914,9 +1019,10 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                     match quotes.get(league, n, now) {
                         Some(q) => {
                             let v2 = q.v2.as_ref();
+                            let market_ok = market.league == league && market.divine > 0.0;
                             let scale = |x: f32| -> f32 {
                                 if let Some(v) = v2 {
-                                    if v.snap_div > 0.0 && market.divine > 0.0 && (market.divine / v.snap_div) > 0.15 {
+                                    if v.snap_div > 0.0 && market_ok && (market.divine / v.snap_div) > 0.15 {
                                         return crate::maps::div_ramp(x as f64, v.snap_div as f64, market.divine as f64) as f32;
                                     }
                                 }
@@ -926,7 +1032,7 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                             let high = if q.low > 0.0 { scale(q.high.max(q.low)) } else { 0.0 };
                             let age = now.saturating_sub(q.when);
                             let old_age = if let Some(v) = v2 {
-                                let div_ref = if market.divine > 0.0 { market.divine } else if v.snap_div > 0.0 { v.snap_div } else { 300.0 };
+                                let div_ref = if market_ok { market.divine } else if v.snap_div > 0.0 { v.snap_div } else { 300.0 };
                                 let high_tier = (0.35 * div_ref).max(100.0);
                                 if high >= high_tier {
                                     60 * HOUR
@@ -945,7 +1051,8 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                                 draft: q.draft && q.low > 0.0,
                                 unsold: q.low <= 0.0,
                                 thin: v2.is_some_and(|v| v.total > 0 && v.total < 5),
-                                days: if age > old_age { (age / 86400).max(1) } else { 0 },
+                                noisy: v2.is_some_and(|v| v.high_noisy || v.high_stale || v.has_random_mod || v.high_missing),
+                                days: if age >= old_age { (age / 86400).max(1) } else { 0 },
                             }
                         }
                         None => Guess { name, ..Default::default() },
