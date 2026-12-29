@@ -60,7 +60,20 @@
 
 <section class="exp" id="expedition">
   <div class="bg-plate" aria-hidden="true"></div>
-  <div class="in">
+  <canvas class="amb-fx" data-amb="expedition" aria-hidden="true"></canvas>
+  <div class="in-wide">
+    <div class="sec-head exp-head">
+      <div>
+        <h2>Какую награду экспедиции взять</h2>
+        <p>Открой у останца книгу «Рунотворческие комбинации», наведи на неё курсор и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа прочитает названия, проставит цены прямо у строк и соберёт сводку рядом.</p>
+      </div>
+      <div class="demo-bar exp-tabs" role="tablist" aria-label="Примеры книги экспедиции">
+        <button class="chip is-on" type="button" role="tab" aria-selected="true" data-exp="jackpot">Джекпот · 1 div</button>
+        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="chaos">Сфера хаоса · 41 ex</button>
+        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="armor">Детали доспеха</button>
+        <button class="chip replay" type="button" data-exp-replay aria-label="Повторить анимацию экспедиции">↻ Повторить</button>
+      </div>
+    </div>
     <div class="exp-demo" data-phase="ready">
       <div class="exp-stage">
         <div class="exp-book">
@@ -69,29 +82,27 @@
           <div class="scan-line" aria-hidden="true"></div>
           <span class="demo-keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
         </div>
-        <div class="exp-ov">
-          <img class="ov-img" src="img/demo/exp-jackpot-ov.webp" width="324" height="260" loading="lazy" alt="Окно WraeScope: список наград экспедиции с ценами и выделенной дорогой строкой">
+        <div class="exp-side">
+          <div class="exp-ov">
+            <img class="ov-img" src="img/demo/exp-jackpot-ov.webp" width="324" height="260" loading="lazy" alt="Окно WraeScope: список наград экспедиции с ценами и выделенной дорогой строкой">
+          </div>
+          <ul class="rit-facts exp-facts">
+            <li><b>Цены прямо у строк</b> — самые выгодные комбинации сразу подсвечены золотом и вынесены наверх</li>
+            <li><b>Счёт стеков целиком</b> — у 2× или 3× наград видны и общая сумма, и цена за штуку</li>
+            <li><b>Дочитывание при прокрутке</b> — прокрути длинную книгу и нажми <kbd>Alt</kbd>+<kbd>E</kbd> ещё раз: новые строки допишутся</li>
+          </ul>
         </div>
         <svg class="demo-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
       </div>
-      <div class="demo-bar" role="tablist" aria-label="Примеры книги экспедиции">
-        <button class="chip is-on" type="button" role="tab" aria-selected="true" data-exp="jackpot">Джекпот · 1 div</button>
-        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="chaos">Сфера хаоса · 41 ex</button>
-        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="armor">Детали доспеха</button>
-        <button class="chip replay" type="button" data-exp-replay aria-label="Повторить анимацию экспедиции">↻ Повторить</button>
-      </div>
     </div>
-    <div class="exp-copy">
-      <h2>Какую награду экспедиции взять</h2>
-      <p>Открой у останца книгу «Рунотворческие комбинации», наведи на неё курсор и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа прочитает названия, проставит цены прямо у строк и соберёт сводку рядом.</p>
-      <p>Стеки считаются целиком — сразу видно и общую цену, и цену за штуку. Если список длинный, прокрути книгу и нажми клавишу ещё раз: новые строки допишутся.</p>
-      <p class="demo-note">Настоящие кадры из Path of Exile 2 и живого оверлея WraeScope.</p>
-    </div>
+    <p class="demo-note sec-caption">Настоящие кадры из Path of Exile 2 и живого оверлея WraeScope — с полным скроллом и иконками сфер.</p>
   </div>
 </section>
 
 <section class="ocean" id="ocean">
-  <div class="in">
+  <div class="bg-plate" aria-hidden="true"></div>
+  <canvas class="amb-fx" data-amb="ocean" aria-hidden="true"></canvas>
+  <div class="in-wide">
     <div class="ocean-head">
       <div>
         <h2>Неизведанные воды — ещё до&nbsp;клика</h2>
@@ -136,7 +147,9 @@
 </section>
 
 <section class="ritual" id="ritual">
-  <div class="in">
+  <div class="bg-plate" aria-hidden="true"></div>
+  <canvas class="amb-fx" data-amb="ritual" aria-hidden="true"></canvas>
+  <div class="in-wide">
     <div class="rit-head">
       <div>
         <h2>Весь алтарь ритуала — одним нажатием</h2>
@@ -177,7 +190,9 @@
 </section>
 
 <section class="unid" id="unid">
-  <div class="in">
+  <div class="bg-plate" aria-hidden="true"></div>
+  <canvas class="amb-fx" data-amb="unid" aria-hidden="true"></canvas>
+  <div class="in-wide">
     <div class="uid-head">
       <div>
         <h2>Неопознанный уник? Узнает сам по&nbsp;иконке</h2>
@@ -215,7 +230,8 @@
 
 <section class="lots" id="lots">
   <div class="bg-plate" aria-hidden="true"></div>
-  <div class="in">
+  <canvas class="amb-fx" data-amb="lots" aria-hidden="true"></canvas>
+  <div class="in-wide lots-grid">
     <div>
       <h2>Лот целиком, со всеми свойствами</h2>
       <p>Щёлкни по лоту в списке, и он раскроется прямо в окне. Видно, за что просят такую цену и чем чужая вещь лучше твоей.</p>

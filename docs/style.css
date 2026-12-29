@@ -18,7 +18,7 @@
   --gold-hi:#ffe7ad;
   --red:#5c1614;
   --ink:#24160f;
-  --w:clamp(330px,28vw,430px);
+  --w:clamp(340px,28vw,480px);
 }
 *{box-sizing:border-box;min-width:0}
 html{scroll-behavior:smooth;scroll-padding-top:24px;background:var(--ground)}
@@ -31,7 +31,8 @@ p{margin:0;max-width:62ch;text-wrap:pretty}
 img{display:block;max-width:100%;height:auto}
 a{color:inherit;text-underline-offset:.2em}
 :focus-visible{outline:3px solid #ffe3a3;outline-offset:4px;border-radius:4px}
-.in{max-width:1200px;margin:auto;padding:0 max(5vw,20px);position:relative;z-index:1}
+.in{max-width:1240px;margin:auto;padding:0 clamp(20px,4vw,56px);position:relative;z-index:2}
+.in-wide{max-width:min(1680px,95vw);margin:auto;padding:0 clamp(18px,2.8vw,48px);position:relative;z-index:2}
 section{position:relative}
 main{overflow:clip}
 
@@ -40,7 +41,7 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 
 /* Верхняя шапка */
 .top{position:absolute;z-index:10;inset:0 0 auto;background:linear-gradient(180deg,#0c0809e8 0%,#0c080988 65%,#0c080900 100%);pointer-events:none}
-.top-in{display:flex;align-items:center;gap:clamp(16px,2.2vw,32px);padding:20px max(5vw,20px);max-width:1520px;margin:auto;pointer-events:auto}
+.top-in{display:flex;align-items:center;gap:clamp(16px,2.2vw,32px);padding:20px clamp(20px,3vw,48px);max-width:1680px;margin:auto;pointer-events:auto}
 .logo{display:flex;align-items:center;gap:10px;font:400 27px/1 Forum,serif;text-decoration:none;margin-right:auto;letter-spacing:.02em;text-shadow:0 2px 12px #000b}
 .logo img{filter:drop-shadow(0 0 10px #e9b45c55)}
 .top nav{display:flex;gap:clamp(14px,1.7vw,24px)}
@@ -59,11 +60,11 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .hero-band::before{content:"";position:absolute;z-index:-1;inset:0;pointer-events:none;background:
   radial-gradient(62% 76% at 18% 46%,#0e090a99 0%,#0e090a44 58%,#0e090a00 100%),
   linear-gradient(180deg,#120d0f99 0%,#120d0f00 16%,#120d0f00 80%,#120d0f 100%)}
-.hero-band::after{content:"";position:absolute;z-index:1;inset:auto 0 0;height:1px;background:linear-gradient(90deg,transparent 0%,#c9984c55 25%,#f2cf8477 50%,#c9984c55 75%,transparent 100%);pointer-events:none}
+.hero-band::after{content:"";position:absolute;z-index:1;inset:auto 0 0;height:1px;background:linear-gradient(90deg,transparent 0%,#c9984c28 28%,#f2cf8438 50%,#c9984c28 72%,transparent 100%);pointer-events:none}
 .fx{position:absolute;z-index:-1;inset:0;width:100%;height:100%;pointer-events:none}
 
 /* Hero секция */
-.hero{position:relative;z-index:2;display:grid;grid-template-columns:minmax(0,1fr) var(--w);align-items:center;column-gap:clamp(150px,13vw,220px);max-width:1520px;margin:auto;padding:clamp(118px,11vw,160px) max(5vw,20px) clamp(86px,9vw,138px)}
+.hero{position:relative;z-index:2;display:grid;grid-template-columns:minmax(0,1fr) var(--w);align-items:center;column-gap:clamp(150px,13vw,220px);max-width:min(1680px,95vw);margin:auto;padding:clamp(118px,10vw,156px) clamp(20px,3.2vw,56px) clamp(86px,8vw,130px)}
 .say{max-width:560px;text-shadow:0 2px 22px #0a0607e6}
 .say p{font-size:21px;margin:24px 0 34px;max-width:25em;color:#f1e3c6}
 .say .meta{font-size:17px;color:var(--dim);margin:20px 0 0}
@@ -109,23 +110,28 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .still{position:absolute;z-index:5;left:max(5vw,20px);bottom:18px;font:500 16px/1 "Alegreya Sans",sans-serif;color:var(--dim);background:#120d0fcc;border:1px solid #d9a9592e;border-radius:6px;padding:12px 15px;cursor:pointer;backdrop-filter:blur(4px);transition:color .18s,border-color .18s}
 .still:hover{color:var(--bone);border-color:#d9a95966}
 
-/* Вторичные фоновые слои с лёгким скролл-параллаксом */
-.bg-plate{position:absolute;z-index:0;inset:-10% 0;background-size:cover;background-position:50% 50%;pointer-events:none;transform:translate3d(0,0,0) scale(1.06)}
+/* Вторичные полноширинные панорамные фоны с плавным скролл-параллаксом и лёгкими живыми эффектами */
+.bg-plate{position:absolute;z-index:0;inset:-12% 0;background-size:cover;background-position:50% 50%;pointer-events:none;transform:translate3d(0,0,0) scale(1.06)}
+.amb-fx{position:absolute;z-index:1;inset:0;width:100%;height:100%;pointer-events:none;opacity:.96;transition:opacity .45s ease}
+.calm .amb-fx{opacity:.42}
 
-/* Секция Экспедиции — живая книга + реальный оверлей */
-.exp{overflow:clip;background:#3e0f0e;border-bottom:1px solid #c9984c38}
+/* Секция Экспедиции — полноширинная панорамная книга + крупный оверлей */
+.exp{overflow:clip;background:#260908;border-bottom:1px solid #c9984c2e}
 .exp .bg-plate{background-image:url(img/bg-expedition.webp)}
-.exp::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(80% 100% at 28% 50%,#7c1d1838 0%,#1a0606b0 100%),linear-gradient(180deg,#120d0f88 0%,transparent 16%,transparent 84%,#0c1112cc 100%)}
-.exp .in,.lots .in{display:grid;align-items:center;gap:clamp(36px,6vw,84px);padding-block:clamp(68px,8.5vw,124px)}
-.exp .in{grid-template-columns:minmax(0,1.22fr) minmax(0,.88fr)}
-.exp p,.lots p,.ocean p,.ritual p,.unid p{margin-top:20px;font-size:20px}
-.exp h2,.lots h2,.ocean h2,.ritual h2,.unid h2{text-shadow:0 2px 16px #000a}
-.demo-note{margin-top:18px;font-size:16px !important;color:#d6c0a2;opacity:.9}
+.exp::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(75% 85% at 50% 50%,#6a1a1622 0%,#120606b8 100%),linear-gradient(180deg,#120d0fbb 0%,transparent 14%,transparent 84%,#0a1214cc 100%)}
+.exp .in-wide{padding-block:clamp(68px,6.5vw,108px)}
+.exp-head,.ocean-head,.rit-head,.uid-head{display:grid;grid-template-columns:minmax(0,1.25fr) auto;gap:22px 44px;align-items:end;margin-bottom:28px}
+.exp-head p,.ocean-head p,.rit-head p,.uid-head p{max-width:62ch}
+.exp-tabs,.rit-tabs{margin-top:0;flex-wrap:nowrap}
+.exp p,.lots p,.ocean p,.ritual p,.unid p{margin-top:18px;font-size:20px}
+.exp h2,.lots h2,.ocean h2,.ritual h2,.unid h2{text-shadow:0 2px 20px #000c}
+.demo-note{margin-top:18px;font-size:16.5px !important;color:#d6c0a2;opacity:.92}
 .demo-note b{color:#ffe4a6;font-weight:700}
+.sec-caption{text-align:center;margin-inline:auto;max-width:74ch !important}
 
 .exp-demo{position:relative}
-.exp-stage{position:relative;display:grid;grid-template-columns:minmax(0,1.42fr) minmax(0,.86fr);gap:14px;align-items:start;padding:14px;border-radius:14px;background:linear-gradient(155deg,#1d1413d8,#0e090ae6);border:1px solid #d9a95944;box-shadow:0 0 0 1px #000b,0 32px 76px #000c,0 0 56px #2a0a0799}
-.exp-book{position:relative;border-radius:9px;overflow:hidden;border:1px solid #b58d4a55;background:#16110e;box-shadow:0 18px 42px #000c}
+.exp-stage{position:relative;display:grid;grid-template-columns:minmax(0,1.32fr) minmax(0,.96fr);gap:clamp(18px,2vw,30px);align-items:center;padding:clamp(16px,1.7vw,26px);border-radius:16px;background:linear-gradient(155deg,#1d1211dc,#0c0708ec);border:1px solid #d9a9594c;box-shadow:0 0 0 1px #000d,0 38px 94px #000e,0 0 70px #3a0c0866;backdrop-filter:blur(4px)}
+.exp-book{position:relative;border-radius:10px;overflow:hidden;border:1px solid #b58d4a5c;background:#16110e;box-shadow:0 22px 52px #000d}
 .exp-book .book-img{width:100%;height:auto;display:block}
 .exp-book .pill-layer{position:absolute;inset:0;pointer-events:none}
 .exp-pill{position:absolute;display:block;border-radius:4px;opacity:0;transform:translate3d(-7px,0,0) scale(.72);transform-origin:left center;filter:drop-shadow(0 0 0 #ffcb6b00);transition:opacity .28s cubic-bezier(.22,1,.36,1),transform .42s cubic-bezier(.22,1.38,.36,1),filter .36s ease;will-change:transform,opacity}
@@ -134,7 +140,8 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .exp-book .scan-line{position:absolute;left:0;right:0;height:68px;top:-74px;opacity:0;pointer-events:none;background:linear-gradient(180deg,transparent 0%,#ffcb6b18 55%,#ffe6a866 86%,#fff6d8cc 97%,transparent 100%);transition:opacity .2s ease;will-change:transform,opacity}
 .exp-book .scan-line::after{content:"";position:absolute;left:0;right:0;bottom:2px;height:2px;background:linear-gradient(90deg,transparent 2%,#ffe094 20%,#fff9e0 50%,#ffe094 80%,transparent 98%);box-shadow:0 0 18px 4px #ffb83c99}
 .exp-demo[data-phase="scan"] .scan-line{opacity:1}
-.exp-ov{position:relative;border-radius:9px;overflow:hidden;border:1px solid #d9a95958;background:#13151a;box-shadow:0 24px 56px #000d,0 0 40px #e9a84024;transform-origin:left center;transition:opacity .32s cubic-bezier(.22,1,.36,1),transform .38s cubic-bezier(.22,1,.36,1);will-change:transform,opacity}
+.exp-side{display:grid;gap:20px;align-content:center}
+.exp-ov{position:relative;border-radius:10px;overflow:hidden;border:1px solid #d9a9595c;background:#13151a;box-shadow:0 28px 66px #000e,0 0 46px #e9a84028;transform-origin:left center;transition:opacity .32s cubic-bezier(.22,1,.36,1),transform .38s cubic-bezier(.22,1,.36,1);will-change:transform,opacity}
 .exp-ov .ov-img{width:100%;height:auto;display:block}
 .exp-demo[data-phase="idle"] .exp-ov,.exp-demo[data-phase="key"] .exp-ov,.exp-demo[data-phase="scan"] .exp-ov{opacity:0;transform:translate3d(-14px,4px,0) scale(.97)}
 .exp-demo[data-phase="ready"] .exp-ov{opacity:1;transform:translate3d(0,0,0) scale(1)}
@@ -143,19 +150,18 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .exp-demo[data-phase="key"] .demo-keys{opacity:1;transform:translate(-50%,-50%) scale(1)}
 .demo-cur{position:absolute;left:0;top:0;width:30px;height:30px;opacity:0;z-index:5;pointer-events:none;filter:drop-shadow(0 4px 8px #000d);transition:transform .72s cubic-bezier(.22,1,.36,1),opacity .26s ease;will-change:transform,opacity}
 
-.demo-bar{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
-.chip{font:500 16px/1 "Alegreya Sans",sans-serif;color:#e5d2b3;background:#1a0d0cc8;border:1px solid #d9a95942;border-radius:999px;padding:10px 15px;cursor:pointer;transition:background-color .18s,color .18s,border-color .18s,transform .12s}
+.demo-bar{display:flex;flex-wrap:wrap;gap:9px;margin-top:0;align-items:center}
+.chip{font:500 16px/1 "Alegreya Sans",sans-serif;color:#e8d6b8;background:#160b0ad8;border:1px solid #d9a95948;border-radius:999px;padding:11px 16px;cursor:pointer;white-space:nowrap;transition:background-color .18s,color .18s,border-color .18s,transform .12s}
 .chip:hover{border-color:#ffd78399;color:#fff2cf}
 .chip.is-on{background:#e9b45c;border-color:#ffe5a8;color:#231309;font-weight:700;box-shadow:0 4px 18px #e9a23b44}
-.chip.replay{margin-left:auto;background:#120d0fb8}
+.chip.replay{background:#120d0fcc}
 
-/* Секция Океана («Неизведанные воды») */
-.ocean{overflow:clip;background:radial-gradient(95% 85% at 50% 42%,#102a2e 0%,#0b1517 55%,#120d0f 100%);border-bottom:1px solid #c9984c38}
-.ocean::before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,#0c1112 0%,transparent 16%,transparent 82%,#120d0f 100%)}
-.ocean .in{padding-block:clamp(68px,8vw,118px)}
-.ocean-head{display:grid;grid-template-columns:minmax(0,1.25fr) auto;gap:24px 40px;align-items:end;margin-bottom:30px}
-.ocean-head p{max-width:56ch}
-.ocean-steps{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+/* Секция Океана («Неизведанные воды») — панорамный штормовой фон + гигантская карта */
+.ocean{overflow:clip;background:#081417;border-bottom:1px solid #c9984c2e}
+.ocean .bg-plate{background-image:url(img/bg-ocean.webp)}
+.ocean::before{content:"";position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(75% 80% at 50% 48%,transparent 25%,#040a0cc4 100%),linear-gradient(180deg,#091214cc 0%,transparent 14%,transparent 86%,#120d0fcc 100%)}
+.ocean .in-wide{padding-block:clamp(68px,6.5vw,108px)}
+.ocean-steps{display:flex;flex-wrap:nowrap;gap:8px;align-items:center}
 .step-pill{display:inline-flex;align-items:center;gap:7px;font:500 16px/1 "Alegreya Sans",sans-serif;color:#d6e4e2;background:#0f1d20d8;border:1px solid #76b6b848;border-radius:999px;padding:9px 14px 9px 10px;cursor:pointer;transition:background-color .2s,border-color .2s,color .2s}
 .step-pill b{display:grid;place-items:center;width:21px;height:21px;border-radius:50%;font-size:13px;background:#ffffff18;color:#cde8e6}
 .step-pill:hover{border-color:#9fe2e488;color:#fff}
@@ -183,7 +189,7 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .sea-wrap[data-tt="on"][data-step="0"] .sea-tt,.sea-wrap[data-step="1"] .sea-tt{opacity:1;transform:translate3d(0,0,0) scale(1)}
 
 /* Живой оверлей WraeScope ровно справа от карточки слухов, как в самой игре */
-.sea-ov{position:absolute;left:53.6%;top:9.2%;width:clamp(235px,29.5%,388px);border-radius:10px;overflow:hidden;border:1px solid #63b5a466;box-shadow:0 28px 68px #000f,0 0 48px #2a9d8f30,0 0 0 1px #000c;opacity:0;transform:translate3d(-14px,10px,0) scale(.96);transform-origin:left center;transition:opacity .36s cubic-bezier(.22,1,.36,1),transform .44s cubic-bezier(.22,1,.36,1);pointer-events:none;z-index:4;will-change:transform,opacity}
+.sea-ov{position:absolute;left:53.6%;top:9.2%;width:clamp(250px,29.5%,485px);border-radius:10px;overflow:hidden;border:1px solid #63b5a466;box-shadow:0 28px 68px #000f,0 0 48px #2a9d8f30,0 0 0 1px #000c;opacity:0;transform:translate3d(-14px,10px,0) scale(.96);transform-origin:left center;transition:opacity .36s cubic-bezier(.22,1,.36,1),transform .44s cubic-bezier(.22,1,.36,1);pointer-events:none;z-index:4;will-change:transform,opacity}
 .sea-ov img{width:100%;display:block}
 .sea-wrap[data-step="1"] .sea-ov{opacity:1;transform:translate3d(0,0,0) scale(1)}
 
@@ -218,16 +224,14 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .sea-compare .handle span:last-child{left:26px}
 .sea-caption{text-align:center;margin-inline:auto;max-width:74ch !important;color:#c2d4d2 !important}
 
-/* Секция Ритуала («Дары» со свечами + полноразмерный алтарь и крупная сводка) */
-.ritual{overflow:clip;background:radial-gradient(88% 95% at 50% 48%,#3a130e 0%,#1a0b0b 56%,#120d0f 100%);border-bottom:1px solid #c9984c38}
-.ritual::before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,#120d0fcc 0%,transparent 16%,transparent 84%,#120d0fcc 100%)}
-.ritual .in{padding-block:clamp(68px,8vw,118px)}
-.rit-head{display:grid;grid-template-columns:minmax(0,1.25fr) auto;gap:24px 40px;align-items:end;margin-bottom:30px}
-.rit-head p{max-width:58ch}
+/* Секция Ритуала («Дары» со свечами + панорамный фон корней и рунического круга) */
+.ritual{overflow:clip;background:#160a0a;border-bottom:1px solid #c9984c2e}
+.ritual .bg-plate{background-image:url(img/bg-ritual.webp)}
+.ritual::before{content:"";position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(75% 85% at 50% 48%,transparent 22%,#0e0506bc 100%),linear-gradient(180deg,#120d0fcc 0%,transparent 15%,transparent 85%,#0e1512cc 100%)}
+.ritual .in-wide{padding-block:clamp(68px,6.5vw,108px)}
 .rit-head b{color:var(--gold-hi)}
-.rit-tabs{margin-top:0}
 .rit-demo{position:relative}
-.rit-stage{position:relative;display:grid;grid-template-columns:minmax(0,1.34fr) minmax(0,.92fr);gap:clamp(16px,2.2vw,26px);align-items:center;padding:clamp(14px,1.8vw,22px);border-radius:14px;background:linear-gradient(155deg,#211311dd,#0e090ae8);border:1px solid #d9a95948;box-shadow:0 0 0 1px #000c,0 34px 86px #000d,0 0 68px #45140b66}
+.rit-stage{position:relative;display:grid;grid-template-columns:minmax(0,1.32fr) minmax(0,.96fr);gap:clamp(18px,2vw,30px);align-items:center;padding:clamp(16px,1.7vw,26px);border-radius:16px;background:linear-gradient(155deg,#1d100ee0,#0b0607ec);border:1px solid #d9a9594c;box-shadow:0 0 0 1px #000d,0 38px 94px #000e,0 0 74px #4a150b55;backdrop-filter:blur(4px)}
 .rit-panel{position:relative;border-radius:10px;overflow:hidden;border:1px solid #b58d4a55;background:#120c0a;box-shadow:0 20px 48px #000d}
 .rit-panel .rit-img{width:100%;height:auto;display:block}
 /* Мягкое живое мерцание свечей на краях алтаря «Дары» */
@@ -269,15 +273,14 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .rit-facts b{color:var(--gold-hi)}
 .rit-caption{text-align:center;margin-inline:auto;max-width:72ch !important}
 
-/* Секция Автоопределения неопознанных уников («По иконке») */
-.unid{overflow:clip;background:radial-gradient(92% 88% at 32% 48%,#14221c 0%,#0f1215 56%,#120d0f 100%);border-bottom:1px solid #c9984c38}
-.unid::before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,#120d0fcc 0%,transparent 16%,transparent 84%,#120d0fcc 100%)}
-.unid .in{padding-block:clamp(68px,8vw,118px)}
-.uid-head{display:grid;grid-template-columns:minmax(0,1.25fr) auto;gap:24px 40px;align-items:end;margin-bottom:30px}
-.uid-head p{max-width:58ch}
-.uid-steps{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+/* Секция Автоопределения неопознанных уников («По иконке») — панорамное обсидиановое святилище */
+.unid{overflow:clip;background:#0e1614;border-bottom:1px solid #c9984c2e}
+.unid .bg-plate{background-image:url(img/bg-unid.webp)}
+.unid::before{content:"";position:absolute;inset:0;pointer-events:none;z-index:0;background:radial-gradient(75% 85% at 50% 48%,transparent 22%,#080f0dc0 100%),linear-gradient(180deg,#0e1512cc 0%,transparent 15%,transparent 85%,#120d0fcc 100%)}
+.unid .in-wide{padding-block:clamp(68px,6.5vw,108px)}
+.uid-steps{display:flex;flex-wrap:nowrap;gap:8px;align-items:center}
 
-.uid-stage{display:grid;grid-template-columns:minmax(0,1.38fr) minmax(0,.88fr);gap:clamp(16px,2.2vw,26px);align-items:center;padding:clamp(14px,1.8vw,22px);border-radius:14px;background:linear-gradient(155deg,#161c1ad8,#0c0f12eb);border:1px solid #7ab89e42;box-shadow:0 0 0 1px #000d,0 34px 86px #000e,0 0 70px #1e523e28}
+.uid-stage{display:grid;grid-template-columns:minmax(0,1.32fr) minmax(0,.96fr);gap:clamp(18px,2.2vw,32px);align-items:center;padding:clamp(16px,1.8vw,28px);border-radius:16px;background:linear-gradient(155deg,#131b19e0,#090d10ec);border:1px solid #7ab89e4c;box-shadow:0 0 0 1px #000d,0 38px 94px #000e,0 0 76px #1c544030;backdrop-filter:blur(4px)}
 .uid-bag{position:relative;border-radius:10px;overflow:hidden;border:1px solid #b8954e4a;background:#0a0b0d;box-shadow:0 20px 52px #000d}
 .uid-bag>img{width:100%;height:auto;display:block}
 
@@ -327,7 +330,7 @@ kbd.down{transform:translateY(1px);box-shadow:0 0 0 #7d5426,0 0 24px #ffcf6a}
 .lots{overflow:clip;background:var(--stone)}
 .lots .bg-plate{background-image:url(img/bg-lots.webp)}
 .lots::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:0;background:linear-gradient(180deg,#120d0f99 0%,transparent 16%,transparent 84%,#120d0f99 100%)}
-.lots .in{grid-template-columns:minmax(0,1fr) minmax(0,600px)}
+.lots-grid{display:grid;align-items:center;gap:clamp(40px,6vw,96px);padding-block:clamp(72px,7.5vw,122px);grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr)}
 dl{margin:32px 0 0;display:grid;gap:14px}
 dt{color:var(--gold);font-weight:700;font-size:20px}
 dd{margin:0;color:var(--dim)}
@@ -406,13 +409,11 @@ footer .in{padding-block:36px 44px;display:grid;grid-template-columns:2fr 1.2fr 
   .hero-band::before{background:linear-gradient(180deg,#120d0fe8 0%,#120d0fc9 36%,#120d0f66 64%,#120d0f 100%)}
   .stage{margin-top:calc(var(--w)*.28);justify-self:center}
   .drop,.cur,.keys{display:none}
-  .exp .in,.lots .in,.ocean-head,.rit-head,.rit-stage,.uid-head,.uid-stage{grid-template-columns:minmax(0,1fr)}
-  .exp-copy{order:-1}
-  .exp-stage{grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:10px;padding:10px}
+  .exp-head,.lots-grid,.ocean-head,.rit-head,.rit-stage,.exp-stage,.uid-head,.uid-stage{grid-template-columns:minmax(0,1fr)}
+  .exp-tabs,.rit-tabs,.ocean-steps,.uid-steps{flex-wrap:wrap}
   .uid-cards{min-height:0}
-  .uid-picker{max-width:min(360px,100%)}
-  .sea-ov{left:53.5%;top:8%;width:clamp(190px,38%,320px)}
-  .chip.replay{margin-left:0}
+  .uid-picker{max-width:min(380px,100%)}
+  .sea-ov{left:53.5%;top:8%;width:clamp(190px,38%,340px)}
   .shot{margin:auto}
   .modes fieldset{grid-template-columns:minmax(0,1fr);gap:10px}
   .still{left:50%;translate:-50% 0;white-space:nowrap;bottom:14px}
