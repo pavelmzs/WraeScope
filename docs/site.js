@@ -18,7 +18,14 @@ function sprite(size, stops) {
   return c;
 }
 const MOTE = sprite(32, [[0, 'rgba(255,234,175,1)'], [.32, 'rgba(255,200,110,.55)'], [1, 'rgba(255,148,50,0)']]);
+const MOTE_TEAL = sprite(32, [[0, 'rgba(220,255,244,1)'], [.32, 'rgba(130,224,200,.52)'], [1, 'rgba(60,150,130,0)']]);
+const MOTE_SEA = sprite(32, [[0, 'rgba(226,246,255,1)'], [.35, 'rgba(132,196,216,.48)'], [1, 'rgba(42,96,122,0)']]);
+const MOTE_EMBER = sprite(32, [[0, 'rgba(255,222,150,1)'], [.3, 'rgba(255,124,48,.62)'], [1, 'rgba(170,30,12,0)']]);
 const GLOW = sprite(128, [[0, 'rgba(255,188,92,.65)'], [.3, 'rgba(232,126,44,.22)'], [1, 'rgba(180,76,22,0)']]);
+const GLOW_RED = sprite(128, [[0, 'rgba(205,58,36,.52)'], [.35, 'rgba(130,22,18,.22)'], [1, 'rgba(60,8,8,0)']]);
+const GLOW_SEA = sprite(128, [[0, 'rgba(120,206,232,.56)'], [.36, 'rgba(54,124,158,.24)'], [1, 'rgba(12,38,54,0)']]);
+const GLOW_JADE = sprite(128, [[0, 'rgba(148,228,198,.46)'], [.38, 'rgba(68,142,122,.18)'], [1, 'rgba(16,44,40,0)']]);
+const MIST = sprite(160, [[0, 'rgba(142,188,200,.24)'], [.42, 'rgba(84,126,140,.12)'], [1, 'rgba(24,48,58,0)']]);
 const FLAME = sprite(96, [[0, 'rgba(255,244,200,.95)'], [.28, 'rgba(255,176,68,.55)'], [.65, 'rgba(220,96,28,.18)'], [1, 'rgba(180,50,10,0)']]);
 
 // Глобальный указатель мыши (без искусственного авто-качания)
@@ -236,22 +243,331 @@ const scenes = [
   new Scene($('.end'), GATE_CFG)
 ];
 
-// Лёгкий скролл-параллакс для фоновых фактур секций (#expedition, #lots)
-const texPlates = $$('.exp .bg-plate, .lots .bg-plate').map(el => ({
+// Плавный скролл-параллакс для всех полноширинных панорамных фонов (#expedition, #ocean, #ritual, #unid, #lots)
+const texPlates = $$('.bg-plate').map(el => ({
   el, host: el.parentElement, cur: 0
 }));
+const plateMap = new Map(texPlates.map(p => [p.host, p]));
 function updateTextures(dt) {
   const ease = dt > 0 ? 1 - Math.exp(-dt * 7) : 1;
   const vh = innerHeight || 800;
   for (const p of texPlates) {
     const r = p.host.getBoundingClientRect();
-    if (r.bottom < -120 || r.top > vh + 120) continue;
+    if (r.bottom < -160 || r.top > vh + 160) continue;
     const progress = clamp((vh / 2 - (r.top + r.height / 2)) / ((vh + r.height) / 2), -1, 1);
-    const target = moving ? progress * 28 : 0;
+    const target = moving ? progress * 38 : 0;
     p.cur += (target - p.cur) * ease;
-    p.el.style.transform = `translate3d(0,${p.cur.toFixed(2)}px,0) scale(1.06)`;
+    p.el.style.transform = `translate3d(0,${p.cur.toFixed(2)}px,0) scale(1.07)`;
   }
 }
+
+// ---------- Лёгкие живые эффекты поверх панорамных фонов ----------
+const AMB_CFG = {
+  expedition: { iw: 1344, ih: 756, sprite: MOTE, count: 38 },
+  ocean:      { iw: 1277, ih: 725, sprite: MOTE_SEA, count: 40 },
+  ritual:     { iw: 1215, ih: 697, sprite: MOTE_EMBER, count: 44, candles: [
+    [0.028, 0.581, 0.90], [0.067, 0.515, 0.72], [0.119, 0.552, 0.68],
+    [0.934, 0.485, 1.05], [0.984, 0.565, 0.85]
+  ]},
+  unid:       { iw: 1291, ih: 731, sprite: MOTE_TEAL, count: 46 },
+  lots:       { iw: 1344, ih: 756, sprite: MOTE, count: 24, glow: [0.997, 0.481] }
+};
+
+class AmbientScene {
+  constructor(cv) {
+    this.cv = cv;
+    this.kind = cv.dataset.amb;
+    this.cfg = AMB_CFG[this.kind];
+    this.host = cv.parentElement;
+    this.plate = plateMap.get(this.host);
+    this.g = cv.getContext('2d');
+    this.t = Math.random() * 50;
+    this.visible = false;
+    this.flash = 0;
+    this.nextFlash = rnd(4.5, 9.0);
+    this.flashEcho = 0;
+    this.size();
+    new ResizeObserver(() => { this.size(); this.draw(0); }).observe(this.host);
+    new IntersectionObserver(e => { this.visible = e.at(-1).isIntersecting; wake(); }, { rootMargin: '120px' }).observe(this.host);
+  }
+  size() {
+    const r = this.cv.getBoundingClientRect();
+    this.w = Math.max(1, r.width); this.h = Math.max(1, r.height);
+    const d = Math.min(devicePixelRatio || 1, 1.5) * quality;
+    this.d = d;
+    this.cv.width = Math.round(this.w * d);
+    this.cv.height = Math.round(this.h * d);
+    const n = Math.max(12, Math.round(this.cfg.count * quality * clamp(this.w / 1440, 0.65, 1.15)));
+    this.motes = Array.from({ length: n }, () => this.makeMote({}, true));
+    if (this.kind === 'ocean') {
+      this.fogBanks = Array.from({ length: 6 }, (_, i) => ({
+        x: i * (this.w / 3.8) - this.w * 0.1,
+        y: rnd(0.28, 0.84),
+        rw: rnd(0.26, 0.44),
+        rh: rnd(0.13, 0.22),
+        spd: rnd(16, 30) * (i % 2 ? 1 : -0.8),
+        a: rnd(0.46, 0.72),
+        p: rnd(0, 7)
+      }));
+      this.glints = Array.from({ length: 18 }, () => ({
+        u: rnd(0.03, 0.97), v: rnd(0.68, 0.95),
+        w: rnd(30, 86), p: rnd(0, 7), s: rnd(1.0, 2.2)
+      }));
+    }
+  }
+  makeMote(m, anywhere = false) {
+    const k = this.kind;
+    if (k === 'ritual') {
+      // Угли чаще поднимаются с флангов (у корней и свечей) и от рунного круга внизу
+      const band = Math.random();
+      const x = band < 0.34 ? rnd(0.0, 0.24) * this.w : band < 0.68 ? rnd(0.76, 1.0) * this.w : rnd(0.22, 0.78) * this.w;
+      return Object.assign(m, {
+        x, y: anywhere ? rnd(0, this.h) : this.h + rnd(4, 24),
+        r: rnd(1.8, 4.4), vx: rnd(-9, 9), vy: -rnd(14, 34),
+        p: rnd(0, 7), s: rnd(0.9, 2.2), alt: Math.random() < 0.3
+      });
+    }
+    if (k === 'unid') {
+      // Кристальные частицы в левом и правом нефритовых лучах
+      const left = Math.random() < 0.5;
+      const x = left ? rnd(0.02, 0.40) * this.w : rnd(0.60, 0.98) * this.w;
+      return Object.assign(m, {
+        x, y: anywhere ? rnd(0.12, 0.92) * this.h : rnd(0.16, 0.58) * this.h,
+        r: rnd(1.5, 3.8), vx: (left ? 1 : -1) * rnd(7, 16), vy: rnd(3, 11),
+        p: rnd(0, 7), s: rnd(0.7, 1.8), alt: Math.random() < 0.28
+      });
+    }
+    if (k === 'ocean') {
+      return Object.assign(m, {
+        x: anywhere ? rnd(0, this.w) : -14,
+        y: rnd(0.18, 0.94) * this.h,
+        r: rnd(1.6, 4.0), vx: rnd(12, 28), vy: -rnd(2, 9),
+        p: rnd(0, 7), s: rnd(0.6, 1.5), alt: Math.random() < 0.18
+      });
+    }
+    if (k === 'lots') {
+      return Object.assign(m, {
+        x: anywhere ? rnd(0.42, 1.0) * this.w : this.w + rnd(0, 14),
+        y: anywhere ? rnd(0.12, 0.88) * this.h : rnd(0.28, 0.72) * this.h,
+        r: rnd(1.6, 3.6), vx: -rnd(8, 20), vy: -rnd(6, 16),
+        p: rnd(0, 7), s: rnd(0.6, 1.4), alt: false
+      });
+    }
+    // expedition
+    return Object.assign(m, {
+      x: anywhere ? rnd(0, this.w) : rnd(0.04, 0.96) * this.w,
+      y: anywhere ? rnd(0, this.h) : this.h + rnd(4, 22),
+      r: rnd(1.6, 4.2), vx: rnd(-8, 8), vy: -rnd(9, 24),
+      p: rnd(0, 7), s: rnd(0.6, 1.6), alt: Math.random() < 0.25
+    });
+  }
+  plateBox() {
+    const oyH = this.h * 0.12;
+    const py = this.plate ? this.plate.cur : 0;
+    return coverRect(this.w, this.h + oyH * 2, this.cfg.iw, this.cfg.ih, 0.5, 0.5, 0, py - oyH, 1.07);
+  }
+  draw(dt) {
+    const { g, w, h, d, kind } = this;
+    this.t += dt;
+    const t = this.t;
+    const box = this.plateBox();
+    const px = u => box.x + box.w * u;
+    const py = v => box.y + box.h * v;
+
+    g.setTransform(d, 0, 0, d, 0, 0);
+    g.clearRect(0, 0, w, h);
+    g.save();
+    g.globalCompositeOperation = 'lighter';
+
+    if (kind === 'expedition') {
+      const cx = px(0.50), cy = py(0.50);
+      // 1. Мягкое дыхание багрового сердца позади книги
+      const bR = Math.max(w, h) * 0.44;
+      g.globalAlpha = 0.20 + 0.06 * Math.sin(t * 0.65);
+      g.drawImage(GLOW_RED, cx - bR, cy - bR, bR * 2, bR * 2);
+
+      // 2. Очень деликатные вращающиеся латунные дуги астролябии поверх нарисованного круга
+      const r1 = box.h * 0.435, r2 = box.h * 0.345;
+      g.strokeStyle = '#e8bd6a';
+      g.lineWidth = 1.2;
+      g.globalAlpha = 0.11 + 0.03 * Math.sin(t * 0.9);
+      g.save(); g.translate(cx, cy); g.rotate(t * 0.022);
+      for (let i = 0; i < 4; i++) {
+        const a0 = i * (Math.PI / 2) + 0.12;
+        g.beginPath(); g.arc(0, 0, r1, a0, a0 + 0.92); g.stroke();
+      }
+      g.lineWidth = 1;
+      for (let i = 0; i < 24; i++) {
+        const a = i * (Math.PI / 12);
+        const len = i % 3 === 0 ? 12 : 6;
+        g.beginPath();
+        g.moveTo(Math.cos(a) * (r1 - len), Math.sin(a) * (r1 - len));
+        g.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
+        g.stroke();
+      }
+      g.restore();
+
+      g.save(); g.translate(cx, cy); g.rotate(-t * 0.03);
+      g.globalAlpha = 0.085 + 0.025 * Math.sin(t * 0.7 + 1.4);
+      g.setLineDash([14, 18]);
+      g.beginPath(); g.arc(0, 0, r2, 0, Math.PI * 2); g.stroke();
+      g.setLineDash([]);
+      g.restore();
+    }
+
+    if (kind === 'ocean') {
+      // 1. Медленные полосы морского тумана над горизонтом и водой
+      g.globalCompositeOperation = 'screen';
+      for (const b of this.fogBanks) {
+        b.x += b.spd * dt;
+        const bw = b.rw * w, bh = b.rh * h;
+        if (b.spd > 0 && b.x - bw > w + 40) b.x = -bw - 40;
+        if (b.spd < 0 && b.x + bw < -40) b.x = w + bw + 40;
+        const by = b.y * h + Math.sin(t * 0.25 + b.p) * 8;
+        g.globalAlpha = b.a * (0.78 + 0.22 * Math.sin(t * 0.35 + b.p));
+        g.drawImage(MIST, b.x - bw, by - bh, bw * 2, bh * 2);
+      }
+      g.globalCompositeOperation = 'lighter';
+
+      // 2. Редкая глухая далёкая зарница за астролябией и туманом
+      if (moving && dt > 0) {
+        this.nextFlash -= dt;
+        if (this.nextFlash <= 0) {
+          this.flash = 0.95;
+          this.flashEcho = 0.22;
+          this.nextFlash = rnd(5.5, 10.0);
+        }
+        if (this.flashEcho > 0) {
+          this.flashEcho -= dt;
+          if (this.flashEcho <= 0) this.flash = Math.max(this.flash, 0.68);
+        }
+        this.flash = Math.max(0, this.flash - dt * 1.3);
+      }
+      const ax = px(0.50), ay = py(0.42);
+      const aR = Math.max(w, h) * 0.44;
+      g.globalAlpha = 0.22 + 0.06 * Math.sin(t * 0.58) + this.flash * 0.42;
+      g.drawImage(GLOW_SEA, ax - aR, ay - aR, aR * 2, aR * 2);
+      if (this.flash > 0.02) {
+        const ringR = box.h * 0.41;
+        g.strokeStyle = 'rgba(176,232,255,0.75)';
+        g.lineWidth = 1.8;
+        g.globalAlpha = this.flash * 0.30;
+        g.beginPath(); g.arc(px(0.50), py(0.50), ringR, Math.PI * 1.06, Math.PI * 1.94); g.stroke();
+      }
+
+      // 3. Деликатные лунные блики на гребнях волн
+      g.fillStyle = '#b4e4f5';
+      for (const s of this.glints) {
+        const gx = px(s.u) + Math.sin(t * 0.72 + s.p) * 18;
+        const gy = py(s.v);
+        const tw = Math.max(0, Math.sin(t * s.s + s.p));
+        g.globalAlpha = tw * tw * (0.24 + this.flash * 0.20);
+        g.fillRect(gx - s.w / 2, gy, s.w, 1.8);
+      }
+    }
+
+    if (kind === 'ritual') {
+      // 1. Тёплое дыхание корней по краям сцены
+      const rEdge = Math.max(w, h) * 0.28;
+      g.globalAlpha = 0.22 + 0.07 * Math.sin(t * 0.9);
+      g.drawImage(GLOW_RED, px(0.05) - rEdge, py(0.54) - rEdge, rEdge * 2, rEdge * 2);
+      g.globalAlpha = 0.20 + 0.07 * Math.sin(t * 0.85 + 2.1);
+      g.drawImage(GLOW_RED, px(0.95) - rEdge, py(0.52) - rEdge, rEdge * 2, rEdge * 2);
+
+      // 2. Живое мерцание свечей строго по реальным огонькам bg-ritual.webp
+      const unit = Math.max(20, box.w * 0.042);
+      this.cfg.candles.forEach(([u, v, k], i) => {
+        const fx = px(u), fy = py(v);
+        const flick = Math.sin(t * 8.2 + i * 2.4) * 0.45 + Math.sin(t * 14.3 + i * 3.9) * 0.27 + Math.sin(t * 3.3 + i) * 0.28;
+        const halo = unit * k * (2.2 + flick * 0.28);
+        g.globalAlpha = 0.56 + flick * 0.16;
+        g.drawImage(GLOW, fx - halo, fy - halo, halo * 2, halo * 2);
+        const core = unit * k * (0.34 + flick * 0.08);
+        g.globalAlpha = 0.72 + flick * 0.2;
+        g.drawImage(FLAME, fx - core, fy - core * 1.2, core * 2, core * 2);
+      });
+
+      // 3. Пульсирующий отсвет в вырезанном рунном круге на полу
+      const rcx = px(0.50), rcy = py(0.77);
+      const rx = box.w * 0.205, ry = box.h * 0.076;
+      const pulse = 0.5 + 0.5 * Math.sin(t * 0.95);
+      g.save();
+      g.translate(rcx, rcy);
+      g.scale(1, ry / rx);
+      g.globalAlpha = 0.16 + pulse * 0.12;
+      g.drawImage(GLOW_RED, -rx * 1.1, -rx * 1.1, rx * 2.2, rx * 2.2);
+      g.strokeStyle = '#e89d58';
+      g.lineWidth = 2.0;
+      g.globalAlpha = 0.16 + pulse * 0.12;
+      g.rotate(t * 0.045);
+      g.setLineDash([18, 22]);
+      g.beginPath(); g.arc(0, 0, rx * 0.92, 0, Math.PI * 2); g.stroke();
+      g.setLineDash([]);
+      g.restore();
+    }
+
+    if (kind === 'unid') {
+      // 1. Два мягко дышащих диагональных луча нефритового света между колоннами
+      const b1 = 0.16 + 0.06 * Math.sin(t * 0.58);
+      const b2 = 0.14 + 0.05 * Math.sin(t * 0.52 + 1.9);
+      const drawShaft = (x0, y0, x1, y1, spread, alpha) => {
+        const lg = g.createLinearGradient(x0, y0, x1, y1);
+        lg.addColorStop(0, `rgba(168,236,214,${alpha})`);
+        lg.addColorStop(0.55, `rgba(98,176,158,${alpha * 0.5})`);
+        lg.addColorStop(1, 'rgba(32,76,68,0)');
+        g.fillStyle = lg;
+        g.globalAlpha = 1;
+        g.beginPath();
+        g.moveTo(x0, y0 - spread * 0.45);
+        g.lineTo(x1 + spread * 0.35, y1 - spread);
+        g.lineTo(x1 - spread * 0.35, y1 + spread);
+        g.lineTo(x0, y0 + spread * 0.55);
+        g.closePath();
+        g.fill();
+      };
+      drawShaft(px(0.06), py(0.26), px(0.42), py(0.74), box.h * 0.18, b1);
+      drawShaft(px(0.94), py(0.24), px(0.58), py(0.74), box.h * 0.18, b2);
+
+      // 2. Мягкий нефритовый отсвет на плитах пола
+      const fR = box.w * 0.28;
+      g.globalAlpha = 0.16 + 0.05 * Math.sin(t * 0.7 + 0.8);
+      g.drawImage(GLOW_JADE, px(0.28) - fR, py(0.84) - fR * 0.4, fR * 2, fR * 0.8);
+      g.drawImage(GLOW_JADE, px(0.72) - fR, py(0.84) - fR * 0.4, fR * 2, fR * 0.8);
+
+      // 3. Едва заметный золотой перелив по позолоченным узорам колонн
+      const shimmerY = (t * 0.14) % 1;
+      const sy = py(0.22 + shimmerY * 0.56);
+      const sg = Math.sin(shimmerY * Math.PI);
+      const gr = box.w * 0.036;
+      g.globalAlpha = sg * 0.28;
+      g.drawImage(GLOW, px(0.055) - gr, sy - gr * 1.4, gr * 2, gr * 2.8);
+      g.drawImage(GLOW, px(0.945) - gr, sy - gr * 1.4, gr * 2, gr * 2.8);
+    }
+
+    if (kind === 'lots') {
+      const [u, v] = this.cfg.glow;
+      const bR = Math.max(w, h) * 0.36;
+      g.globalAlpha = 0.26 + 0.08 * Math.sin(t * 0.82) + 0.03 * Math.sin(t * 2.1);
+      g.drawImage(GLOW, px(u) - bR, py(v) - bR, bR * 2, bR * 2);
+    }
+
+    // 4. Общие парящие частицы-пылинки для каждой сцены
+    for (const m of this.motes) {
+      m.x += (m.vx + Math.sin(t * 0.55 + m.p) * 8) * dt;
+      m.y += m.vy * dt;
+      const out = m.y < -20 || m.y > h + 28 || m.x < -28 || m.x > w + 28;
+      if (out) this.makeMote(m, false);
+      const pulse = 0.35 + 0.65 * Math.sin(t * m.s + m.p);
+      g.globalAlpha = pulse * (kind === 'unid' ? 0.72 : 0.62);
+      const spr = m.alt ? MOTE : this.cfg.sprite;
+      g.drawImage(spr, m.x - m.r, m.y - m.r, m.r * 2, m.r * 2);
+    }
+
+    g.restore();
+  }
+}
+
+const ambScenes = $$('.amb-fx').map(cv => new AmbientScene(cv));
 
 let frame = 0, last = 0, slow = 0, scrollKick = 0;
 function tick(now) {
@@ -259,13 +575,15 @@ function tick(now) {
   const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
   last = now;
   const live = scenes.filter(s => s.visible);
-  live.forEach(s => s.draw(dt));
+  const liveAmb = ambScenes.filter(s => s.visible);
   updateTextures(dt);
+  live.forEach(s => s.draw(dt));
+  liveAmb.forEach(s => s.draw(dt));
 
   slow = Math.max(0, slow + (dt > 0.032 ? 1 : -1));
-  if (slow > 45 && quality > 0.55) { quality *= 0.72; slow = 0; scenes.forEach(s => s.size()); }
+  if (slow > 45 && quality > 0.55) { quality *= 0.72; slow = 0; scenes.forEach(s => s.size()); ambScenes.forEach(s => s.size()); }
 
-  if ((live.length || scrollKick > 0) && moving && !document.hidden) {
+  if ((live.length || liveAmb.length || scrollKick > 0) && moving && !document.hidden) {
     scrollKick = Math.max(0, scrollKick - dt);
     frame = requestAnimationFrame(tick);
   }
@@ -827,6 +1145,7 @@ function motion(on) {
     setUidStep(1, true);
     scenes.forEach(s => s.draw(0));
     updateTextures(0);
+    ambScenes.forEach(s => s.draw(0));
   }
 }
 still.hidden = false; still.addEventListener('click', () => motion(!moving));
