@@ -126,6 +126,7 @@ fn limiter_never_exceeds() {
 fn market_from_site_and_cache() {
     let p = Pack::load();
     let m = Market::from_site(r#"{"league":"L","latest_epoch":1798059600,"items":[{"id":"x","name":"Divine Orb","category":"currency","icon":"","price_ex":327.77,"price_div":1.0,"total_vol_ex":1,"max_stock_ex":2},{"id":"y","name":"Chaos Orb","price_ex":13.85}]}"#.as_bytes()).unwrap();
+    assert!(!m.fallback);
     assert_eq!(m.to_ex(&p, 2.0, "divine"), Some(655.54));
     assert_eq!(m.to_ex(&p, 3.0, "exalted"), Some(3.0));
     let c = Market::from_bytes(&m.to_bytes()).unwrap();
@@ -145,6 +146,36 @@ fn ggg_hour() {
     let m = Market::from_ggg(&p, &raw, "Conquerors of Wraeclast", 1797883200).unwrap();
     println!("товаров {} див {} хаос {} осквернение {:?}", m.len(), m.divine, m.chaos, m.get("Vaal Orb"));
     assert!(m.len() > 300 && m.divine > 50.0 && m.divine < 2000.0);
+}
+
+#[test]
+fn ggg_fallback_maps_lesser_runes_and_sets_flag() {
+    let p = Pack::load();
+    assert_eq!(p.meta_name("Metadata/Items/SoulCores/RuneDexterityLesser"), Some("Lesser Adept Rune"));
+    assert_eq!(p.meta_name("Metadata/Items/SoulCores/RuneColdLesser"), Some("Lesser Glacial Rune"));
+    assert_eq!(p.meta_name("Metadata/Items/SoulCores/RuneOfTheAncients16"), Some("Rune of Liberation"));
+    assert_eq!(p.meta_name("Metadata/Items/Currency/CurrencySetKalguuranSkillGemLevel6"), Some("Thaumaturgic Flux (Level 6)"));
+
+    let raw = br#"{"markets":[
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/Currency/CurrencyModValues":10,"Metadata/Items/Currency/CurrencyAddModToRare":3800}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/SoulCores/RuneDexterityLesser":10,"Metadata/Items/Currency/CurrencyAddModToRare":78}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/SoulCores/RuneColdLesser":10,"Metadata/Items/Currency/CurrencyAddModToRare":73}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/Pinnacle/BurningMonolithKeyUber1":3,"Metadata/Items/Currency/CurrencyAddModToRare":300}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/Pinnacle/PinnacleKeyUber1":3,"Metadata/Items/Currency/CurrencyAddModToRare":300}}
+    ]}"#;
+    // Лига матчится без учёта регистра; два алиаса одного имени суммируются (3 + 3 >= THIN_HOUR -> не thin).
+    let m = Market::from_ggg(&p, raw, "conquerors of wraeclast", 1798567200).unwrap();
+    assert!(m.fallback);
+    assert!((m.get("Lesser Adept Rune").unwrap() - 7.8).abs() < 0.01);
+    assert!((m.get("Lesser Glacial Rune").unwrap() - 7.3).abs() < 0.01);
+    assert!((m.get("Primary Calamity Fragment").unwrap() - 100.0).abs() < 0.01);
+    assert!(!m.thin("Primary Calamity Fragment"));
+
+    // Кэш P2M1 сохраняет совместимость со Stable и читается обратно без флага fallback.
+    let cached = Market::from_bytes(&m.to_bytes()).unwrap();
+    assert!(!cached.fallback);
+    assert!((cached.get("Lesser Adept Rune").unwrap() - 7.8).abs() < 0.01);
+    assert!((cached.get("Lesser Glacial Rune").unwrap() - 7.3).abs() < 0.01);
 }
 
 const SWORDS: &str = include_str!("swords.json");
@@ -2977,6 +3008,10 @@ fn extra_base_is_complete() {
     for x in list("phrases") {
         let (a, b): (Vec<_>, Vec<_>) = (p.stats(&crate::pack::norm(&s(&x, "text"))).collect(), p.stats(&crate::pack::norm(&s(&x, "as"))).collect());
         assert!(!a.is_empty() && a.iter().all(|m| b.iter().any(|n| m.off == n.off)), "{}", s(&x, "text"));
+    }
+    for (k, v) in extra["meta"].as_object().unwrap() {
+        let name = v.as_str().unwrap();
+        assert_eq!(p.meta_name(k), Some(name), "meta {k}");
     }
     // прежнее имя товара и прежний код биржи по-прежнему ведут к нему
     assert_eq!(p.item(Ns::Item, "Алая медь").unwrap().tag, "sanguar-resin");

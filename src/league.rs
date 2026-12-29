@@ -30,6 +30,8 @@ pub fn check(mut m: Market, asked: &str, guess: &str) -> Result<Market, String> 
 pub enum Arrived {
     /// Курсы не той лиги, что выбрана сейчас: ответ опоздал, не берём.
     Stale,
+    /// Пришёл запасной срез GGG, но у нас уже есть свежие полные курсы сайта этой же лиги — оставляем их.
+    Kept,
     /// Курсы взяты, лига прежняя.
     Same,
     /// Курсы взяты, и оказалось, что лига сайта другая: искать нужно заново.
@@ -39,14 +41,19 @@ pub enum Arrived {
 /// Пришли курсы, которые просили для лиги `asked`.
 pub fn arrive(chosen: &str, site: &mut String, market: &mut Market, asked: &str, m: Market) -> Arrived {
     let before = current(chosen, site).to_string();
-    if asked.is_empty() {
+    // Текущую лигу сайта знает только сам сайт, запасной срез GGG лишь повторяет наш guess.
+    if asked.is_empty() && !m.fallback {
         *site = m.league.clone();
     }
     let now = current(chosen, site);
-    if m.league != now {
+    if !m.league.eq_ignore_ascii_case(now) {
         return Arrived::Stale;
     }
     let moved = before != now;
+    // Не затираем свежие полные курсы сайта запасным часовым срезом GGG той же лиги.
+    if !moved && m.fallback && !market.fallback && market.len() > 0 && market.league.eq_ignore_ascii_case(now) && m.epoch.saturating_sub(market.epoch) <= 9000 {
+        return Arrived::Kept;
+    }
     *market = m;
     if moved { Arrived::Moved } else { Arrived::Same }
 }
@@ -144,5 +151,36 @@ mod tests {
         assert_eq!((site.as_str(), m.league.as_str()), ("", "Standard"));
         assert_eq!(load(b"junk").1.len(), 0);
         assert_eq!(load(b"P2L1\nabc").1.len(), 0);
+    }
+
+    #[test]
+    fn fallback_does_not_clobber_fresh_site_or_site_league() {
+        let (mut site, mut m) = (String::new(), Market::default());
+        let mut ggg = rates(DEFAULT_LEAGUE, 370);
+        ggg.epoch = 10_000;
+        ggg.fallback = true;
+        // Пока курсов нет — берём запасной GGG, но site_league от него не запоминаем.
+        assert_eq!(arrive("", &mut site, &mut m, "", ggg.clone()), Arrived::Same);
+        assert!(site.is_empty() && m.fallback && m.divine == 370.0);
+
+        // Пришли полные курсы сайта — заменяют запасной GGG и фиксируют site_league.
+        let mut from_site = rates(DEFAULT_LEAGUE, 380);
+        from_site.epoch = 10_000;
+        assert_eq!(arrive("", &mut site, &mut m, "", from_site), Arrived::Same);
+        assert_eq!((site.as_str(), m.fallback, m.divine), (DEFAULT_LEAGUE, false, 380.0));
+
+        // Повторный запасной GGG за ту же/близкую эпоху не затирает свежие курсы сайта.
+        let mut ggg2 = rates(DEFAULT_LEAGUE, 365);
+        ggg2.epoch = 13_600;
+        ggg2.fallback = true;
+        assert_eq!(arrive("", &mut site, &mut m, "", ggg2), Arrived::Kept);
+        assert!(!m.fallback && m.divine == 380.0);
+
+        // Но если курсы сайта уже устарели (> 2,5 ч), запасной GGG всё же обновляет их.
+        let mut ggg_fresh = rates(DEFAULT_LEAGUE, 390);
+        ggg_fresh.epoch = 20_000;
+        ggg_fresh.fallback = true;
+        assert_eq!(arrive("", &mut site, &mut m, "", ggg_fresh), Arrived::Same);
+        assert!(m.fallback && m.divine == 390.0);
     }
 }

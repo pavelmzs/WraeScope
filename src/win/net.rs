@@ -159,7 +159,7 @@ impl WinHttp {
         let (tx, rx) = mpsc::channel();
         let (s, m, h, p, b) = (self.0.borrow().clone(), method.to_string(), host.to_string(), path.to_string(), body.map(str::to_string));
         let started = std::thread::Builder::new().name("request".into()).stack_size(512 << 10).spawn(move || {
-            let _ = tx.send(raw(&s, &m, &h, &p, b.as_deref(), tls));
+            let _ = tx.send(raw(&s, &m, &h, &p, b.as_deref(), tls, limit));
         });
         let r = match started {
             Err(e) => Err(format!("Не удалось начать запрос: {e}")),
@@ -181,7 +181,7 @@ fn log_http(method: &str, host: &str, path: &str, r: &Result<Resp, String>, elap
     });
 }
 
-fn raw(session: &Handle, method: &str, host: &str, path: &str, body: Option<&str>, tls: bool) -> Result<Resp, String> {
+fn raw(session: &Handle, method: &str, host: &str, path: &str, body: Option<&str>, tls: bool, limit: Duration) -> Result<Resp, String> {
     let fail = |w: &str| {
         let code = unsafe { windows::Win32::Foundation::GetLastError() }.0;
         match code {
@@ -203,6 +203,12 @@ fn raw(session: &Handle, method: &str, host: &str, path: &str, body: Option<&str
         let req = Handle(WinHttpOpenRequest(con.0, &HSTRING::from(method), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) }));
         if req.0.is_null() {
             return Err(fail("Нет связи"));
+        }
+        // Для длинных фоновых запросов (сайт на Render, часовой срез GGG) даём больше времени на подключение/TLS,
+        // чтобы холодный старт не срывался на 5-секундном connect-таймауте сессии.
+        let ms = limit.as_millis().clamp(5000, 60_000) as i32;
+        if ms >= 15_000 {
+            let _ = WinHttpSetTimeouts(req.0, 5000, 12_000, 8000, ms);
         }
         let accept = if path.starts_with("/gen/image/") { "Accept: image/png" } else if path.ends_with(".exe") { "Accept: */*" } else { "Accept: application/json\r\nContent-Type: application/json" };
         let headers: Vec<u16> = accept.encode_utf16().collect();
@@ -262,7 +268,7 @@ impl Http for WinHttp {
             let (s, m, h, p, b, tx_i) = (session_handle.clone(), method.to_string(), host.to_string(), path.to_string(), body.map(str::to_string), tx.clone());
             match std::thread::Builder::new().name("request".into()).stack_size(512 << 10).spawn(move || {
                 let t = Instant::now();
-                let res = raw(&s, &m, &h, &p, b.as_deref(), true);
+                let res = raw(&s, &m, &h, &p, b.as_deref(), true, limit);
                 let _ = tx_i.send((i, res, t.elapsed()));
             }) {
                 Ok(_) => pending += 1,
@@ -334,7 +340,7 @@ fn prices(http: &WinHttp, pack: &Pack, site: &str, league: &str, guess: &str) ->
     }
     let hour = now() / 3600 * 3600;
     for back in 1..=4 {
-        let e = hour - back * 3600;
+        let Some(e) = hour.checked_sub(back * 3600) else { break };
         if let Ok(r) = http.get(&format!("https://web.poecdn.com/api/currency-exchange/poe2/{e}"), 20) {
             if r.status == 200 {
                 if let Ok(m) = Market::from_ggg(pack, &r.body, guess, e) {

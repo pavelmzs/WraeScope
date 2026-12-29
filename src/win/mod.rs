@@ -237,7 +237,8 @@ impl App {
     // ------------------------------------------------------------------ цены
     fn refresh_prices(&mut self, force: bool) {
         let now = net::now();
-        let stale = now.saturating_sub(self.market.epoch) > 9000; // биржа обновляется раз в час с задержкой
+        // биржа обновляется раз в час с задержкой; после запасного среза GGG пробуем дотянуть полные курсы с сайта через 10 мин
+        let stale = now.saturating_sub(self.market.epoch) > 9000 || self.market.fallback;
         if force || (stale && now.saturating_sub(self.asked_prices) > 600) {
             self.asked_prices = now;
             let _ = self.net.price.send(PriceJob::Prices { site: self.cfg.site.clone(), league: self.cfg.league.clone(), guess: self.league() });
@@ -1876,17 +1877,28 @@ impl App {
     fn reply(&mut self, r: Reply) {
         match r {
             Reply::Market(asked, Ok(m)) => {
-                log(&format!("курсы {}: {} товаров, божественная {}", m.league, m.len(), m.divine));
+                let src = if m.fallback { " (биржа GGG)" } else { "" };
+                log(&format!("курсы {}{src}: {} товаров, божественная {}", m.league, m.len(), m.divine));
+                let was_site = self.site_league.clone();
                 let got = league::arrive(&self.cfg.league, &mut self.site_league, &mut self.market, &asked, m);
-                let _ = std::fs::write(config::dir().join("prices.cache"), league::save(&self.site_league, &self.market));
-                self.reprice_list();
                 match got {
-                    Arrived::Stale => return log("курсы не той лиги, что выбрана, не беру"),
+                    Arrived::Stale => {
+                        if self.site_league != was_site {
+                            let _ = std::fs::write(config::dir().join("prices.cache"), league::save(&self.site_league, &self.market));
+                        }
+                        return log("курсы не той лиги, что выбрана, не беру");
+                    }
+                    Arrived::Kept => return log("оставлены свежие курсы сайта (запасной срез GGG пропущен)"),
                     Arrived::Moved => {
+                        let _ = std::fs::write(config::dir().join("prices.cache"), league::save(&self.site_league, &self.market));
+                        self.reprice_list();
                         self.switched();
                         return self.redraw();
                     }
-                    Arrived::Same => {}
+                    Arrived::Same => {
+                        let _ = std::fs::write(config::dir().join("prices.cache"), league::save(&self.site_league, &self.market));
+                        self.reprice_list();
+                    }
                 }
                 // цены пришли позже предмета: пересчитать то, что уже на экране
                 if self.visible && !self.panel.picking() {
