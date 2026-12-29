@@ -15,53 +15,206 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/Forum-400-cyrillic.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="img/hero-hall.webp" as="image" type="image/webp" media="(min-width: 641px)" fetchpriority="high">
 <link rel="stylesheet" href="style.css">
 <script>document.documentElement.classList.add("js",...matchMedia("(prefers-reduced-motion: reduce)").matches?[]:["go"])</script>
 </head>
 <body>
 <header class="top">
-  <a class="logo" href="#top"><img src="icon.svg" alt="" width="30" height="30">WraeScope</a>
-  <nav aria-label="Разделы">
-    <a href="#expedition">Экспедиция</a>
-    <a href="#lots">Лоты</a>
-    <a href="#modes">Режимы</a>
-    <a href="#install">Установка</a>
-    <a href="#faq">Вопросы</a>
-  </nav>
-  <a class="gh" href="https://github.com/pavelmzs/WraeScope">GitHub</a>
+  <div class="top-in">
+    <a class="logo" href="#top"><img src="icon.svg" alt="" width="30" height="30">WraeScope</a>
+    <nav aria-label="Разделы">
+      <a href="#expedition">Экспедиция</a>
+      <a href="#ocean">Океан</a>
+      <a href="#ritual">Ритуал</a>
+      <a href="#unid">Уники</a>
+      <a href="#lots">Лоты</a>
+      <a href="#modes">Режимы</a>
+      <a href="#install">Установка</a>
+      <a href="#faq">Вопросы</a>
+    </nav>
+    <a class="gh" href="https://github.com/pavelmzs/WraeScope">GitHub</a>
+  </div>
 </header>
 
 <main id="top">
-<section class="hero">
-  <div class="say">
-    <h1>Узнай цену, <br>не выходя из игры</h1>
-    <p>Наведи курсор на предмет в Path of&nbsp;Exile&nbsp;2, нажми <button class="combo" type="button" aria-label="Alt + E: показать, как это работает"><kbd>Alt</kbd> + <kbd>E</kbd></button>, и&nbsp;рядом откроется окно с примерной ценой и похожими лотами. Попробуй прямо здесь.</p>
-    <a class="get" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope</a>
-    <p class="meta">Бесплатно, для Windows. Один файл, 1,6 МБ<span id="ver"></span></p>
-  </div>
-  <div class="stage">
-    <div class="hall" aria-hidden="true"><i class="back"></i><i class="mid"></i><i class="front"></i></div>
-    <span class="drop" aria-hidden="true">Большой меч</span>
-    <span class="keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
-    <div class="win"><div class="roll"><img src="img/window.webp" width="1092" height="2138" fetchpriority="high" alt="Окно WraeScope: свойства редкого двуручного меча, оценочная стоимость 6 божественных сфер и список похожих лотов"></div></div>
-    <svg class="cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
-  </div>
+<div class="hero-band">
+  <div class="backdrop" aria-hidden="true"><i class="plate hero-plate"></i></div>
   <canvas class="fx" aria-hidden="true"></canvas>
+  <section class="hero">
+    <div class="say">
+      <h1>Узнай цену, <br>не выходя из игры</h1>
+      <p>Наведи курсор на предмет в Path of&nbsp;Exile&nbsp;2, нажми <button class="combo" type="button" aria-label="Alt + E: показать, как это работает"><kbd>Alt</kbd> + <kbd>E</kbd></button>, и&nbsp;рядом откроется окно с примерной ценой и похожими лотами. Попробуй прямо здесь.</p>
+      <a class="get" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope</a>
+      <p class="meta">Бесплатно, для Windows. Один файл, 1,6 МБ<span id="ver"></span></p>
+    </div>
+    <div class="stage">
+      <div class="drop" aria-hidden="true"><i class="beam"></i><span>Большой меч</span></div>
+      <span class="keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
+      <div class="win"><div class="roll"><img class="base" src="img/window.webp" width="1092" height="2138" fetchpriority="high" alt="Окно WraeScope: свойства редкого двуручного меча, оценочная стоимость 6 божественных сфер и список похожих лотов"></div></div>
+      <svg class="cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
+    </div>
+  </section>
   <button class="still" type="button" hidden>Остановить анимацию</button>
-</section>
+</div>
 
 <section class="exp" id="expedition">
+  <div class="bg-plate" aria-hidden="true"></div>
   <div class="in">
-    <div class="shot list"><img src="img/expedition.webp" width="808" height="956" loading="lazy" alt="Список наград экспедиции: сверху божественная сфера, ниже сферы отмены, удачи, хаоса и другие по убыванию цены"></div>
-    <div>
+    <div class="exp-demo" data-phase="ready">
+      <div class="exp-stage">
+        <div class="exp-book">
+          <img class="book-img" src="img/demo/exp-jackpot-clean.webp" width="612" height="678" loading="lazy" alt="Открытая книга экспедиции «Рунотворческие комбинации» с рунами и ценами наград рядом со строками">
+          <div class="pill-layer" aria-hidden="true"></div>
+          <div class="scan-line" aria-hidden="true"></div>
+          <span class="demo-keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
+        </div>
+        <div class="exp-ov">
+          <img class="ov-img" src="img/demo/exp-jackpot-ov.webp" width="324" height="260" loading="lazy" alt="Окно WraeScope: список наград экспедиции с ценами и выделенной дорогой строкой">
+        </div>
+        <svg class="demo-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
+      </div>
+      <div class="demo-bar" role="tablist" aria-label="Примеры книги экспедиции">
+        <button class="chip is-on" type="button" role="tab" aria-selected="true" data-exp="jackpot">Джекпот · 1 div</button>
+        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="chaos">Сфера хаоса · 41 ex</button>
+        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="armor">Детали доспеха</button>
+        <button class="chip replay" type="button" data-exp-replay aria-label="Повторить анимацию экспедиции">↻ Повторить</button>
+      </div>
+    </div>
+    <div class="exp-copy">
       <h2>Какую награду экспедиции взять</h2>
-      <p>Открой у останца книгу «Рунотворческие комбинации», наведи на неё курсор и нажми ту же клавишу. Программа прочитает названия и покажет награды по цене: самая дорогая сверху.</p>
-      <p>Количество она учитывает: у трёх сфер хаоса будет и общая цена, и цена за штуку. Если список длинный, прокрути книгу и нажми <kbd>Alt</kbd> + <kbd>E</kbd> ещё раз, новые строки добавятся.</p>
+      <p>Открой у останца книгу «Рунотворческие комбинации», наведи на неё курсор и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа прочитает названия, проставит цены прямо у строк и соберёт сводку рядом.</p>
+      <p>Стеки считаются целиком — сразу видно и общую цену, и цену за штуку. Если список длинный, прокрути книгу и нажми клавишу ещё раз: новые строки допишутся.</p>
+      <p class="demo-note">Настоящие кадры из Path of Exile 2 и живого оверлея WraeScope.</p>
     </div>
   </div>
 </section>
 
+<section class="ocean" id="ocean">
+  <div class="in">
+    <div class="ocean-head">
+      <div>
+        <h2>Неизведанные воды — ещё до&nbsp;клика</h2>
+        <p>Наведи курсор на кораблик на Атласе и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа расшифрует «Слухи об острове», оценит кластер (S&nbsp;/&nbsp;A&nbsp;/&nbsp;B), назовёт скрытого босса и цену его дропа — ещё до того, как ты потратишь журнал.</p>
+      </div>
+      <div class="ocean-steps" role="tablist" aria-label="Шаги разведки океана">
+        <button class="step-pill is-on" type="button" data-sea-step="0"><b>1</b>Слухи</button>
+        <button class="step-pill" type="button" data-sea-step="1"><b>2</b>Alt + E</button>
+        <button class="step-pill" type="button" data-sea-step="2"><b>3</b>Клик</button>
+        <button class="step-pill" type="button" data-sea-step="3"><b>4</b>Открыто</button>
+        <button class="step-pill replay" type="button" data-sea-replay aria-label="Повторить анимацию океана">↻</button>
+      </div>
+    </div>
+    <div class="sea-wrap" data-step="0">
+      <div class="sea-frame">
+        <img class="sea-layer sea-revealed" src="img/demo/sea-revealed.webp" width="1280" height="600" loading="lazy" alt="Открытая область океана: Скорбный утёс с боссом Вораной, Выбеленная отмель и новые маршруты Атласа">
+        <div class="sea-fog-wrap" aria-hidden="true">
+          <img class="sea-layer sea-fog" src="img/demo/sea-fog.webp" width="1280" height="600" loading="lazy" alt="">
+        </div>
+        <img class="sea-layer sea-beam" src="img/demo/sea-beam.webp" width="1280" height="600" loading="lazy" alt="" aria-hidden="true">
+        <div class="sea-ship-fx" aria-hidden="true">
+          <i class="sonar"></i>
+          <i class="ripple"></i>
+        </div>
+        <span class="sea-keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
+        <svg class="sea-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
+        <div class="sea-compare" hidden>
+          <input type="range" min="0" max="100" value="0" aria-label="Сравнить туман войны и открытые острова">
+          <i class="handle" aria-hidden="true"><span>До</span><span>После</span></i>
+        </div>
+      </div>
+      <div class="sea-tt" aria-hidden="true">
+        <img src="img/demo/sea-tooltip.webp" width="496" height="478" loading="lazy" alt="Слухи об острове: Мрачна и ужасна…, Последняя из павших…">
+      </div>
+      <div class="sea-ov" aria-hidden="true">
+        <img src="img/demo/sea-overlay.webp" width="404" height="388" loading="lazy" alt="Окно WraeScope: Хороший кластер (A) · окупается — Скорбный утёс, Босс Ворана, Опыт не теряется, Осада Вораны ~37 div">
+      </div>
+      <div class="sea-badge" aria-hidden="true"><span></span></div>
+    </div>
+    <p class="demo-note sea-caption">Реальная запись Атласа: за фразой «Последняя из павших…» скрывался <b>босс Ворана</b> (Осада Вораны ≈&nbsp;37&nbsp;div, метка «Опыт не теряется») при цене журнала ~16,4&nbsp;ex — а клик по кораблику открыл всю область.</p>
+  </div>
+</section>
+
+<section class="ritual" id="ritual">
+  <div class="in">
+    <div class="rit-head">
+      <div>
+        <h2>Весь алтарь ритуала — одним нажатием</h2>
+        <p>Открой «Дары» и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа узнает предзнаменования, уникальные вещи, руны и валюту прямо по картинкам в сетке, подпишет цену на каждой ячейке и выведет отсортированный список с координатами (<b>A1</b>, <b>C4</b>).</p>
+      </div>
+      <div class="demo-bar rit-tabs" role="tablist" aria-label="Примеры алтаря ритуала">
+        <button class="chip is-on" type="button" role="tab" aria-selected="true" data-rit="omen">Омен · 158 ex</button>
+        <button class="chip" type="button" role="tab" aria-selected="false" data-rit="uniq">Уники и диапазоны</button>
+        <button class="chip replay" type="button" data-rit-replay aria-label="Повторить анимацию ритуала">↻ Повторить</button>
+      </div>
+    </div>
+    <div class="rit-demo" data-phase="ready">
+      <div class="rit-stage">
+        <div class="rit-panel">
+          <img class="rit-img" src="img/demo/rit-omen-clean.webp" width="720" height="747" loading="lazy" alt="Окно «Дары» ритуала со свечами и сеткой наград">
+          <div class="rit-candles" aria-hidden="true"><i class="c-l"></i><i class="c-r"></i></div>
+          <div class="rit-jackpot" aria-hidden="true"></div>
+          <div class="rit-pills" aria-hidden="true"></div>
+          <div class="rit-scan" aria-hidden="true"></div>
+          <span class="demo-keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
+        </div>
+        <div class="rit-side">
+          <div class="rit-ov">
+            <img class="rit-ov-img" src="img/demo/rit-omen-ov.webp" width="316" height="296" loading="lazy" alt="Окно WraeScope: Награды ритуала — A1 Предзнаменование кристаллизации правши 158 ex">
+            <i class="rit-ov-glint" aria-hidden="true"></i>
+          </div>
+          <ul class="rit-facts">
+            <li><b>Координаты A1 · C4</b> — сразу видно столбец и строку дорогого предмета в сетке даров</li>
+            <li><b>Честный коридор роллов</b> — для уников показывается вилка «от обычного до удачного»</li>
+            <li><b>Отложенные и конец шкалы</b> — серебряная рамка и полная полоса дани снизу не мешают чтению</li>
+          </ul>
+        </div>
+        <svg class="demo-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
+      </div>
+    </div>
+    <p class="demo-note rit-caption">Самая дорогая награда сразу подсвечена золотом — не нужно наводить курсор на каждую вещь по очереди.</p>
+  </div>
+</section>
+
+<section class="unid" id="unid">
+  <div class="in">
+    <div class="uid-head">
+      <div>
+        <h2>Неопознанный уник? Узнает сам по&nbsp;иконке</h2>
+        <p>В тексте предмета написано только «Алмаз · Неопознано», а на этой базе в игре 8 разных уникальных самоцветов от 1&nbsp;ex до 37&nbsp;div. Нажми <kbd>Alt</kbd> + <kbd>E</kbd> — WraeScope за пару миллисекунд сличит рисунок под курсором и сразу откроет цену именно твоего предмета.</p>
+      </div>
+      <div class="uid-steps" role="tablist" aria-label="Шаги распознавания неопознанного уника">
+        <button class="step-pill is-on" type="button" data-uid-step="0"><b>1</b>Наведение</button>
+        <button class="step-pill" type="button" data-uid-step="1"><b>2</b>По иконке</button>
+        <button class="step-pill" type="button" data-uid-step="2"><b>3</b>Все 8 на базе</button>
+        <button class="step-pill replay" type="button" data-uid-replay aria-label="Повторить анимацию распознавания уника">↻</button>
+      </div>
+    </div>
+    <div class="uid-stage" data-step="1">
+      <div class="uid-bag">
+        <img src="img/demo/uid-bag.webp" width="540" height="382" loading="lazy" alt="Неопознанный уникальный самоцвет «Алмаз» и ячейка сумки без лишнего инвентаря">
+        <div class="uid-reticle" aria-hidden="true"><i></i></div>
+        <span class="uid-keys" aria-hidden="true"><kbd>Alt</kbd><kbd>E</kbd></span>
+        <svg class="uid-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
+      </div>
+      <div class="uid-cards">
+        <div class="uid-card uid-price">
+          <img src="img/demo/uid-price-ov.webp" width="427" height="550" loading="lazy" alt="Окно WraeScope: Сердце Колодца · Алмаз, определено По иконке, оценочная стоимость ≈ 1,73 div и живые неопознанные лоты">
+          <button class="uid-spot-btn" type="button" data-uid-pick aria-label="Открыть выбор всех 8 уникальных самоцветов на базе Алмаз"></button>
+        </div>
+        <div class="uid-card uid-picker">
+          <img src="img/demo/uid-picker-ov.webp" width="316" height="375" loading="lazy" alt="Сетка выбора WraeScope: все 8 уникальных самоцветов на базе Алмаз с иконками и ценами от 1 ex до 37 div">
+          <button class="uid-back-btn" type="button" data-uid-back aria-label="Вернуться к карточке цены Сердца Колодца"></button>
+        </div>
+        <svg class="uid-card-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
+      </div>
+    </div>
+    <p class="demo-note uid-caption">Если база спорная или предмет проверяется из чата — кнопка <b>«Не тот? Выбрать (8)»</b> прямо на карточке покажет всю сетку с подсказками цен без лишних запросов к trade2.</p>
+  </div>
+</section>
+
 <section class="lots" id="lots">
+  <div class="bg-plate" aria-hidden="true"></div>
   <div class="in">
     <div>
       <h2>Лот целиком, со всеми свойствами</h2>
@@ -77,38 +230,40 @@
   </div>
 </section>
 
-<section class="modes" id="modes">
-  <div class="in">
-    <h2>Насколько похожие вещи искать</h2>
-    <p class="lead">Программа сама отмечает важные строки. Щёлкни по любой, чтобы включить её или убрать, а режимом выбери, насколько близкие числа подойдут. Вот что он сделает с мечом, у которого физический УВС 542,5.</p>
-    <fieldset>
-      <legend>Режим поиска</legend>
-      <label><input type="radio" name="mode" value="542.5"><span><b>Точное совпадение</b>от 542,5: не хуже твоей вещи</span></label>
-      <label><input type="radio" name="mode" value="515" checked><span><b>Быстрая цена</b>от 515: запас 5%, включена сразу</span></label>
-      <label><input type="radio" name="mode" value="488"><span><b>Расширенный</b>от 488: запас 10%, когда лотов мало</span></label>
-    </fieldset>
-    <div class="scale" hidden>
-      <p class="from">от <output id="from">515</output></p>
-      <div class="track" aria-hidden="true"><i class="fit"></i><i class="mine"><span>твой меч</span></i></div>
-      <p class="count"><span id="count"></span> Лоты на шкале придуманы для примера.</p>
+<div class="parchment-wrap">
+  <section class="modes" id="modes">
+    <div class="in">
+      <h2>Насколько похожие вещи искать</h2>
+      <p class="lead">Программа сама отмечает важные строки. Щёлкни по любой, чтобы включить её или убрать, а режимом выбери, насколько близкие числа подойдут. Вот что он сделает с мечом, у которого физический УВС 542,5.</p>
+      <fieldset>
+        <legend>Режим поиска</legend>
+        <label><input type="radio" name="mode" value="542.5"><span><b>Точное совпадение</b>от 542,5: не хуже твоей вещи</span></label>
+        <label><input type="radio" name="mode" value="515" checked><span><b>Быстрая цена</b>от 515: запас 5%, включена сразу</span></label>
+        <label><input type="radio" name="mode" value="488"><span><b>Расширенный</b>от 488: запас 10%, когда лотов мало</span></label>
+      </fieldset>
+      <div class="scale" hidden>
+        <p class="from">от <output id="from">515</output></p>
+        <div class="track" aria-hidden="true"><i class="fit"></i><i class="mine"><span>твой меч</span></i></div>
+        <p class="count"><span id="count"></span> Лоты на шкале придуманы для примера.</p>
+      </div>
     </div>
-  </div>
-</section>
+  </section>
 
-<section class="install" id="install">
-  <div class="in">
-    <h2>Запуск за минуту</h2>
-    <ol>
-      <li><h3>Скачай файл</h3><p>Установка не нужна. Положи <b>WraeScope.exe</b> куда удобно и запусти. Рядом с часами появится золотой кристалл.</p></li>
-      <li><h3>Включи окно без рамки</h3><p>В настройках графики игры выбери «Оконный без рамки». Поверх полноэкранного режима окно не видно.</p></li>
-      <li><h3>Нажми Alt + E</h3><p>Наведи курсор на предмет и нажми клавишу. Другую можно назначить в настройках.</p></li>
-    </ol>
-    <aside>
-      <h3>Windows показала синее окно?</h3>
-      <p>У программы нет платной цифровой подписи, поэтому Windows может написать «Система Windows защитила ваш компьютер». Нажми <b>Подробнее</b>, затем <b>Выполнить в любом случае</b>. Качай программу только отсюда или со страницы <a href="https://github.com/pavelmzs/WraeScope/releases/latest">выпусков на GitHub</a>.</p>
-    </aside>
-  </div>
-</section>
+  <section class="install" id="install">
+    <div class="in">
+      <h2>Запуск за минуту</h2>
+      <ol>
+        <li><h3>Скачай файл</h3><p>Установка не нужна. Положи <b>WraeScope.exe</b> куда удобно и запусти. Рядом с часами появится золотой кристалл.</p></li>
+        <li><h3>Включи окно без рамки</h3><p>В настройках графики игры выбери «Оконный без рамки». Поверх полноэкранного режима окно не видно.</p></li>
+        <li><h3>Нажми Alt + E</h3><p>Наведи курсор на предмет и нажми клавишу. Другую можно назначить в настройках.</p></li>
+      </ol>
+      <aside>
+        <h3>Windows показала синее окно?</h3>
+        <p>У программы нет платной цифровой подписи, поэтому Windows может написать «Система Windows защитила ваш компьютер». Нажми <b>Подробнее</b>, затем <b>Выполнить в любом случае</b>. Качай программу только отсюда или со страницы <a href="https://github.com/pavelmzs/WraeScope/releases/latest">выпусков на GitHub</a>.</p>
+      </aside>
+    </div>
+  </section>
+</div>
 
 <section class="faq" id="faq">
   <div class="in">
@@ -127,12 +282,13 @@
 </section>
 
 <section class="end">
+  <div class="backdrop" aria-hidden="true"><i class="plate gate-plate"></i></div>
+  <canvas class="fx" aria-hidden="true"></canvas>
   <div class="gate">
-    <div class="hall" aria-hidden="true"><i class="back"></i><i class="mid"></i><i class="front"></i></div>
+    <svg class="crest" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true"><path fill="#e9b45c" d="M32 4 12 26h20z"/><path fill="#ffe8b0" d="M32 4l20 22H32z"/><path fill="#c88934" d="M12 26h20v34z"/><path fill="#87541a" d="M52 26H32v34z"/></svg>
     <h2>Проверь, что у&nbsp;тебя в&nbsp;сундуке</h2>
     <a class="get" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope</a>
   </div>
-  <canvas class="fx" aria-hidden="true"></canvas>
 </section>
 </main>
 
