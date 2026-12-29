@@ -73,7 +73,6 @@ pub enum MenuAct {
     CheckClipboard,
     SetLeague(Option<String>),
     ResetLimit,
-    Sweep,
     OpenSettings,
     Reload,
     ToggleAutostart,
@@ -101,7 +100,6 @@ enum ItemId {
     CheckClipboard,
     OpenLeagues,
     ResetLimit,
-    Sweep,
     ToggleSettings,
     OpenSettings,
     Reload,
@@ -126,9 +124,6 @@ pub struct MenuSnap {
     pub league_auto: bool,
     pub leagues: Vec<String>,
     pub wait_secs: u64,
-    pub sweep_active: bool,
-    pub sweep_done: usize,
-    pub sweep_total: usize,
     pub autostart: bool,
 }
 
@@ -147,9 +142,6 @@ impl Default for MenuSnap {
             league_auto: true,
             leagues: vec![],
             wait_secs: 0,
-            sweep_active: false,
-            sweep_done: 0,
-            sweep_total: 0,
             autostart: false,
         }
     }
@@ -397,7 +389,6 @@ impl MenuInner {
                 if self.show_limit_row() {
                     h += 29.0;
                 }
-                h += 30.0; // Изучить рынок
                 h += 9.0; // разделитель
                 h += 29.0; // Настройки (аккордеон)
                 if self.settings_open {
@@ -594,23 +585,6 @@ impl MenuInner {
             });
         }
 
-        let done = self.snap.sweep_done;
-        let total = self.snap.sweep_total.max(1);
-        let sweeping = self.snap.sweep_active;
-        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-        let bar_col = if sweeping { ch_accent } else { GOOD };
-        y = self.draw_row(c, x0, y, w, 30.0, ItemId::Sweep, true, |c, r, hot| {
-            let ink = if sweeping { ch_accent } else if hot { TEXT } else { DIM };
-            draw_pie_icon(c, r.x + 15.0, r.y + r.h / 2.0, ink, frac, if hot { CARD_HOT } else { BG });
-            c.text(if sweeping { "Изучаю рынок…" } else { "Изучить рынок" }, F_ROW, Rect::new(r.x + 28.0, r.y, 128.0, r.h), Align::Left, false, TEXT);
-            let bar = Rect::new(r.x + r.w - 94.0, r.y + (r.h - 4.0) / 2.0, 42.0, 4.0);
-            c.fill(bar, 2.0, Color(LINE.0, 0.9));
-            if frac > 0.0 {
-                c.fill(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, bar_col);
-            }
-            c.text(&format!("{done}/{total}"), F_SMALL, Rect::new(r.x + r.w - 48.0, r.y, 38.0, r.h), Align::Right, false, DIM);
-        });
-
         sep(c, x0, y, w);
         y += 9.0;
 
@@ -786,7 +760,6 @@ impl MenuInner {
             }
             ItemId::CheckClipboard => MenuCmd::CloseAndAct { act: MenuAct::CheckClipboard, return_focus: self.from_overlay },
             ItemId::ResetLimit => MenuCmd::CloseAndAct { act: MenuAct::ResetLimit, return_focus: self.from_overlay },
-            ItemId::Sweep => MenuCmd::CloseAndAct { act: MenuAct::Sweep, return_focus: self.from_overlay },
             ItemId::Reload => MenuCmd::CloseAndAct { act: MenuAct::Reload, return_focus: self.from_overlay },
             ItemId::OpenSettings => MenuCmd::CloseAndAct { act: MenuAct::OpenSettings, return_focus: false },
             ItemId::Exit => MenuCmd::CloseAndAct { act: MenuAct::Exit, return_focus: false },
@@ -1563,14 +1536,6 @@ fn draw_clock_icon(c: &Canvas, cx: f32, cy: f32, col: Color, bg: Color) {
     c.dot(cx, cy, 3.2, bg);
     c.line((cx, cy - 2.2), (cx, cy), 1.2, col);
     c.line((cx, cy), (cx + 2.0, cy + 0.8), 1.2, col);
-}
-
-fn draw_pie_icon(c: &Canvas, cx: f32, cy: f32, col: Color, frac: f32, bg: Color) {
-    c.dot(cx, cy, 4.5, col);
-    c.dot(cx, cy, 3.2, bg);
-    let ang = -std::f32::consts::FRAC_PI_2 + frac.clamp(0.12, 1.0) * std::f32::consts::TAU;
-    c.line((cx, cy), (cx, cy - 2.8), 1.2, col);
-    c.line((cx, cy), (cx + ang.cos() * 2.8, cy + ang.sin() * 2.8), 1.2, col);
 }
 
 fn draw_sliders_icon(c: &Canvas, cx: f32, cy: f32, col: Color) {

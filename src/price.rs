@@ -202,6 +202,7 @@ pub struct Listing {
     /// Броня + уклонение + щит.
     pub defence: f32,
     /// Номера статов вещи.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub stats: Vec<u32>,
     /// Вся вещь — для просмотра лота.
     pub item: crate::lot::Lot,

@@ -27,7 +27,6 @@ use crate::{maps, tags, uniq};
 use config::Config;
 use crate::meta::{Store, ALL};
 use net::{log, PriceJob, Reply, TradeJob, WM_NET};
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tray_menu::{CloseReason, MenuAct, MenuEvent, MenuSnap, MenuView, WM_MENU_EVENT};
 use ui::{Act, Fresh, Hunt, More, Panel, State, LISTED, MARGIN};
@@ -100,8 +99,6 @@ struct App {
     /// Активный фоновый захват предмета: защита от повторных `Alt+E` и от открытия `HOT_EDIT`.
     copying: Option<(u32, Instant)>,
     store: Store,
-    /// Когда просили изучить класс: чтобы не повторять подряд.
-    learning: HashMap<String, u64>,
     /// Когда просили у сайта файл важности и ждём ли его сейчас.
     asked_affixes: u64,
     affixes_due: bool,
@@ -125,11 +122,6 @@ struct App {
     hunted: Vec<String>,
     picks: eval::Picks,
     game: HWND,
-    /// Время файла игры: сменилось — вышел патч, данные рынка устарели.
-    game_stamp: u64,
-    /// Сколько классов осталось в полном обходе рынка.
-    sweep: usize,
-    sweep_missed: bool,
     /// Следующий поиск — по кнопке «Обновить», недавний ответ не подходит.
     how: How,
     /// Впереди игра (или окно самой программы, открытое поверх неё).
@@ -266,11 +258,8 @@ impl App {
         }
         log(&format!("лига: {league}"));
         self.panel.league = league;
-        self.learning.clear();
         self.maps_fast_tries = 0;
         self.asked_maps = 0;
-        let _ = self.net.trade.send(TradeJob::Only(self.panel.league.clone()));
-        self.sweep = 0; // полный обход прежней лиги прекращён
         self.stop_hunt();
         self.sync_tray_menu();
         if self.panel.scan.is_some() || self.panel.waters.is_some() {
@@ -983,22 +972,14 @@ impl App {
             Some(c) => format!("важность по рынку: {} дорогих и {} дешёвых", c.hi, c.lo),
             None => String::new(),
         };
-        let Some(class) = class else { return };
-        if !matches!(it.rarity, parse::Rarity::Rare | parse::Rarity::Magic) || known.is_some_and(|c| c.fresh(now, self.game_stamp)) {
+        if class.is_none() {
             return;
         }
-        if known.is_none() {
-            self.panel.note = "изучаю рынок таких вещей…".into();
-        }
-        // сначала готовый файл сайта, и только чего в нём нет, изучаем сами
-        if self.ask_affixes() {
+        if !matches!(it.rarity, parse::Rarity::Rare | parse::Rarity::Magic) || known.is_some_and(|c| c.fresh(now, 0)) {
             return;
         }
-        let asked = self.learning.entry(class.into()).or_insert(0);
-        if now.saturating_sub(*asked) > 180 {
-            *asked = now;
-            let _ = self.net.trade.send(TradeJob::Learn { league, class: class.into(), game: self.game_stamp, urgent: true });
-        }
+        // обновляем готовый файл важности с сайта (не чаще раза в полчаса)
+        self.ask_affixes();
     }
 
     /// Попросить у сайта готовую важность аффиксов, не чаще раза в полчаса. true — ответ ещё впереди.
@@ -1145,7 +1126,7 @@ impl App {
         self.panel.net_waited = if self.panel.pace_until.is_some() { 0 } else { now_s.saturating_sub(self.net_busy) };
         if self.panel.waited > PATIENCE {
             log(&format!("поиск {}: нет ответа {PATIENCE} с, больше не жду", self.panel.gen));
-            // Поток не перезапускаем: в нём очередь изучения и учёт лимитов. Он освободится сам,
+            // Поток не перезапускаем: в нём учёт лимитов. Он освободится сам,
             // потому что новых запросов этот поиск уже не начнёт, а у начатого есть свой предел.
             self.panel.gen += 1;
             self.panel.pace_until = None;
@@ -1869,21 +1850,6 @@ impl App {
         }
     }
 
-    /// Ещё один класс полного обхода закончен: изучен или пропущен.
-    fn swept(&mut self, learned: bool) {
-        if self.sweep == 0 {
-            return;
-        }
-        self.sweep_missed = !learned || self.sweep_missed;
-        self.sweep -= 1;
-        if self.sweep == 0 {
-            let all = "Важность аффиксов посчитана для всех классов предметов.";
-            let some = "Часть классов trade2 не отдал. Их можно добрать тем же пунктом меню.";
-            self.balloon("Рынок изучен", if self.sweep_missed { some } else { all });
-        }
-        self.sync_tray_menu();
-    }
-
     fn reply(&mut self, r: Reply) {
         match r {
             Reply::Market(asked, Ok(m)) => {
@@ -1929,40 +1895,6 @@ impl App {
                     self.sync_tray_menu();
                 }
             }
-            Reply::Learning(class, steps, left) => {
-                if self.panel.plan.as_ref().and_then(|p| p.category) == Some(class.as_str()) && self.store.get(&self.league(), &class).is_none() {
-                    self.panel.note = format!("изучаю рынок таких вещей… {}%", (steps * 6).min(95));
-                } else if left == 0 || !self.visible {
-                    return;
-                }
-            }
-            Reply::Paused => {
-                if self.panel.note.starts_with("изучаю рынок") {
-                    self.panel.note = "изучение рынка на паузе, продолжу сам".into();
-                }
-            }
-            Reply::Skipped(class) => {
-                if self.panel.plan.as_ref().and_then(|p| p.category) == Some(class.as_str()) && self.store.get(&self.league(), &class).is_none() {
-                    self.panel.note = "рынок пока не изучен".into();
-                }
-                self.swept(false);
-                self.sync_tray_menu();
-            }
-            Reply::Learned(c) => {
-                let class = c.name.clone();
-                self.learning.remove(&class);
-                let here = c.league == self.league() && self.panel.plan.as_ref().and_then(|p| p.category) == Some(class.as_str());
-                let ours = c.league == self.league();
-                self.store.put(c);
-                let _ = std::fs::write(config::dir().join("market.cache"), self.store.save());
-                if ours {
-                    self.swept(true);
-                }
-                self.sync_tray_menu();
-                if here && self.visible && !self.panel.picking() && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
-                    self.reweigh();
-                }
-            }
             Reply::Affixes(s) => {
                 self.affixes_due = false;
                 match s {
@@ -1973,9 +1905,9 @@ impl App {
                             let _ = std::fs::write(config::dir().join("market.cache"), self.store.save());
                         }
                     }
-                    None => log("важность с сайта: файла нет, изучаю рынок сам"),
+                    None => log("важность с сайта: файла нет, работает встроенный список"),
                 }
-                // предмет на экране ждал этого файла: оценить по нему или начать изучать самим
+                // предмет на экране ждал этого файла: пересчитать важность по нему
                 if self.visible && !self.panel.picking() && self.panel.item.is_some() && !matches!(self.panel.state, State::Exchange(_) | State::Approx(_)) {
                     self.reweigh();
                 }
@@ -2178,9 +2110,6 @@ impl App {
         unsafe { GetWindowThreadProcessId(f, Some(&mut pid)) };
         let mine = pid == unsafe { GetCurrentProcessId() };
         if is_game(f) {
-            if self.game != f {
-                self.game_stamp = file_stamp(pid);
-            }
             self.game = f;
         }
         let want = !self.cfg.only_in_game || is_game(f) || (mine && self.hot);
@@ -2294,7 +2223,6 @@ impl App {
             }
         }
         let other_ready = std::env::current_exe().ok().is_some_and(|e| crate::update::has_channel_exe(&e, self.channel.other()));
-        let done = ALL.iter().filter(|c| self.store.get(&cur, c).is_some_and(|c| c.fresh(net::now(), self.game_stamp))).count();
         MenuSnap {
             channel: self.channel,
             version_text: crate::update::VERSION.to_string(),
@@ -2308,9 +2236,6 @@ impl App {
             league_auto: self.cfg.league.is_empty(),
             leagues,
             wait_secs: self.panel.wait(),
-            sweep_active: self.sweep > 0,
-            sweep_done: done,
-            sweep_total: ALL.len(),
             autostart: autostart(None),
         }
     }
@@ -2400,23 +2325,6 @@ impl App {
                     }
                 }
                 MenuAct::ResetLimit => self.reset_trade_limit(),
-                MenuAct::Sweep => {
-                    if self.sweep > 0 {
-                        return;
-                    }
-                    let now = net::now();
-                    let need: Vec<&str> = ALL.iter().copied().filter(|c| !self.store.get(&cur, c).is_some_and(|c| c.fresh(now, self.game_stamp))).collect();
-                    if need.is_empty() {
-                        return self.balloon("Рынок изучен", "Важность аффиксов уже свежая для всех классов предметов.");
-                    }
-                    self.sweep = need.len();
-                    self.sweep_missed = false;
-                    for c in need {
-                        let _ = self.net.trade.send(TradeJob::Learn { league: cur.clone(), class: c.into(), game: self.game_stamp, urgent: false });
-                    }
-                    self.sync_tray_menu();
-                    self.balloon("Изучаю рынок", "Иду по всем классам в фоне, небольшими запросами. Это займёт около часа, играть не мешает.");
-                }
                 MenuAct::SetLeague(choice) => {
                     self.cfg.league = choice.unwrap_or_default();
                     self.cfg.save();
@@ -2450,22 +2358,6 @@ impl App {
         self.sync_tray_menu();
         self.redraw();
         self.balloon("Таймер блокировки сброшен", "Ограничение запросов trade2 снято. Можно искать снова.");
-    }
-}
-
-/// Время изменения файла игры. Память игры не читаем, только дату её exe.
-fn file_stamp(pid: u32) -> u64 {
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
-        let mut b = [0u16; 600];
-        let mut n = b.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(b.as_mut_ptr()), &mut n).is_ok();
-        let _ = CloseHandle(h);
-        if !ok {
-            return 0;
-        }
-        let path = String::from_utf16_lossy(&b[..n as usize]);
-        std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
     }
 }
 
@@ -2854,7 +2746,6 @@ pub fn run() {
             copy_seq: 0,
             copying: None,
             store: Store::load(&std::fs::read_to_string(config::dir().join("market.cache")).unwrap_or_default()),
-            learning: HashMap::new(),
             asked_affixes: 0,
             affixes_due: false,
             quotes: {
@@ -2874,14 +2765,11 @@ pub fn run() {
             seen_items: vec![],
             pending_unid: None,
             picks: eval::Picks::default(),
-            sweep: 0,
-            sweep_missed: false,
             how: How::Auto,
             front: false,
             seen: HWND::default(),
             behind: false,
             game: HWND::default(),
-            game_stamp: 0,
             busy: 0,
             net_busy: 0,
             pos: (0, 0),

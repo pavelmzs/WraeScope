@@ -241,21 +241,38 @@ fn site_file_fills_the_gaps() {
     assert_eq!(st.merge(Store::load("<html>502</html>"), now), 0);
 }
 
-/// Рынок собирается по шагам, и оценка меча меняется так, как просил игрок.
+/// Готовые данные рынка сохраняются и меняют оценку меча так, как просил игрок.
 #[test]
 fn market_decides_what_is_strong() {
     let p = Pack::load();
-    let h = Fake::new(0);
-    let (mut l, mut c) = (Learner::new("L", "weapon.twosword", 7), Client::default());
-    let mut steps = 0;
-    let class = loop {
-        steps += 1;
-        c = Client::default(); // лимиты проверены отдельно
-        if let Some(x) = l.step(&mut c, &h, 1000).unwrap() { break x }
-        assert!(steps < 40);
+    let v: serde_json::Value = serde_json::from_str(SWORDS).unwrap();
+    let hi: Vec<Listing> = read_all(v["hi"]["result"].as_array().unwrap());
+    let lo: Vec<Listing> = read_all(v["lo"]["result"].as_array().unwrap());
+    let mut m: std::collections::BTreeMap<u32, (u16, u16)> = Default::default();
+    for (side, list) in [(true, &hi), (false, &lo)] {
+        for l in list {
+            for s in &l.stats {
+                let e = m.entry(*s).or_default();
+                if side { e.0 += 1 } else { e.1 += 1 }
+            }
+        }
+    }
+    let median = |l: &[Listing]| {
+        let mut d: Vec<f32> = l.iter().map(|x| if x.dps > 0.0 { x.dps } else { x.defence }).filter(|v| *v > 0.0).collect();
+        d.sort_by(f32::total_cmp);
+        d.get(d.len() / 2).copied().unwrap_or(0.0)
     };
-    println!("шагов {steps}: дорогих {} дешёвых {} dps {:?}", class.hi, class.lo, class.power);
-    assert!(class.hi >= 50 && class.lo >= 30 && class.power.1 > class.power.0);
+    let class = Class {
+        league: "L".into(),
+        name: "weapon.twosword".into(),
+        when: 1000,
+        game: 7,
+        hi: hi.len() as u16,
+        lo: lo.len() as u16,
+        power: (median(&lo), median(&hi)),
+        stats: m.into_iter().map(|(k, v)| (k, v.0, v.1)).collect(),
+    };
+    assert!(class.hi >= 10 && class.lo >= 10 && class.power.1 > class.power.0);
     let mut st = Store::default();
     st.put(class.clone());
     assert_eq!(Store::load(&st.save()).get("L", "weapon.twosword"), Some(&class));
@@ -359,71 +376,6 @@ impl Http for Flaky {
     }
 }
 
-/// Обрыв на каждом шаге: очередь цела, шаги не теряются, итог тот же, что без сбоев.
-#[test]
-fn study_survives_failures() {
-    let run = |fail: Option<u32>| {
-        let (h, mut s, mut t) = (Flaky::new(), Study::default(), Instant::now());
-        for c in ["weapon.twosword", "accessory.ring", "jewel"] { s.add("L", c, 7, false) }
-        let mut done = vec![];
-        for _ in 0..200 {
-            if s.len() == 0 { break }
-            if fail.is_some() {
-                h.fail.set(fail);
-                let n = s.len();
-                let secs = match s.step(&mut Client::default(), &h, 1000, t) {
-                    Some(Progress::Paused(_, secs)) => secs,
-                    Some(Progress::Done(c)) => { done.push(c); continue } // последнему шагу сеть не нужна
-                    _ => panic!("нет паузы"),
-                };
-                assert_eq!((secs, s.len()), (30, n));
-                let tries = h.tries.get();
-                assert!(s.step(&mut Client::default(), &h, 1000, t + Duration::from_secs(20)).is_none() && h.tries.get() == tries, "в паузу запросов нет");
-                t += Duration::from_secs(40);
-                h.fail.set(None);
-            }
-            if let Some(Progress::Done(c)) = s.step(&mut Client::default(), &h, 1000, t) { done.push(c) }
-        }
-        let log = h.ok.log.borrow().clone();
-        (done, log)
-    };
-    let clean = run(None);
-    assert_eq!(clean.0.len(), 3);
-    for f in [0, 429, 503] { assert!(run(Some(f)) == clean, "сбой {f}") }
-}
-
-/// Долгий обрыв: паузы растут до 10 минут, срочный класс и ожившая связь работают сразу.
-#[test]
-fn study_backs_off() {
-    let (h, mut s, mut t) = (Flaky::new(), Study::default(), Instant::now());
-    for c in ["a", "b", "c"] { s.add("L", c, 7, false) }
-    h.fail.set(Some(0));
-    let mut waits = vec![];
-    for _ in 0..7 {
-        let Some(Progress::Paused(_, w)) = s.step(&mut Client::default(), &h, 0, t) else { panic!() };
-        waits.push(w);
-        t += Duration::from_secs(w + 1);
-    }
-    assert_eq!((waits, s.len()), (vec![30, 60, 120, 240, 480, 600, 600], 3));
-    h.fail.set(None);
-    s.add("L", "c", 7, true);
-    assert_eq!(s.len(), 3);
-    s.resume();
-    assert!(matches!(s.step(&mut Client::default(), &h, 0, t), Some(Progress::Step(c, 1, 2)) if c == "c"));
-}
-
-/// Класс, который сервер отвергает, пробуем заново один раз и пропускаем, остальные идут дальше.
-#[test]
-fn study_skips_refused() {
-    let (h, mut s, t) = (Flaky::new(), Study::default(), Instant::now());
-    for c in ["bad", "good"] { s.add("L", c, 7, false) }
-    h.fail.set(Some(400));
-    assert!(matches!(s.step(&mut Client::default(), &h, 0, t), Some(Progress::Paused(..))));
-    assert!(matches!(s.step(&mut Client::default(), &h, 0, t + Duration::from_secs(40)), Some(Progress::Skipped(c, _)) if c == "bad"));
-    h.fail.set(None);
-    assert!(matches!(s.step(&mut Client::default(), &h, 0, t + Duration::from_secs(40)), Some(Progress::Step(c, 1, 0)) if c == "good"));
-}
-
 /// Просроченный поиск не делает новых запросов, а уже сделанные остаются в учёте лимитов.
 #[test]
 fn late_search_stops_and_limits_stay() {
@@ -434,39 +386,13 @@ fn late_search_stops_and_limits_stay() {
     let go = |c: &mut Client| c.search(&h, "L", &pl, &it, &Shop::default());
     go(&mut c).unwrap();
     go(&mut c).unwrap();
-    assert!(c.spare());
     let n = h.tries.get();
     c.until = Some(Instant::now());
     assert!(go(&mut c).is_err());
     assert_eq!(h.tries.get(), n);
     c.until = None;
-    go(&mut c).unwrap(); // третий поиск из пяти за 10 с: для фона запаса больше нет
-    assert!(!c.spare());
-}
-
-/// Полный обход по часам: фон занимает не больше половины каждого лимита. Правила здесь начальные,
-/// настоящие сервер присылает сам, поэтому это оценка.
-#[test]
-fn sweep_time() {
-    for (name, finds, pages, lo, hi) in [("обычно", 5, 2, 45, 60), ("редкие вещи", 7, 2, 60, 80)] {
-        let (mut s, mut f) = (Limiter::new(&[(5, 10), (15, 60), (30, 300)]), Limiter::new(&[(12, 4), (16, 12)]));
-        let start = Instant::now();
-        let (mut t, mut at) = (start, vec![]);
-        for _ in 0..ALL.len() * finds {
-            for k in 0..=pages {
-                while !(s.spare(t) && f.spare(t)) { t += Duration::from_millis(400) }
-                if k == 0 { s.hit(t); at.push(t) } else { f.hit(t) }
-                t += Duration::from_millis(900); // пауза потока и сам запрос
-            }
-        }
-        for (i, a) in at.iter().enumerate() {
-            let n = at[i..].iter().take_while(|b| b.duration_since(*a).as_secs() < 300).count();
-            assert!(n <= 15, "за 5 минут {n} поисков");
-        }
-        let min = t.duration_since(start).as_secs() / 60;
-        println!("{name}: {min} мин");
-        assert!((lo..=hi).contains(&min), "{name}: {min} мин");
-    }
+    go(&mut c).unwrap();
+    assert!(h.tries.get() > n);
 }
 
 const SPARK: &str = "The Eternal Spark\nCrystal Focus";
@@ -620,22 +546,6 @@ fn unique_implicit_and_variants() {
     assert_eq!(on.iter().filter(|r| r.random && r.text.contains("Legacy of")).count(), 4);
     assert_eq!(on.len(), 7); // ещё ячейки оберегов, мгновенное восстановление и усиление за дубликат
     println!("{}", pl.query(&it, &Shop::default(), 0));
-}
-
-/// После смены лиги очередь изучения не тратит лимиты на прежнюю.
-#[test]
-fn study_drops_old_league() {
-    let h = Fake::new(0);
-    let (mut s, mut c, t) = (Study::default(), Client::default(), Instant::now());
-    s.add("Old", "jewel", 0, false);
-    s.add("Old", "weapon.bow", 0, false);
-    assert!(s.step(&mut c, &h, 0, t).is_some());
-    s.add("New", "weapon.bow", 0, true);
-    s.only("New");
-    assert_eq!(s.len(), 1);
-    assert!(s.step(&mut c, &h, 0, t).is_some());
-    let log = h.log.borrow();
-    assert!(log.len() == 2 && log[0].0.ends_with("/Old") && log[1].0.ends_with("/New"), "{log:?}");
 }
 
 /// Тот же поиск в течение 15 минут берётся из памяти, другой фильтр, лига или возраст — нет.
@@ -1181,7 +1091,6 @@ fn many_searches_wait_for_the_button() {
     h.wait.set(None);
     assert!(matches!(go("C", How::Auto), Err(Trouble::Limit(_))));
     assert_eq!([go("C", How::Fresh), go("D", How::Auto)], [Ok(()), Ok(())]);
-    assert!(d.busy(Instant::now()) && !d.busy(Instant::now() + Duration::from_secs(12)));
 
     // серия карт (однозапросные) и серия однотипных вещей проходят при 13/15, а разные редкие уже ждут кнопку;
     // на 14/15 (остался последний слот) кнопка нужна всем, а клик всё ещё проходит.
@@ -1378,7 +1287,7 @@ fn old_searches_do_not_block() {
         l
     };
     let l = fresh("1:10:0,1:60:0,1:300:0,200:21600:0");
-    assert!(l.wait(t).is_zero() && !l.tight(t) && l.spare(t));
+    assert!(l.wait(t).is_zero() && !l.tight(t));
     // чужие запросы за минуту есть: место в 10 секундах свободно, минутное правило помнит о них
     let l = fresh("1:10:0,14:60:0,14:300:0,200:21600:0");
     assert!(l.wait(t).is_zero() && l.tight(t));
@@ -2799,10 +2708,10 @@ fn trade_limit_reset_unblocks_immediately() {
     l.hit(t);
     l.hit(t);
     l.learn(&Resp { status: 429, headers: vec![("Retry-After".into(), "120".into())], body: vec![] }, t);
-    assert!(l.wait(t).as_secs() == 120 && !l.spare(t));
+    assert!(l.wait(t).as_secs() == 120 && l.is_blocked(t));
     l.reset();
     assert_eq!(l.wait(t), Duration::ZERO);
-    assert!(l.spare(t));
+    assert!(!l.is_blocked(t) && l.can_fit(2, t));
 
     // Desk после 429 держит блокировку, но ручной сброс снимает её сразу вместе с счётчиками.
     let p = Pack::load();

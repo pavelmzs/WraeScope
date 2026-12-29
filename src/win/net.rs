@@ -4,7 +4,7 @@
 //! поэтому медленный сайт не может задержать поиск, а зависший запрос будет оборван.
 
 use crate::eval::{Plan, Shop};
-use crate::meta::{Class, Progress, Store, Study};
+use crate::meta::Store;
 use crate::pack::Pack;
 use crate::parse::Item;
 use crate::price::Market;
@@ -39,10 +39,6 @@ pub enum TradeJob {
     More { gen: u32, found: Found },
     /// Найти цены вещей из списка, по одной. Новый список заменяет прежний, пустой — отменяет.
     Names { league: String, names: Vec<String> },
-    /// Изучить рынок класса; `urgent` — раньше остальных в очереди.
-    Learn { league: String, class: String, game: u64, urgent: bool },
-    /// Выбрана эта лига: остальные из очереди изучения убрать.
-    Only(String),
     /// Вручную сбросить таймер и счётчики блокировки trade2 (например, после смены IP).
     ResetLimit,
 }
@@ -62,13 +58,6 @@ pub enum Reply {
     Named(String, String, Result<Found, Trouble>),
     /// Появились новые иконки, окно пора перерисовать.
     Icons,
-    /// Класс, сделано шагов, осталось классов в очереди.
-    Learning(String, u32, usize),
-    Learned(Class),
-    /// Сбой: изучение на паузе, очередь цела.
-    Paused,
-    /// Класс изучить нельзя, очередь пошла дальше.
-    Skipped(String),
     /// Предметы, прочитанные с экрана.
     /// Строки книги, видна ли у неё полоса прокрутки и фактический правый край карточек в координатах окна игры.
     Scan(u32, Result<Vec<crate::scan::Found>, String>, bool, Option<i32>),
@@ -461,7 +450,7 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
     Net { price, trade: start_trade(hwnd) }
 }
 
-/// Поток trade2. Поиск игрока всегда впереди, рынок изучается в промежутках и только при запасе лимита.
+/// Поток trade2. Поиск игрока всегда впереди, цены из списка ищутся в промежутках.
 pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
     let target = hwnd.0 as isize;
     let (tx, rx) = mpsc::channel::<TradeJob>();
@@ -471,7 +460,6 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
         #[cfg(feature = "demo")]
         let http = super::demo::Demo(WinHttp::new());
         let mut desk = Desk::default();
-        let mut study = Study::default();
         let (mut land, mut names) = (String::new(), std::collections::VecDeque::<String>::new());
         loop {
             let first = if !names.is_empty() {
@@ -481,28 +469,18 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(_) => return,
                 }
-            } else if study.len() == 0 {
+            } else {
                 match rx.recv() {
                     Ok(j) => Some(j),
-                    Err(_) => return,
-                }
-            } else {
-                match rx.recv_timeout(Duration::from_millis(400)) {
-                    Ok(j) => Some(j),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(_) => return,
                 }
             };
             // из накопившихся поисков нужен только последний: остальные игрок уже закрыл
             let mut work = None;
-            let woken = first.is_some();
             let mut take = |j: TradeJob, desk: &mut Desk, work: &mut Option<TradeJob>| match j {
-                TradeJob::Learn { league, class, game, urgent } => study.add(&league, &class, game, urgent),
-                TradeJob::Only(league) => study.only(&league),
                 TradeJob::Names { league, names: n } => (land, names) = (league, n.into()),
                 TradeJob::ResetLimit => {
                     desk.reset_limit();
-                    study.resume();
                     #[cfg(not(feature = "demo"))]
                     http.reset();
                     #[cfg(feature = "demo")]
@@ -548,9 +526,6 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                     desk.client.until = Some(until);
                     let r = desk.search(&http, &league, &plan, &item, &shop, how);
                     desk.client.until = None;
-                    if r.is_ok() && desk.client.status == 200 && !desk.client.fetch_blocked(Instant::now()) {
-                        study.resume();
-                    }
                     log(&match &r {
                         Ok(f) if desk.cached => format!("поиск {gen}: взят из памяти, лотов {}", f.list.len()),
                         Ok(f) => format!("поиск {gen}: найдено {}, загружено {}, мягкость {}", f.total, f.list.len(), f.relaxed),
@@ -597,28 +572,7 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                     }
                     post(target, Reply::Named(land.clone(), name, r));
                 }
-                _ => {
-                    // сразу после новой задачи ждём: следом обычно приходит поиск игрока, он важнее
-                    if woken || desk.held() || desk.busy(Instant::now()) || !desk.client.spare() || !desk.client.calm(Instant::now()) {
-                        continue;
-                    }
-                    match study.step(&mut desk.client, &http, now(), Instant::now()) {
-                        None => {}
-                        Some(Progress::Step(class, steps, left)) => post(target, Reply::Learning(class, steps, left)),
-                        Some(Progress::Done(c)) => {
-                            log(&format!("рынок {}: дорогих {}, дешёвых {}, статов {}", c.name, c.hi, c.lo, c.stats.len()));
-                            post(target, Reply::Learned(c));
-                        }
-                        Some(Progress::Paused(e, secs)) => {
-                            log(&format!("рынок: {e} Продолжу через {secs} с, в очереди {}", study.len()));
-                            post(target, Reply::Paused);
-                        }
-                        Some(Progress::Skipped(class, e)) => {
-                            log(&format!("рынок {class}: пропущен, {e}"));
-                            post(target, Reply::Skipped(class));
-                        }
-                    }
-                }
+                _ => {}
             }
         }
     });

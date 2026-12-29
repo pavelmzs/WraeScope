@@ -59,10 +59,6 @@ impl Limiter {
         w
     }
 
-    pub fn spare(&self, now: Instant) -> bool {
-        self.wait(now).is_zero() && self.rules.iter().all(|&(max, win)| self.used(now, win) * 2 < max)
-    }
-
     pub fn is_blocked(&self, now: Instant) -> bool {
         self.blocked.is_some_and(|b| b > now)
     }
@@ -294,8 +290,6 @@ pub struct Desk {
     pub client: Client,
     recent: Recent,
     hold: Option<Instant>,
-    /// Когда был последний поиск игрока, дошедший до trade2.
-    last_run: Option<Instant>,
     /// Серия однотипных предметов подряд: категория, время последнего и число подряд.
     streak: Option<(String, Instant, usize)>,
     /// Последний ответ взят из памяти.
@@ -303,8 +297,6 @@ pub struct Desk {
 }
 
 impl Desk {
-    /// Столько после поиска игрока фон не трогает trade2: на пять поисков в 10 секунд нужны все места.
-    const QUIET: Duration = Duration::from_secs(11);
     /// Пока проверки одной категории идут с паузой не дольше этого, считаем их серией (например, пачка карт).
     const SERIES: Duration = Duration::from_secs(45);
     /// Короткая пауза короткого окна (5 за 10 с), которую поток пережидает сам без ошибки и без кнопки.
@@ -359,12 +351,8 @@ impl Desk {
         (!w.is_zero() && w <= Self::PACE_MAX).then_some(w)
     }
 
-    /// Игрок только что искал: фоновое изучение рынка ждёт.
-    pub fn busy(&self, now: Instant) -> bool {
-        self.last_run.is_some_and(|t| now.duration_since(t) < Self::QUIET)
-    }
-
-    /// Ждём игрока: фоновое изучение рынка тоже стоит, чтобы не съедать освободившийся лимит.
+    /// Ждём игрока: чтобы не слать лишних запросов, пока лимит не освободится.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn held(&self) -> bool {
         self.hold.is_some()
     }
@@ -373,7 +361,6 @@ impl Desk {
     pub fn reset_limit(&mut self) {
         self.client.reset_limits();
         self.hold = None;
-        self.last_run = None;
         self.streak = None;
     }
 
@@ -413,7 +400,6 @@ impl Desk {
             return Err(Trouble::Ask);
         }
         self.record_streak(it, now);
-        self.last_run = Some(now);
         // По «Показать похожие» не тратим лишний слот лимита на повторный level 0, если его пустой/малый ответ уже свежий.
         let (start, fallback) = if plan.similar && plan.levels() > 1 {
             let exact_key = format!("{league}\n{}", plan.query(it, shop, 0));
@@ -553,16 +539,6 @@ fn trouble(status: u32, api: Option<ApiError>) -> String {
 }
 
 impl Client {
-    /// Есть ли запас для фоновых запросов: занято меньше половины каждого лимита.
-    pub fn spare(&self) -> bool {
-        self.search.spare(Instant::now()) && self.fetch.spare(Instant::now())
-    }
-
-    /// Фоновые поиски идут не чаще одного за 8 с: иначе изучение рынка съедает минутный лимит пачкой.
-    pub fn calm(&self, now: Instant) -> bool {
-        !self.asked.is_some_and(|t| now.duration_since(t) < Duration::from_secs(8))
-    }
-
     fn tight(&self, now: Instant) -> bool {
         self.search.tight(now)
     }
@@ -572,6 +548,7 @@ impl Client {
     }
 
     /// Заблокирован ли сейчас лимитер загрузки лотов (`/fetch`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn fetch_blocked(&self, now: Instant) -> bool {
         self.fetch.is_blocked(now)
     }
