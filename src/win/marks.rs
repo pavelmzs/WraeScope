@@ -72,10 +72,19 @@ impl Marks {
         if tags.is_empty() || !self.window() {
             return;
         }
-        (self.tags, self.side, self.font) = (tags, side, font.clamp(11.0, 30.0));
+        (self.tags, self.side, self.font) = (tags, side, font.clamp(9.0, 48.0));
         (self.over, self.held) = (0, true);
         self.listen(side == Side::Right);
         self.draw();
+    }
+
+    /// Обновить размер шрифта уже показанных плашек (живое превью из настроек).
+    pub fn rescale(&mut self, font: f32) {
+        let next = font.clamp(9.0, 48.0);
+        if !self.is_empty() && (next - self.font).abs() >= 0.5 {
+            self.font = next;
+            self.draw();
+        }
     }
 
     /// Те же места, новые цены.

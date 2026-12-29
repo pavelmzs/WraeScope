@@ -2675,6 +2675,89 @@ fn settings_survive_any_notepad() {
 }
 
 #[test]
+fn display_scaling_auto_adaptation_and_settings_roundtrip() {
+    use crate::settings::{auto_base_scale, effective_dpi, effective_scale, Config, DisplayCfg};
+
+    // 1. Автоадаптация: база 1080p, без двойного умножения с системным DPI Windows
+    let approx = |a: f32, b: f32| (a - b).abs() < 0.005;
+    // FullHD 1080p при 100% DPI -> 1.0 (как раньше)
+    assert!(approx(auto_base_scale(96, 1080, true), 1.0));
+    // FullHD 1080p при 125% DPI (ноутбук) -> уважает DPI Windows 1.25
+    assert!(approx(auto_base_scale(120, 1080, true), 1.25));
+    // 2K 1440p при 100% DPI -> автоадаптация 1440/1080 ≈ 1.333
+    assert!(approx(auto_base_scale(96, 1440, true), 1440.0 / 1080.0));
+    // 2K 1440p при 125% DPI -> не двоит (1.25*1.333=1.67), берёт max = 1.333
+    assert!(approx(auto_base_scale(120, 1440, true), 1440.0 / 1080.0));
+    // 2K 1440p при 150% DPI -> уважает более высокий DPI Windows = 1.50
+    assert!(approx(auto_base_scale(144, 1440, true), 1.50));
+    // 4K 2160p при 100% и 150% DPI -> 2.0 без удвоения
+    assert!(approx(auto_base_scale(96, 2160, true), 2.0));
+    assert!(approx(auto_base_scale(144, 2160, true), 2.0));
+    // Маленький экран 900p при 100% DPI -> слегка компактнее (0.833), 720p -> не мельче 0.80
+    assert!(approx(auto_base_scale(96, 900, true), 900.0 / 1080.0));
+    assert!(approx(auto_base_scale(96, 720, true), 0.80));
+    // С выключенной автоадаптацией -> строго системный DPI Windows
+    assert!(approx(auto_base_scale(96, 1440, false), 1.0));
+    assert!(approx(auto_base_scale(120, 1440, false), 1.25));
+
+    // Итоговый масштаб и DPI: автобаза × ручной множитель
+    assert!(approx(effective_scale(96, 1440, true, 1.15), (1440.0 / 1080.0) * 1.15));
+    assert!(approx(effective_dpi(96, 1440, true, 1.0), 96.0 * (1440.0 / 1080.0)));
+    // Защита от экстремальных перекосов
+    assert!(approx(effective_scale(192, 2160, true, 2.0), 3.0));
+
+    // 2. Разбор и запись settings.ini: проценты, запятые, граничные значения и совместимость со старым ini
+    let raw = "\
+        auto_scale = нет\n\
+        scale = 125%\n\
+        font_scale = 1,25\n\
+        panel_width = 115 %\n\
+        menu_scale = 0,95\n\
+        marks_scale = 140%\n";
+    let parsed = Config::parse(raw);
+    let d = parsed.display();
+    assert_eq!(
+        d,
+        DisplayCfg {
+            auto_scale: false,
+            scale: 1.25,
+            font_scale: 1.25,
+            panel_width: 1.15,
+            menu_scale: 0.95,
+            marks_scale: 1.40,
+        }
+    );
+    assert!(!d.is_default());
+    assert!(DisplayCfg::default().is_default());
+
+    let text = parsed.text();
+    assert!(text.contains("auto_scale = нет"));
+    assert!(text.contains("scale = 1.25"));
+    assert!(text.contains("font_scale = 1.25"));
+    assert!(text.contains("panel_width = 1.15"));
+    assert!(text.contains("menu_scale = 0.95"));
+    assert!(text.contains("marks_scale = 1.4"));
+    assert_eq!(Config::parse(&text), parsed);
+
+    // Ограничение диапазонов (clamp)
+    let clamped = Config::parse("scale = 99\nfont_scale = 0.1\npanel_width = 500%\nmenu_scale = 0.1\nmarks_scale = 9\n");
+    assert_eq!(clamped.scale, 2.0);
+    assert_eq!(clamped.font_scale, 0.8);
+    assert_eq!(clamped.panel_width, 1.5);
+    assert_eq!(clamped.menu_scale, 0.7);
+    assert_eq!(clamped.marks_scale, 2.0);
+
+    // Совместимость со Stable settings.ini без новых ключей: все новые поля берут значения по умолчанию
+    let legacy = Config::parse("hotkey = Alt+E\nscale = 1.1\n");
+    assert!(legacy.auto_scale);
+    assert_eq!(legacy.scale, 1.1);
+    assert_eq!(legacy.font_scale, 1.0);
+    assert_eq!(legacy.panel_width, 1.0);
+    assert_eq!(legacy.menu_scale, 1.0);
+    assert_eq!(legacy.marks_scale, 1.0);
+}
+
+#[test]
 fn odd_uniques_use_their_own_stat() {
     let pack = Pack::load();
     for (name, base, line, id) in [

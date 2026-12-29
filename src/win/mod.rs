@@ -647,23 +647,28 @@ impl App {
         }
     }
 
+    fn mark_font(&self) -> Option<(marks::Side, f32)> {
+        let game_h = {
+            let a = self.area().0;
+            (a.bottom - a.top).max(1) as f32
+        };
+        let (side, base) = match &self.spot {
+            Spot::Ritual(at, _, _) => (marks::Side::Corner, at.2 * 0.2),
+            Spot::Book(_, _) => (marks::Side::Right, (game_h * 0.457 * 0.026).round()),
+            Spot::None => return None,
+        };
+        Some((side, (base * self.cfg.marks_scale).round()))
+    }
+
     fn mark(&mut self, spot: Spot) {
         self.spot = spot;
         if !self.cfg.labels {
             return;
         }
-        let game_h = {
-            let a = self.area().0;
-            (a.bottom - a.top).max(1) as f32
-        };
-        let (side, font) = match &self.spot {
-            Spot::Ritual(at, _, _) => (marks::Side::Corner, at.2 * 0.2),
-            Spot::Book(_, _) => (marks::Side::Right, (game_h * 0.457 * 0.026).round()),
-            Spot::None => return,
-        };
+        let Some((side, font)) = self.mark_font() else { return };
         let tags = self.tags();
         log(&format!("плашек с ценой: {}", tags.len()));
-        self.marks.set(tags, side, font.round());
+        self.marks.set(tags, side, font);
         self.marks.appear(self.front || !self.from_game, self.hwnd);
         self.redraw(); // значки валют могли понадобиться впервые
     }
@@ -945,7 +950,7 @@ impl App {
         }
     }
 
-    /// Окно игры, а если её нет, то монитор под курсором; второе — его масштаб.
+    /// Окно игры, а если её нет, то монитор под курсором; второе — его системный DPI.
     fn area(&self) -> (RECT, u32) {
         let mut cur = POINT::default();
         unsafe {
@@ -953,17 +958,46 @@ impl App {
             let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(mon, &mut mi);
-            let (mut dx, mut dy) = (96, 96);
-            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let mut area = mi.rcMonitor;
+            let mut target_mon = mon;
             if !self.game.is_invalid() && IsWindow(Some(self.game)).as_bool() {
                 let (mut r, mut o) = (RECT::default(), POINT::default());
                 if GetClientRect(self.game, &mut r).is_ok() && ClientToScreen(self.game, &mut o).as_bool() && r.right > 400 {
                     area = RECT { left: o.x, top: o.y, right: o.x + r.right, bottom: o.y + r.bottom };
+                    target_mon = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
                 }
             }
+            let (mut dx, mut dy) = (96, 96);
+            let _ = GetDpiForMonitor(target_mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             (area, dx)
         }
+    }
+
+    /// Синхронизировать стиль панели, итоговый DPI холста и плашки цен с текущими настройками и монитором.
+    fn sync_display_surface(&mut self) -> (RECT, u32) {
+        self.panel.style = ui::UiStyle { font_scale: self.cfg.font_scale, panel_width: self.cfg.panel_width };
+        let (area, mon_dpi) = if self.visible && self.frame.2 > 0 && self.frame.3 > 0 {
+            let rect = RECT { left: self.frame.0, top: self.frame.1, right: self.frame.0 + self.frame.2, bottom: self.frame.1 + self.frame.3 };
+            let (mut dx, mut dy) = (96, 96);
+            unsafe {
+                let mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            }
+            (rect, dx)
+        } else {
+            self.area()
+        };
+        let ah = (area.bottom - area.top).max(1);
+        self.limit = ah - ah / 9;
+        let dpi = crate::settings::effective_dpi(mon_dpi, ah, self.cfg.auto_scale, self.cfg.scale);
+        if self.canvas.is_none() || (dpi - self.dpi).abs() > 0.5 {
+            self.dpi = dpi;
+            self.canvas = paint::Canvas::new(dpi).ok();
+        }
+        if let Some((_, font)) = self.mark_font() {
+            self.marks.rescale(font);
+        }
+        (area, mon_dpi)
     }
 
     /// Собрать фильтры заново по свежим данным рынка. Если их нет, попросить собрать.
@@ -1158,30 +1192,19 @@ impl App {
         let mut cur = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cur);
-            let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            let (mut dx, mut dy) = (96, 96);
-            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            let dpi = dx as f32 * self.cfg.scale;
-            if self.canvas.is_none() || (dpi - self.dpi).abs() > 0.5 {
-                self.dpi = dpi;
-                self.canvas = paint::Canvas::new(dpi).ok();
-            }
-            // внутри окна игры, а если её нет, то внутри монитора
-            let mut area = mi.rcMonitor;
-            if !self.game.is_invalid() && IsWindow(Some(self.game)).as_bool() {
-                let (mut r, mut o) = (RECT::default(), POINT::default());
-                if GetClientRect(self.game, &mut r).is_ok() && ClientToScreen(self.game, &mut o).as_bool() && r.right > 400 {
-                    area = RECT { left: o.x, top: o.y, right: o.x + r.right, bottom: o.y + r.bottom };
-                }
-            }
-            let ah = area.bottom - area.top;
-            self.limit = ah - ah / 9;
-            if !self.visible {
-                self.frame = area_of(area);
-                self.place = self.kept.unwrap_or(Place::usual(self.frame, cur.x));
-            }
+        }
+        let (area, mon_dpi) = self.area();
+        let ah = (area.bottom - area.top).max(1);
+        self.panel.style = ui::UiStyle { font_scale: self.cfg.font_scale, panel_width: self.cfg.panel_width };
+        let dpi = crate::settings::effective_dpi(mon_dpi, ah, self.cfg.auto_scale, self.cfg.scale);
+        if self.canvas.is_none() || (dpi - self.dpi).abs() > 0.5 {
+            self.dpi = dpi;
+            self.canvas = paint::Canvas::new(dpi).ok();
+        }
+        self.limit = ah - ah / 9;
+        if !self.visible {
+            self.frame = area_of(area);
+            self.place = self.kept.unwrap_or(Place::usual(self.frame, cur.x));
         }
         let fresh = !self.visible;
         if fresh {
@@ -1696,9 +1719,10 @@ impl App {
     fn caret(&mut self, a: Act, extend: bool) {
         let Some(b) = self.panel.hits.iter().rev().find(|h| h.1 == a).map(|h| h.0) else { return };
         let x = self.panel.hover.0;
+        let fs = self.panel.style.font_scale;
         if let (Some(c), Some(e)) = (&mut self.canvas, &mut self.panel.edit) {
-            let left = ui::field_left(c, &e.text, b);
-            e.point(x - left, extend, |s| ui::field_width(c, s));
+            let left = ui::field_left(c, fs, &e.text, b);
+            e.point(x - left, extend, |s| ui::field_width(c, fs, s));
         }
     }
 
@@ -2207,6 +2231,7 @@ impl App {
             self.cfg.hotkey = "Alt+E".into();
         }
         self.panel.hotkey = self.cfg.hotkey.clone();
+        self.sync_display_surface();
         self.foreground();
         self.switched();
         self.refresh_prices(true);
@@ -2258,6 +2283,17 @@ impl App {
             }
         }
         let other_ready = std::env::current_exe().ok().is_some_and(|e| crate::update::has_channel_exe(&e, self.channel.other()));
+        let (area, mon_dpi) = if self.visible && self.frame.2 > 0 && self.frame.3 > 0 {
+            let rect = RECT { left: self.frame.0, top: self.frame.1, right: self.frame.0 + self.frame.2, bottom: self.frame.1 + self.frame.3 };
+            let (mut dx, mut dy) = (96, 96);
+            unsafe {
+                let mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+                let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            }
+            (rect, dx)
+        } else {
+            self.area()
+        };
         MenuSnap {
             channel: self.channel,
             version_text: crate::update::VERSION.to_string(),
@@ -2272,6 +2308,9 @@ impl App {
             leagues,
             wait_secs: self.panel.wait(),
             autostart: autostart(None),
+            display: self.cfg.display(),
+            screen_info: ((area.right - area.left).max(1), (area.bottom - area.top).max(1), mon_dpi),
+            overlay_visible: self.visible,
         }
     }
 
@@ -2371,6 +2410,19 @@ impl App {
                     self.switched();
                     self.refresh_prices(true);
                     self.redraw();
+                }
+                MenuAct::SetDisplay { cfg, save } => {
+                    self.cfg.apply_display(cfg);
+                    if save {
+                        self.cfg.save();
+                    }
+                    self.sync_display_surface();
+                    if self.visible {
+                        self.redraw();
+                    }
+                    if save {
+                        self.sync_tray_menu();
+                    }
                 }
             }
         }
@@ -2683,6 +2735,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         WM_TIMER if wp.0 == T_WATCH => app.watch(),
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            if app.visible {
+                let (area, _) = app.area();
+                app.frame = area_of(area);
+                app.sync_display_surface();
+                app.redraw();
+            }
+        }
         WM_DESTROY => {
             input::COPY_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
             app.copy_tx.take();
