@@ -1777,12 +1777,13 @@ fn ritual_shot() {
     let w: usize = std::env::var("RITUAL_W").unwrap().parse().unwrap();
     let icons = crate::icons::Icons::load();
     let t = std::time::Instant::now();
-    let r = icons.read(&crate::icons::Frame { w, h: px.len() / 4 / w, px: &px });
+    let r = icons.read_scan(&crate::icons::Frame { w, h: px.len() / 4 / w, px: &px });
     println!("{:?}", t.elapsed());
     match r {
-        None => println!("окна даров нет"),
-        Some((g, v)) => {
-            println!("{g:?}");
+        crate::icons::Scan::None => println!("окна даров/торговца нет"),
+        crate::icons::Scan::OtherVendor => println!("обычный торговец (пропуск)"),
+        crate::icons::Scan::Hit(kind, g, v) => {
+            println!("{kind:?} {g:?}");
             v.iter().for_each(|s| println!("{} {}x{} {:?}", s.place(), s.w, s.h, s.names));
         }
     }
@@ -1874,6 +1875,9 @@ mod ritual {
             let got = icons.read(&Frame { w, h, px: &px }).unwrap_or_else(|| panic!("сетка не найдена: {want:?}")).1;
             let got: Vec<(String, String)> = got.into_iter().map(|s| (s.place(), s.names.join("|"))).collect();
             assert_eq!(got.iter().map(|g| (g.0.as_str(), g.1.as_str())).collect::<Vec<_>>(), want);
+            // Прогоняем те же 7 реальных скриншотов ритуала через read_any(): торговец не должен их перехватывать.
+            let (any_kind, _, _) = icons.read_any(&Frame { w, h, px: &px }).unwrap_or_else(|| panic!("read_any не нашёл ритуал: {want:?}"));
+            assert_eq!(any_kind, crate::icons::Kind::Ritual);
         };
         // A1 и A2 отложены: рамка и знак поверх значка; у A3 низ закрыт нашей же плашкой с ценой
         check(include_bytes!("shots/deferred.png"), 1440, (275, 354), &[("A1", "Astramentis"), ("B1", "The Empty Roar"), ("D1", "Hysseg's Claw"), ("F1", "Omen of Refreshment"), ("G1", "Omen of Resurgence"), ("A2", "Omen of Sinistral Crystallisation"), ("F2", "Omen of Gambling"), ("G2", "Omen of Bartering"), ("A3", ""), ("D3", "Omen of Refreshment"), ("E3", "Doomgate"), ("G3", "Omen of Resurgence"), ("A4", "Stone of Lazhwar"), ("D4", "Omen of Gambling"), ("G4", "Omen of Resurgence"), ("A5", "Nightscale"), ("C5", "Lycosidae"), ("G5", "Omen of Resurgence"), ("G6", "Omen of Greater Exaltation"), ("A7", "Idol of the Pharisee"), ("B7", "Omen of Sinistral Exaltation"), ("E7", "Doomgate"), ("A8", "Beetlebite"), ("C9", "The Three Dragons"), ("A10", "Omen of Dextral Exaltation"), ("B10", "Omen of Greater Exaltation")]);
@@ -1984,13 +1988,80 @@ mod ritual {
 
     #[test]
     fn list_opens_only_over_an_empty_place() {
-        use crate::icons::{under, Under};
+        use crate::icons::{under, under_kind, Kind, Under};
         let icons = Icons::load();
         let px = screen(&icons, &[("Omen of Corruption", 10, 5)], false, 0.0);
         let f = Frame { w: W, h: H, px: &px };
         let (g, _) = icons.read(&f).unwrap();
         let at = |c: f32, r: f32| under(&f, &g, g.x + c * g.cell, g.y + r * g.cell);
         assert_eq!([at(10.5, 5.5), at(3.5, 5.5), at(6.0, -2.0), at(6.0, 11.0), at(20.0, 5.0), at(-3.0, 5.0)], [Under::Item, Under::Window, Under::Window, Under::Window, Under::Away, Under::Away]);
+        let vat = |c: f32, r: f32| under_kind(&f, &g, Kind::Vendor, g.x + c * g.cell, g.y + r * g.cell);
+        assert_eq!([vat(3.5, 10.5), vat(6.0, 12.0), vat(6.0, 15.0)], [Under::Window, Under::Window, Under::Away]);
+    }
+
+    #[test]
+    fn vendor_12x11_is_read_and_distinguished() {
+        use crate::icons::{Kind, VENDOR_ROWS};
+        let icons = Icons::load();
+        let cell = H as f32 * 0.048_611;
+        let (x0, y0) = (311.27f32, H as f32 * 0.255_25);
+        let make_vendor = |things: &[(&str, usize, usize)], extra_row_walls: bool| {
+            let mut px = vec![30u8; W * H * 4];
+            let mut put = |x: f32, y: f32, c: [f32; 3]| {
+                if x >= 0.0 && y >= 0.0 && (x as usize) < W && (y as usize) < H {
+                    let p = (y as usize * W + x as usize) * 4;
+                    (0..3).for_each(|i| px[p + i] = c[i].clamp(0.0, 255.0) as u8);
+                }
+            };
+            let rows_drawn = if extra_row_walls { VENDOR_ROWS + 1 } else { VENDOR_ROWS };
+            for y in 0..(rows_drawn as f32 * cell) as usize {
+                for x in 0..(COLS as f32 * cell) as usize {
+                    put(x0 + x as f32, y0 + y as f32, [4.0; 3]);
+                }
+            }
+            for &(name, c, r) in things {
+                let (w, h, at) = icons.sample(name).unwrap();
+                let (sx, sy) = ((w as f32 * cell) as usize, (h as f32 * cell) as usize);
+                for (x, y) in (0..sy).flat_map(|y| (0..sx).map(move |x| (x, y))) {
+                    let (l, m, tint) = at((x as f32 + 0.5) / sx as f32, (y as f32 + 0.5) / sy as f32);
+                    let back = [25.0, 4.0, 4.0];
+                    let ink = [2, 1, 0].map(|i| l * 255.0 * (1.0 + tint[i]));
+                    put(x0 + c as f32 * cell + x as f32, y0 + r as f32 * cell + y as f32, [0, 1, 2].map(|i| back[i] * (1.0 - m) + ink[i] * m));
+                }
+            }
+            for i in 0..=COLS {
+                (0..(rows_drawn as f32 * cell) as usize).for_each(|y| put((x0 + i as f32 * cell).round(), y0 + y as f32, [48.0; 3]));
+            }
+            for i in 0..=VENDOR_ROWS {
+                (0..(COLS as f32 * cell) as usize).for_each(|x| put(x0 + x as f32, (y0 + i as f32 * cell).round(), [48.0; 3]));
+            }
+            px
+        };
+
+        // Окно торговца 12×11 (с предметом в 11-й строке) распознаётся именно как Kind::Vendor.
+        let things = [("Gatecrasher", 0, 0), ("Crest of Ardura", 2, 0), ("Beacon of Azis", 2, 10)];
+        let px = make_vendor(&things, false);
+        let (kind, _, got) = icons.read_any(&Frame { w: W, h: H, px: &px }).expect("торговец не найден");
+        assert_eq!(kind, Kind::Vendor);
+        for (name, c, r) in things {
+            let place = format!("{}{}", (b'A' + c as u8) as char, r + 1);
+            assert!(got.iter().any(|g| g.place() == place && g.names == [name]), "{place} {name}: {got:?}");
+        }
+
+        // Тайник 12×12 (даже без нижней горизонтальной линии) не принимается за торговца.
+        let stash = make_vendor(&things, true);
+        assert!(icons.read_any(&Frame { w: W, h: H, px: &stash }).is_none());
+
+        // Обычный торговец 12×11 (пустой или меньше 3 узнанных уников) возвращает Scan::OtherVendor, не откатываясь к ритуалу.
+        assert!(matches!(icons.read_scan(&Frame { w: W, h: H, px: &make_vendor(&[], false) }), crate::icons::Scan::OtherVendor));
+        assert!(matches!(icons.read_scan(&Frame { w: W, h: H, px: &make_vendor(&things[..2], false) }), crate::icons::Scan::OtherVendor));
+        assert!(icons.read_any(&Frame { w: W, h: H, px: &make_vendor(&[], false) }).is_none());
+        assert!(icons.read_any(&Frame { w: W, h: H, px: &make_vendor(&things[..2], false) }).is_none());
+
+        // Обычное окно ритуала 12×10 распознаётся именно как Kind::Ritual.
+        let rpx = screen(&icons, &[("Redbeak", 2, 2), ("Omen of Gambling", 1, 6)], false, 0.0);
+        let (rkind, _, _) = icons.read_any(&Frame { w: W, h: H, px: &rpx }).expect("ритуал не найден");
+        assert_eq!(rkind, Kind::Ritual);
     }
 
     /// Список для сайта (data/uniques.json в Wraeclast-Market): UNIQUES_OUT=файл cargo test uniques_for_site -- --ignored
@@ -2099,7 +2170,7 @@ mod ritual {
         // у неотличимых значков цены не смешиваются
         assert_eq!(r[0].guesses.iter().map(|g| g.price).collect::<Vec<_>>(), [Some((5.0, 5.0)), Some((90.0, 90.0))]);
         assert_eq!((r[1].guesses[0].price, r[3].guesses[0].price), (Some((1.0, 1000.0)), None));
-        assert_eq!((r[1].days, rewards(&pack, &market(), &q, "L", &things, 5 + 5 * 86400)[1].days), (0, 5));
+        assert_eq!((r[1].guesses[0].days, rewards(&pack, &market(), &q, "L", &things, 5 + 5 * 86400)[1].guesses[0].days), (0, 5));
     }
 
     #[test]
@@ -2122,7 +2193,7 @@ mod ritual {
         q.learn("L", &s, 5);
         assert!(!tell && unpriced(&pack, &q, "L", &things, 5) == ["Sculpted Suffering"]);
         let r = rewards(&pack, &market(), &q, "L", &things[2..3], 5);
-        assert!(r[0].unsold && !r[0].draft && r[0].guesses[0].price.is_none());
+        assert!(r[0].guesses[0].unsold && !r[0].guesses[0].draft && r[0].guesses[0].price.is_none());
     }
 
     #[test]
@@ -2240,7 +2311,7 @@ mod tags {
     }
 
     fn reward(at: (usize, usize, usize, usize), prices: &[Option<(f32, f32)>]) -> Reward {
-        Reward { place: String::new(), at, guesses: prices.iter().map(|p| Guess { name: "x".into(), price: *p }).collect(), varied: false, draft: false, unsold: false, each: false, thin: false, days: 0 }
+        Reward { place: String::new(), at, guesses: prices.iter().map(|p| Guess { name: "x".into(), price: *p, ..Default::default() }).collect(), each: false }
     }
 
     #[test]
@@ -2264,6 +2335,48 @@ mod tags {
         assert_eq!([0.001, 0.0458, 0.5, 5.04, 9.97, 100.0, 1000.0, 2360.0, 20000.0].map(short), ["<0,01", "0,05", "0,5", "5", "10", "100", "1к", "2,4к", "20к"]);
         assert_eq!((t[0].on, t[6].on), ((100.0, 200.0, 140.0, 140.0), (590.0, 830.0, 70.0, 70.0)));
         assert_eq!(t.iter().map(|t| t.best).collect::<Vec<_>>(), [true, false, false, false, false, false, false]);
+        // draft на широком диапазоне тоже помечается `+` (на 1×1 переносится на две строки, на 2×1 — в одну).
+        let mut draft_wide = reward((0, 0, 1, 1), &[Some((40.0, 250.0))]);
+        draft_wide.guesses[0].draft = true;
+        let dt = ritual(&[draft_wide], &[], &market(), (0.0, 0.0, 70.0));
+        assert_eq!((dt[0].lines[0].0.as_str(), dt[0].lines[1].0.as_str()), ("40", "–250+"));
+        let mut draft_2x1 = reward((0, 0, 2, 1), &[Some((40.0, 250.0))]);
+        draft_2x1.guesses[0].draft = true;
+        let dt2 = ritual(&[draft_2x1], &[], &market(), (0.0, 0.0, 70.0));
+        assert_eq!(dt2[0].lines[0].0, "40–250+");
+    }
+
+    #[test]
+    fn rewards_use_v2_and_per_guess_flags() {
+        use crate::icons::Seen;
+        use crate::pack::Pack;
+        use crate::uniq::{rewards, Quote, QuoteV2, Quotes};
+        let pack = Pack::load();
+        let now = 200 * 3600u64;
+        let mut q = Quotes::default();
+        // Redbeak: дорогой P2UNIQ2 с малым числом лотов (total=3), сдвигом дивайна (200 -> 300) и возрастом 70 ч (> 60 ч).
+        q.put(
+            "L",
+            "Redbeak",
+            Quote {
+                low: 200.0,
+                high: 400.0,
+                varied: false,
+                when: now - 70 * 3600,
+                draft: true,
+                v2: Some(QuoteV2 { checked: now - 70 * 3600, snap_div: 200.0, total: 3, ..Default::default() }),
+            },
+        );
+        // Ventor's Gamble: свежий полный P2UNIQ1 рядом с Redbeak в неоднозначной паре.
+        q.put("L", "Ventor's Gamble", Quote { low: 50.0, high: 50.0, varied: false, when: now - 3600, draft: false, v2: None });
+        let seen = [Seen { col: 0, row: 0, w: 1, h: 1, names: vec!["Redbeak".into(), "Ventor's Gamble".into()] }];
+        let out = rewards(&pack, &market(), &q, "L", &seen, now);
+        assert_eq!(out.len(), 1);
+        let g0 = &out[0].guesses[0];
+        let g1 = &out[0].guesses[1];
+        assert!(g0.draft && g0.thin && g0.days >= 2, "Redbeak flags: {g0:?}");
+        assert!(g0.price.unwrap().0 > 200.0 && g0.price.unwrap().1 > 400.0, "div_ramp must scale up: {:?}", g0.price);
+        assert!(!g1.draft && !g1.thin && g1.days == 0 && g1.price == Some((50.0, 50.0)), "Ventor's Gamble must stay isolated: {g1:?}");
     }
 
     #[test]

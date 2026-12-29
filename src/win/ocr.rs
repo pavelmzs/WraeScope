@@ -3,7 +3,7 @@
 //! Снимок остаётся в памяти программы, на диск и в сеть не попадает.
 
 use super::net::{log, post, Reply};
-use crate::icons::{under, Frame, Icons, Under, COLS, ROWS};
+use crate::icons::{under_kind, Frame, Icons, Kind, Scan, Under, COLS};
 use crate::pack::Pack;
 use crate::price::Market;
 use crate::scan::{self, BookLayout, Found, Gray, Names, Word};
@@ -411,19 +411,30 @@ pub fn start(hwnd: HWND, gen: u32, source: Source, at: (f32, f32), book: Option<
             },
         };
         let frame = Frame { w: shot.w, h: shot.h, px: &shot.px };
-        let found = Icons::shared().read(&frame);
-        let place = found.as_ref().map(|f| under(&frame, &f.0, at.0, at.1));
-        if let Some(p) = place {
-            log(&format!("окно ритуала видно, курсор: {p:?}"));
-        }
-        if let Some((g, seen)) = found.filter(|_| place == Some(Under::Window)) {
-            let known = seen.iter().filter(|s| !s.names.is_empty()).count();
-            log(&format!("ритуал: снимок {}x{}, вещей {}, узнано {known}, {:.2} с", shot.w, shot.h, seen.len(), t.elapsed().as_secs_f32()));
-            let (w, h) = (g.cell * COLS as f32, g.cell * ROWS as f32);
-            drop(shot);
-            post(target, Reply::Ritual(gen, seen, RECT { left: g.x as i32, top: g.y as i32, right: (g.x + w) as i32, bottom: (g.y + h) as i32 }));
-            return;
-        }
+        let place = match Icons::shared().read_scan(&frame) {
+            Scan::Hit(kind, g, seen) => {
+                let p = under_kind(&frame, &g, kind, at.0, at.1);
+                let label = match kind { Kind::Ritual => "ритуала", Kind::Vendor => "торговца" };
+                log(&format!("окно {label} видно, курсор: {p:?}"));
+                if p == Under::Window {
+                    let known = seen.iter().filter(|s| !s.names.is_empty()).count();
+                    let label = match kind { Kind::Ritual => "ритуал", Kind::Vendor => "торговец" };
+                    log(&format!("{label}: снимок {}x{}, вещей {}, узнано {known}, {:.2} с", shot.w, shot.h, seen.len(), t.elapsed().as_secs_f32()));
+                    let (w, h) = (g.cell * COLS as f32, g.cell * kind.rows() as f32);
+                    drop(shot);
+                    post(target, Reply::Ritual(gen, kind, seen, RECT { left: g.x as i32, top: g.y as i32, right: (g.x + w) as i32, bottom: (g.y + h) as i32 }));
+                    return;
+                }
+                Some(p)
+            }
+            Scan::OtherVendor => {
+                drop(shot);
+                log("обычный торговец (12×11): уников мало, пропуск");
+                post(target, Reply::Nothing(gen, nothing));
+                return;
+            }
+            Scan::None => None,
+        };
 
         let book_allowed = book.filter(|_| place != Some(Under::Item));
         // Неизведанные воды проверяем ДО книги (< 0.5 мс), чтобы левые кораблики не перехватывались `over_book`/`looks_like_book`.

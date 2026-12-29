@@ -229,6 +229,7 @@ pub struct Panel {
     pub scan: Option<Vec<crate::scan::Priced>>,
     /// Награды ритуала и пояснение, если цены не узнать.
     pub ritual: Option<Vec<crate::uniq::Reward>>,
+    pub ritual_kind: crate::icons::Kind,
     /// Карточка «Неизведанные воды» («Слухи об острове»).
     pub waters: Option<crate::waters::PricedReport>,
     /// Контекст неопознанного уника (автовыбор / сетка «Выбрать предмет» / возврат назад).
@@ -289,6 +290,7 @@ impl Panel {
             message: None,
             scan: None,
             ritual: None,
+            ritual_kind: crate::icons::Kind::Ritual,
             waters: None,
             unid: None,
             unpriced: 0,
@@ -474,7 +476,10 @@ impl Panel {
             let (name, tint) = match &self.item {
                 Some(i) if i.rarity == Rarity::Unique && i.name != i.base => (format!("{}  ·  {}", i.name, i.base), rarity_color(i)),
                 Some(i) => (i.base.clone(), rarity_color(i)),
-                None if self.ritual.is_some() => (t("Награды ритуала", "Ritual rewards").to_string(), TEXT),
+                None if self.ritual.is_some() => match self.ritual_kind {
+                    crate::icons::Kind::Ritual => (t("Награды ритуала", "Ritual rewards").to_string(), TEXT),
+                    crate::icons::Kind::Vendor => (t("Торговец униками", "Unique vendor").to_string(), TEXT),
+                },
                 None if self.scan.is_some() => (t("Награды экспедиции", "Expedition rewards").to_string(), TEXT),
                 None if self.waters.is_some() => (t("Неизведанные воды", "Uncharted Waters").to_string(), TEXT),
                 None if ch_open => (format!("WraeScope  ·  {}", crate::update::named_channel(self.channel)), TEXT),
@@ -2046,22 +2051,24 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
     for (i, r) in list.iter().enumerate() {
         let known = r.guesses.iter().any(|g| g.price.is_some());
         let wide = |p: (f32, f32)| p.1 > p.0 * 1.05;
+        let max_days = r.guesses.iter().map(|g| g.days).max().unwrap_or(0);
+        let any_thin = r.guesses.iter().any(|g| g.thin);
         let mut notes: Vec<String> = vec![];
         if r.guesses.len() > 1 {
             notes.push("одно из этих: наведи курсор и посмотри".into());
         } else if r.guesses[0].price.is_some_and(|p| p.1 >= p.0 * 5.0 && p.1 >= 10.0) {
             notes.push("цена зависит от чисел, наведи курсор и проверь".into());
-        } else if r.varied {
+        } else if r.guesses[0].varied {
             notes.push("свойства случайные, наведи курсор и проверь".into());
         }
         if r.each && known {
             notes.push("цена за 1 шт.".into());
         }
-        if r.thin {
+        if any_thin {
             notes.push("мало сделок".into());
         }
-        if r.days > 0 {
-            notes.push(format!("цене {} дн.", r.days));
+        if max_days > 0 {
+            notes.push(format!("цене {max_days} дн."));
         }
         let top = i == 0 && known;
         let (font, tint) = if top { (F_BOLD, GOLD) } else { (F_ROW, TEXT) };
@@ -2070,7 +2077,8 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
             .guesses
             .iter()
             .map(|g| {
-                let room = right - left_in - if g.price.is_some_and(wide) { 150.0 } else { 84.0 };
+                let extra = if g.draft && g.price.is_some_and(wide) { 20.0 } else { 0.0 };
+                let room = right - left_in - if g.price.is_some_and(wide) { 150.0 + extra } else { 84.0 };
                 (room, c.measure(&g.name, font, room, true).1.max(18.0) + 8.0)
             })
             .collect();
@@ -2086,19 +2094,24 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
                     c.text("–", F_ROW, Rect::new(x - 14.0, line, 12.0, 26.0), Align::Center, false, DIM);
                     // одинаковую валюту второй раз не рисуем: «31 – 900»
                     let ((v, a), b) = (pretty(low, m.divine), pretty(high, m.divine).1);
-                    if a == b {
+                    let lx = if a == b {
+                        let w = c.measure(&v, F_BOLD, 68.0, false).0.ceil();
                         c.text(&v, F_BOLD, Rect::new(x - 84.0, line, 68.0, 26.0), Align::Right, false, tint);
+                        x - 16.0 - w
                     } else {
-                        coins(c, low, m.divine, x - 16.0, line, tint);
+                        coins(c, low, m.divine, x - 16.0, line, tint)
+                    };
+                    if g.draft {
+                        c.text("от", F_SMALL, Rect::new(lx - 24.0, line, 20.0, 26.0), Align::Right, false, DIM);
                     }
                 }
                 Some((p, _)) => {
                     let x = coins(c, p, m.divine, right, line, tint);
-                    if r.draft {
+                    if g.draft {
                         c.text("от", F_SMALL, Rect::new(x - 24.0, line, 20.0, 26.0), Align::Right, false, DIM);
                     }
                 }
-                None => c.text(if r.unsold && r.guesses.len() == 1 { "не продают" } else { "нет цены" }, F_SMALL, Rect::new(right - 80.0, line, 80.0, 26.0), Align::Right, false, FAINT),
+                None => c.text(if g.unsold { "не продают" } else { "нет цены" }, F_SMALL, Rect::new(right - 80.0, line, 80.0, 26.0), Align::Right, false, FAINT),
             }
             line += nh;
         }
@@ -2116,7 +2129,7 @@ fn ritual_rows(c: &mut Canvas, list: &[crate::uniq::Reward], strange: &[String],
         foot.push(format!("Цены биржи старые, от {}: сайт не отвечает", clock(m.epoch, now)));
     }
     foot.push("Цена от обычного экземпляра до удачного".into());
-    if list.iter().any(|r| r.draft) {
+    if list.iter().any(|r| r.guesses.iter().any(|g| g.draft)) {
         foot.push("«От»: цены удачных экземпляров ещё собираются".into());
     }
     for s in foot {

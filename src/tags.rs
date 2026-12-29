@@ -47,16 +47,17 @@ pub fn ritual(list: &[Reward], strange: &[(usize, usize)], market: &Market, at: 
                 [g] => match g.price {
                     Some((low, high)) if high > low * 1.05 => {
                         let (a, b) = (coin(low, market.divine), coin(high, market.divine));
+                        let tail = if g.draft { "+" } else { "" };
                         // «31–900» в одной валюте — одна строка, иначе две
                         match a.1 == b.1 {
-                            _ if a == b => vec![a],
-                            true if a.0.chars().count() + b.0.chars().count() <= 3 * r.at.2 + 2 => vec![(format!("{}–{}", a.0, b.0), a.1)],
-                            _ => vec![a, (format!("–{}", b.0), b.1)],
+                            _ if a == b => vec![(format!("{}{tail}", a.0), a.1)],
+                            true if a.0.chars().count() + b.0.chars().count() + tail.len() <= 3 * r.at.2 + 2 => vec![(format!("{}–{}{tail}", a.0, b.0), a.1)],
+                            _ => vec![a, (format!("–{}{tail}", b.0), b.1)],
                         }
                     }
                     Some((p, _)) => {
                         let (v, u) = coin(p, market.divine);
-                        vec![(if r.draft { format!("{v}+") } else { v }, u)]
+                        vec![(if g.draft { format!("{v}+") } else { v }, u)]
                     }
                     None => ask(),
                 },

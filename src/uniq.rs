@@ -874,10 +874,15 @@ pub fn found(name: &str, list: &[crate::price::Listing], total: u64) -> Option<(
 }
 
 /// Одна вещь, на которую похож значок.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Guess {
     pub name: String,
     pub price: Option<(f32, f32)>,
+    pub varied: bool,
+    pub draft: bool,
+    pub unsold: bool,
+    pub thin: bool,
+    pub days: u64,
 }
 
 /// Строка списка наград.
@@ -886,12 +891,7 @@ pub struct Reward {
     pub place: String,
     pub at: (usize, usize, usize, usize),
     pub guesses: Vec<Guess>,
-    pub varied: bool,
-    pub draft: bool,
-    pub unsold: bool,
     pub each: bool,
-    pub thin: bool,
-    pub days: u64,
 }
 
 impl Reward {
@@ -906,26 +906,55 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
         .iter()
         .filter(|s| !s.names.is_empty())
         .map(|s| {
-            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], varied: false, draft: false, unsold: false, each: false, thin: false, days: 0 };
+            let mut r = Reward { place: s.place(), at: (s.col, s.row, s.w, s.h), guesses: vec![], each: false };
             for n in &s.names {
                 let unique = pack.item(Ns::Unique, n);
                 let name = unique.or_else(|| pack.item(Ns::Item, n)).map_or(n.as_str(), |e| e.ru).to_string();
-                let price = if unique.is_some() {
-                    let q = quotes.get(league, n, now);
-                    if let Some(q) = q {
-                        r.varied |= q.varied;
-                        r.draft |= q.draft && q.low > 0.0;
-                        r.unsold |= q.low <= 0.0;
-                        let age = now.saturating_sub(q.when);
-                        r.days = r.days.max(if age > OLD { age / 86400 } else { 0 });
+                let guess = if unique.is_some() {
+                    match quotes.get(league, n, now) {
+                        Some(q) => {
+                            let v2 = q.v2.as_ref();
+                            let scale = |x: f32| -> f32 {
+                                if let Some(v) = v2 {
+                                    if v.snap_div > 0.0 && market.divine > 0.0 && (market.divine / v.snap_div) > 0.15 {
+                                        return crate::maps::div_ramp(x as f64, v.snap_div as f64, market.divine as f64) as f32;
+                                    }
+                                }
+                                x
+                            };
+                            let low = if q.low > 0.0 { scale(q.low) } else { 0.0 };
+                            let high = if q.low > 0.0 { scale(q.high.max(q.low)) } else { 0.0 };
+                            let age = now.saturating_sub(q.when);
+                            let old_age = if let Some(v) = v2 {
+                                let div_ref = if market.divine > 0.0 { market.divine } else if v.snap_div > 0.0 { v.snap_div } else { 300.0 };
+                                let high_tier = (0.35 * div_ref).max(100.0);
+                                if high >= high_tier {
+                                    60 * HOUR
+                                } else if high >= 10.0 {
+                                    108 * HOUR
+                                } else {
+                                    132 * HOUR
+                                }
+                            } else {
+                                OLD
+                            };
+                            Guess {
+                                name,
+                                price: (q.low > 0.0).then_some((low, high)),
+                                varied: q.varied,
+                                draft: q.draft && q.low > 0.0,
+                                unsold: q.low <= 0.0,
+                                thin: v2.is_some_and(|v| v.total > 0 && v.total < 5),
+                                days: if age > old_age { (age / 86400).max(1) } else { 0 },
+                            }
+                        }
+                        None => Guess { name, ..Default::default() },
                     }
-                    q.filter(|q| q.low > 0.0).map(|q| (q.low, q.high.max(q.low)))
                 } else {
                     r.each |= !n.starts_with("Omen of");
-                    r.thin |= market.thin(n);
-                    market.get(n).map(|p| (p, p))
+                    Guess { name, price: market.get(n).map(|p| (p, p)), thin: market.thin(n), ..Default::default() }
                 };
-                r.guesses.push(Guess { name, price });
+                r.guesses.push(guess);
             }
             r
         })

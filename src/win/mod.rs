@@ -173,8 +173,8 @@ struct App {
 /// К чему привязаны плашки с ценами, в пикселях экрана.
 enum Spot {
     None,
-    /// Верхний левый угол сетки, сторона клетки и неузнанные клетки.
-    Ritual((f32, f32, f32), Vec<(usize, usize)>),
+    /// Верхний левый угол сетки, сторона клетки, число строк и неузнанные клетки.
+    Ritual((f32, f32, f32), usize, Vec<(usize, usize)>),
     /// Место книги (x, y, ширина) и строки последнего снимка.
     Book((f32, f32, f32), Vec<crate::scan::Found>),
 }
@@ -364,23 +364,45 @@ impl App {
     }
 
     fn reset_panel(&mut self) {
+        self.reset_for_list();
+    }
+
+    /// Единый сброс состояния перед показом нового предмета или списка (ритуал, торговец, книга, воды).
+    fn reset_for_list(&mut self) {
+        self.commit(false);
+        self.pending_unid = None;
+        self.drag = None;
+        self.clicked = None;
+        self.moving = None;
+        self.forget_ritual();
         let p = &mut self.panel;
-        p.scroll = 0.0;
+        p.item = None;
+        p.plan = None;
+        p.unid = None;
+        p.scan = None;
+        p.old = None;
+        p.open = None;
         p.dirty = false;
+        p.custom = false;
+        p.asked.clear();
         p.again = None;
         p.show_hidden = false;
         p.shop = eval::Shop::default(); // личный обмен включают на один предмет, на следующий он не переходит
-        p.old = None;
-        p.open = None;
-        coin::retry();
-        art::retry();
-        p.custom = false;
-        p.asked.clear();
+        p.scroll = 0.0;
+        p.max_scroll = 0.0;
         p.note.clear();
         p.message = None;
-        p.scan = None;
-        self.forget_ritual();
-        self.panel.state = State::Idle;
+        p.state = State::Idle;
+        p.pace_until = None;
+        p.waited = 0;
+        p.net_waited = 0;
+        p.more = More::Ready;
+        p.show_channels = false;
+        if matches!(p.switching, ui::Switch::Failed(..)) {
+            p.switching = ui::Switch::Idle;
+        }
+        coin::retry();
+        art::retry();
     }
 
     fn finish_check(&mut self, text: Result<String, String>, at: Option<POINT>, from_clipboard: bool) {
@@ -615,7 +637,7 @@ impl App {
     /// Плашки по тому, что сейчас в списке.
     fn tags(&self) -> Vec<tags::Tag> {
         match &self.spot {
-            Spot::Ritual(at, strange) => tags::ritual(self.panel.ritual.as_deref().unwrap_or_default(), strange, &self.market, *at),
+            Spot::Ritual(at, _, strange) => tags::ritual(self.panel.ritual.as_deref().unwrap_or_default(), strange, &self.market, *at),
             Spot::Book(at, rows) => {
                 let list = self.panel.scan.as_deref().unwrap_or_default();
                 tags::book(&self.price_book(rows), &self.market, crate::scan::best(list).and_then(|i| list[i].total()), *at)
@@ -625,6 +647,7 @@ impl App {
     }
 
     fn mark(&mut self, spot: Spot) {
+        self.spot = spot;
         if !self.cfg.labels {
             return;
         }
@@ -632,12 +655,11 @@ impl App {
             let a = self.area().0;
             (a.bottom - a.top).max(1) as f32
         };
-        let (side, font) = match &spot {
-            Spot::Ritual(at, _) => (marks::Side::Corner, at.2 * 0.2),
+        let (side, font) = match &self.spot {
+            Spot::Ritual(at, _, _) => (marks::Side::Corner, at.2 * 0.2),
             Spot::Book(_, _) => (marks::Side::Right, (game_h * 0.457 * 0.026).round()),
             Spot::None => return,
         };
-        self.spot = spot;
         let tags = self.tags();
         log(&format!("плашек с ценой: {}", tags.len()));
         self.marks.set(tags, side, font.round());
@@ -658,22 +680,9 @@ impl App {
 
     /// `bar` — у книги видна полоса прокрутки, `card_right` — правый край карточек в координатах окна игры.
     fn listed(&mut self, r: Result<Vec<crate::scan::Found>, String>, bar: bool, card_right: Option<i32>) {
-        self.pending_unid = None;
-        self.forget_ritual();
         let old: Vec<_> = self.panel.scan.take().unwrap_or_default().into_iter().map(|x| x.found).collect();
+        self.reset_for_list();
         let p = &mut self.panel;
-        p.item = None;
-        p.plan = None;
-        p.unid = None;
-        p.old = None;
-        p.open = None;
-        p.dirty = false;
-        p.scroll = 0.0;
-        p.note.clear();
-        p.message = None;
-        p.state = State::Idle;
-        coin::retry();
-        art::retry();
         let found = match r {
             Ok(f) if f.is_empty() && old.is_empty() => {
                 p.message = Some("Под курсором нет предмета, и наград в книге экспедиции не видно. Наведи курсор на вещь или открой книгу «Рунотворческие комбинации».".into());
@@ -719,16 +728,21 @@ impl App {
         self.redraw();
     }
 
-    /// Награды ритуала узнаны по значкам. `at` — место сетки на снимке игры.
-    fn ritual(&mut self, seen: Vec<crate::icons::Seen>, at: RECT) {
+    /// Награды ритуала или товары торговца униками узнаны по значкам. `at` — место сетки на снимке игры.
+    fn ritual(&mut self, kind: crate::icons::Kind, seen: Vec<crate::icons::Seen>, at: RECT) {
         let fresh = !self.visible;
-        self.listed(Ok(vec![]), false, None);
-        self.panel.message = seen.is_empty().then(|| "В окне «Дары» пусто.".into());
-        self.panel.scan = None;
+        self.reset_for_list();
+        self.panel.ritual_kind = kind;
+        self.panel.message = seen.is_empty().then(|| match kind {
+            crate::icons::Kind::Ritual => "В окне «Дары» пусто.",
+            crate::icons::Kind::Vendor => "В окне торговца пусто.",
+        }.into());
         self.panel.strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| s.span()).collect();
         let strange = seen.iter().filter(|s| s.names.is_empty()).map(|s| (s.col, s.row)).collect();
         self.seen_items = seen;
-        self.panel.unpriced = self.unpriced().len();
+        self.panel.league = self.league();
+        let want = self.unpriced();
+        self.panel.unpriced = want.len();
         self.ask_quotes();
         let league = self.league();
         let want = uniq::unknown(self.pack, &self.quotes, &league, &self.seen_items, net::now());
@@ -736,16 +750,20 @@ impl App {
             self.tell(uniq::letter(&league, &[], &want));
         }
         self.panel.ritual = Some(self.rewards());
-        if fresh {
-            // справа от сетки, чтобы не закрыть награды
-            let a = self.area().0;
-            let grid = RECT { left: a.left + at.left, top: a.top + at.top, right: a.left + at.right, bottom: a.top + at.bottom };
-            self.beside(grid, grid.right + (at.right - at.left) / 24);
-        }
-        self.redraw();
+        self.show();
         let a = self.area().0;
+        self.frame = area_of(a);
+        let grid = RECT { left: a.left + at.left, top: a.top + at.top, right: a.left + at.right, bottom: a.top + at.bottom };
+        if fresh || self.covers(area_of(grid)) {
+            // справа от сетки, а если справа не помещается — перекидываем влево
+            let gap = ((at.right - at.left) / 24).max(16);
+            self.beside_card(grid, gap);
+        }
         let cell = (at.right - at.left) as f32 / crate::icons::COLS as f32;
-        self.mark(Spot::Ritual(((a.left + at.left) as f32, (a.top + at.top) as f32, cell), strange));
+        self.mark(Spot::Ritual(((a.left + at.left) as f32, (a.top + at.top) as f32, cell), kind.rows(), strange));
+        if !self.cfg.labels {
+            self.redraw();
+        }
     }
 
     /// Взять у сайта готовые цены уникальных вещей, не чаще раза в полчаса. Старые тем временем уже на экране.
@@ -786,22 +804,7 @@ impl App {
             }
         };
         let fresh = !self.visible;
-        self.pending_unid = None;
-        self.forget_ritual();
-        let p = &mut self.panel;
-        p.item = None;
-        p.plan = None;
-        p.unid = None;
-        p.old = None;
-        p.open = None;
-        p.scan = None;
-        p.dirty = false;
-        p.scroll = 0.0;
-        p.note.clear();
-        p.message = None;
-        p.state = State::Idle;
-        coin::retry();
-        art::retry();
+        self.reset_for_list();
         self.panel.waters = Some(self.price_waters(report));
         self.panel.league = self.league();
         let want = self.unpriced();
@@ -910,6 +913,8 @@ impl App {
         self.stop_hunt();
         self.panel.unpriced = 0;
         self.panel.ritual = None;
+        self.panel.ritual_kind = crate::icons::Kind::Ritual;
+        self.panel.strange.clear();
         self.panel.waters = None;
         self.seen_items.clear();
     }
@@ -934,7 +939,9 @@ impl App {
         if self.visible && (self.panel.ritual.is_some() || self.panel.scan.is_some() || self.panel.waters.is_some()) {
             self.panel.unpriced = self.unpriced().len();
         }
-        self.marks.update(self.tags());
+        if !self.marks.is_empty() {
+            self.marks.update(self.tags());
+        }
     }
 
     /// Окно игры, а если её нет, то монитор под курсором; второе — его масштаб.
@@ -1336,9 +1343,9 @@ impl App {
 
     /// Курсор над сеткой наград, у которой стоят плашки.
     fn over_grid(&self, p: POINT) -> bool {
-        let Spot::Ritual((x, y, cell), _) = self.spot else { return false };
+        let Spot::Ritual((x, y, cell), rows, _) = self.spot else { return false };
         let (dx, dy) = ((p.x as f32 - x) / cell, (p.y as f32 - y) / cell);
-        dx >= 0.0 && dy >= 0.0 && dx < crate::icons::COLS as f32 && dy < crate::icons::ROWS as f32
+        dx >= 0.0 && dy >= 0.0 && dx < crate::icons::COLS as f32 && dy < rows as f32
     }
 
     /// Щелчок с прошлой проверки. Без булавки окно закрывает щелчок по самой игре,
@@ -1991,14 +1998,14 @@ impl App {
                 return;
             }
             Reply::Nothing(gen, why) => {
-                if gen == self.panel.gen {
+                if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
                     self.nothing(why);
                 }
                 return;
             }
-            Reply::Ritual(gen, seen, at) => {
+            Reply::Ritual(gen, kind, seen, at) => {
                 if gen == self.panel.gen && (!self.from_game || self.panel.pinned || is_game(unsafe { GetForegroundWindow() })) {
-                    self.ritual(seen, at);
+                    self.ritual(kind, seen, at);
                 }
                 return;
             }

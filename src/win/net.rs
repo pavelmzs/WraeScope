@@ -63,8 +63,8 @@ pub enum Reply {
     Scan(u32, Result<Vec<crate::scan::Found>, String>, bool, Option<i32>),
     /// Под курсором нет предмета, и на экране нет ни ритуала, ни книги.
     Nothing(u32, String),
-    /// Вещи, узнанные по значкам в окне ритуала.
-    Ritual(u32, Vec<crate::icons::Seen>, RECT),
+    /// Вещи, узнанные по значкам в окне ритуала или торговца униками.
+    Ritual(u32, crate::icons::Kind, Vec<crate::icons::Seen>, RECT),
     /// Карточка «Неизведанные воды» («Слухи об острове») и её прямоугольник в координатах окна игры.
     Waters(u32, Result<crate::waters::Report, String>, RECT),
     /// Результат визуального распознавания иконки неопознанного уника под курсором.

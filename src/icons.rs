@@ -9,9 +9,38 @@ static PACKED: &[u8] = include_bytes!("../data/ritual.bin");
 
 pub const COLS: usize = 12;
 pub const ROWS: usize = 10;
+/// Окно «Купить / продать» торговца (Безымянный прорицатель): 12×11 клеток.
+pub const VENDOR_ROWS: usize = 11;
 /// Сторона клетки и верх сетки в долях высоты окна игры.
 pub(crate) const PITCH: f32 = 0.048_813;
 const TOP: f32 = 0.246_8;
+const VENDOR_PITCH: f32 = 0.048_611;
+const VENDOR_TOP: f32 = 0.255_25;
+
+/// Тип окна с сеткой вещей.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Окно «Дары» ритуала (12×10).
+    Ritual,
+    /// Окно «Купить / продать» торговца униками (12×11).
+    Vendor,
+}
+
+impl Kind {
+    pub fn rows(self) -> usize {
+        match self {
+            Kind::Ritual => ROWS,
+            Kind::Vendor => VENDOR_ROWS,
+        }
+    }
+
+    fn geom(self) -> (f32, f32, usize) {
+        match self {
+            Kind::Ritual => (PITCH, TOP, ROWS),
+            Kind::Vendor => (VENDOR_PITCH, VENDOR_TOP, VENDOR_ROWS),
+        }
+    }
+}
 /// Насколько верх сетки может отличаться от расчётного, в клетках. Больше нельзя: сетка тайника
 /// такая же, но сдвинута на две трети клетки.
 const DRIFT: f32 = 0.15;
@@ -227,11 +256,84 @@ fn light(p: &[u8]) -> u32 {
     (11 * p[0] as u32 + 59 * p[1] as u32 + 30 * p[2] as u32 + 50) / 100
 }
 
-/// Найти сетку даров. Высота окна задаёт размер клетки, а по ширине место зависит от открытых панелей,
+/// Найти сетку даров или торговца. Высота окна задаёт размер клетки, а по ширине место зависит от открытых панелей,
 /// поэтому ищем его по тонким линиям между клетками.
-fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
-    let cell = f.h as f32 * PITCH;
-    let y0 = f.h as f32 * TOP;
+fn grid(f: &Frame, lum: &Sums, kind: Kind) -> Option<Grid> {
+    grid_dy(f, lum, kind).map(|(g, _)| g)
+}
+
+/// Есть ли прямо над сеткой характерная тёмная полоса с тёплой бронзовой вкладкой (`-1-`, `-2-`, …) окна «Купить / продать».
+/// Устойчива к тултипам, закрывающим нижнюю строку торговца; у окна «Дары» ритуала бока яркие (кнопки) и вкладки нет.
+fn has_vendor_tab_bar(f: &Frame, g: &Grid) -> bool {
+    let ya = (g.y - 0.50 * g.cell).round() as isize;
+    let yb = (g.y - 0.12 * g.cell).round() as isize;
+    if ya < 0 || yb <= ya + 2 || yb as usize > f.h {
+        return false;
+    }
+    let (y0, y1) = (ya as usize, yb as usize);
+    let col_range = |ca: f32, cb: f32| -> Option<(usize, usize)> {
+        let xa = (g.x + ca * g.cell).round() as isize;
+        let xb = (g.x + cb * g.cell).round() as isize;
+        if xa < 0 || xb <= xa + 2 || xb as usize > f.w {
+            return None;
+        }
+        Some((xa as usize, xb as usize))
+    };
+    let (Some((lx0, lx1)), Some((rx0, rx1))) = (col_range(0.5, 2.5), col_range(9.5, 11.5)) else {
+        return false;
+    };
+    let mut flank_lums = Vec::with_capacity((y1 - y0) * ((lx1 - lx0) + (rx1 - rx0)));
+    let mut flank_sum = 0f32;
+    for y in y0..y1 {
+        let row = y * f.w * 4;
+        for x in (lx0..lx1).chain(rx0..rx1) {
+            let l = light(&f.px[row + x * 4..][..4]) as u8;
+            flank_lums.push(l);
+            flank_sum += l as f32;
+        }
+    }
+    if flank_lums.is_empty() {
+        return false;
+    }
+    let flank_lum = flank_sum / flank_lums.len() as f32;
+    let p90_idx = (flank_lums.len() - 1) * 9 / 10;
+    let flank_p90 = *flank_lums.select_nth_unstable(p90_idx).1;
+    if flank_p90 > 35 {
+        return false;
+    }
+    // Скользящее окно шириной 0.95 клетки по центру (c ∈ [3.0, 9.0]) — поддерживает и -1-, и многовкладочных торговцев.
+    let mut i = 0usize;
+    while i <= 50 {
+        let ca = 3.0 + i as f32 * 0.1;
+        if let Some((wx0, wx1)) = col_range(ca, ca + 0.95) {
+            let (mut lsum, mut rbsum, mut cnt) = (0f32, 0f32, 0usize);
+            for y in y0..y1 {
+                let row = y * f.w * 4;
+                for x in wx0..wx1 {
+                    let p = &f.px[row + x * 4..][..4];
+                    lsum += light(p) as f32;
+                    rbsum += p[2] as f32 - p[0] as f32;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let pill_lum = lsum / cnt as f32;
+                let pill_rb = rbsum / cnt as f32;
+                if pill_lum >= flank_lum * 2.0 && pill_lum - flank_lum >= 20.0 && pill_rb >= 15.0 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Найти сетку и её нормированный вертикальный сдвиг `|y - y0| / cell` от расчётного положения.
+fn grid_dy(f: &Frame, lum: &Sums, kind: Kind) -> Option<(Grid, f32)> {
+    let (pitch, top, n_rows) = kind.geom();
+    let cell = f.h as f32 * pitch;
+    let y0 = f.h as f32 * top;
     if cell < 20.0 || f.w as f32 <= cell * COLS as f32 {
         return None;
     }
@@ -247,26 +349,57 @@ fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
         bright(m(y), m(y - gap).max(m(y + gap)))
     };
     let near = |test: &dyn Fn(f32) -> bool, at: f32| test(at) || test(at - 1.0) || test(at + 1.0);
+    // Предвычисляем вертикальные линии один раз по всем (x, r) вместо 13-кратного пересчёта в первом цикле.
+    let col_offs: [usize; COLS + 1] = std::array::from_fn(|c| (c as f32 * cell).round() as usize);
+    let max_x = (f.w as f32 - cell * COLS as f32) as usize;
+    let scan_w = max_x + col_offs[COLS];
+    let mut col_hits = vec![0u8; scan_w.min(f.w)];
+    let col_len = col_hits.len();
+    for x in 1..col_len {
+        let xf = x as f32;
+        let mut h = 0u8;
+        for r in 0..n_rows {
+            if upright(xf, y0 + r as f32 * cell) {
+                h += 1;
+            }
+        }
+        col_hits[x] = h;
+    }
     let mut best = (0usize, 0f32);
-    for x in 1..(f.w as f32 - cell * COLS as f32) as usize {
-        let x = x as f32;
-        let n = (0..=COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| upright(x + (c as f32 * cell).round(), y0 + r as f32 * cell)).count();
+    for x in 1..max_x {
+        let n: usize = col_offs.iter().map(|&off| col_hits.get(x + off).copied().unwrap_or(0) as usize).sum();
         if n > best.0 {
-            best = (n, x);
+            best = (n, x as f32);
         }
     }
     let span = (cell * DRIFT) as i32;
     let place = |x: f32| {
         let across = |y: f32, r: f32| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r * cell)).count();
-        let (rows, y) = (-span..=span).map(|d| y0 + d as f32).map(|y| ((0..=ROWS).map(|r| across(y, r as f32)).sum::<usize>(), y)).max_by_key(|v| (v.0, -((v.1 - y0).abs() as i32)))?;
-        let columns = (0..=COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| near(&|x| upright(x, y + r as f32 * cell), x + c as f32 * cell)).count();
+        let up_row = |y: f32, row: f32| (0..=COLS).filter(|&c| near(&|x| upright(x, y + row * cell), x + c as f32 * cell)).count();
+        let (rows, y) = (-span..=span).map(|d| y0 + d as f32).map(|y| ((0..=n_rows).map(|r| across(y, r as f32)).sum::<usize>(), y)).max_by_key(|v| (v.0, -((v.1 - y0).abs() as i32)))?;
+        let columns = (0..=COLS).flat_map(|c| (0..n_rows).map(move |r| (c, r))).filter(|&(c, r)| near(&|x| upright(x, y + r as f32 * cell), x + c as f32 * cell)).count();
         // Шкала под дарами у конца ритуала светлая и длинная, её край похож на линию клеток. У настоящих клеток есть и стенки.
-        let cells = |edge: f32, row: f32| across(y, edge) >= COLS / 2 && (0..=COLS).filter(|&c| near(&|x| upright(x, y + row * cell), x + c as f32 * cell)).count() >= COLS / 3;
-        Some((x, y, columns, rows, cells(-1.0, -1.0) || cells(ROWS as f32 + 1.0, ROWS as f32)))
+        let cells = |edge: f32, row: f32| across(y, edge) >= COLS / 2 && up_row(y, row) >= COLS / 3;
+        let mut outside = cells(-1.0, -1.0) || cells(n_rows as f32 + 1.0, n_rows as f32);
+        let mut ends_ok = true;
+        match kind {
+            Kind::Vendor => {
+                // У торговца 11 строк: требуем реальные стенки в первой и последней строке (отсекает ритуал 12×10)
+                // и отсутствие 12-й строки стенок снизу (отсекает тайник 12×12 даже с золотой рамкой).
+                ends_ok = up_row(y, 0.0) >= COLS / 2 && up_row(y, (n_rows - 1) as f32) >= COLS / 2;
+                outside |= up_row(y, n_rows as f32) >= COLS / 2;
+            }
+            Kind::Ritual => {
+                // Вето на окно торговца (даже если тултип закрыл 11-ю строку): полоса вкладки `-1-` сверху или стенки 11-й строки.
+                let g = Grid { x, y, cell };
+                outside |= up_row(y, n_rows as f32) >= COLS / 2 || has_vendor_tab_bar(f, &g);
+            }
+        }
+        Some((x, y, columns, rows, outside || !ends_ok))
     };
     // под вещами линии почти не видны, и первый поиск мог ошибиться на целую клетку;
-    // зато у занятых клеток цветной фон, а рамка вокруг сетки такого не даёт
-    let filled = |x: f32, y: f32| (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))).filter(|&(c, r)| matches!(backdrop(f, &Grid { x, y, cell }, c, r), [b, g, r] if b > 2 * g.max(r) || r > 3 * g.max(b))).count();
+    // зато у занятых клеток цветной фон (с порогом яркости против чёрного шума), а рамка вокруг сетки такого не даёт
+    let filled = |x: f32, y: f32| (0..COLS).flat_map(|c| (0..n_rows).map(move |r| (c, r))).filter(|&(c, r)| matches!(backdrop(f, &Grid { x, y, cell }, c, r), [b, g, r] if (b > 12 && b > 2 * g.max(r)) || (r > 12 && r > 3 * g.max(b)))).count();
     let (x, y, columns, rows, outside) = (-4..=4)
         .map(|k| best.1 + (k as f32 * cell).round())
         .filter(|x| *x >= 1.0 && x + cell * COLS as f32 <= f.w as f32)
@@ -274,11 +407,11 @@ fn grid(f: &Frame, lum: &Sums) -> Option<Grid> {
         .max_by_key(|v| v.2 + v.3 + 3 * filled(v.0, v.1))?;
     // Сумка персонажа — такая же сетка в 12 столбцов, только рядов пять, и на высоких экранах она попадает
     // ровно в нижнюю половину. У даров линии есть и сверху, и снизу.
-    let half = |from: usize| (from..from + ROWS / 2).map(|r| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r as f32 * cell)).count()).sum::<usize>();
-    let whole = half(0).min(half(ROWS / 2 + 1)) * 5 >= COLS * ROWS / 2;
+    let half = |from: usize| (from..from + n_rows / 2).map(|r| (0..COLS).filter(|&c| near(&|y| flat(x + c as f32 * cell, y), y + r as f32 * cell)).count()).sum::<usize>();
+    let whole = half(0).min(half(n_rows / 2 + 1)) * 5 >= COLS * n_rows / 2;
     // Часть линий закрыта вещами. Ниже и выше даров клеток нет, а в тайнике они продолжаются.
-    let enough = columns * 4 >= (COLS + 1) * ROWS && rows * 4 >= (ROWS + 1) * COLS;
-    (enough && whole && !outside).then_some(Grid { x, y, cell })
+    let enough = columns * 4 >= (COLS + 1) * n_rows && rows * 4 >= (n_rows + 1) * COLS;
+    (enough && whole && !outside).then_some((Grid { x, y, cell }, (y - y0).abs() / cell))
 }
 
 /// Кусок снимка, приведённый к размеру образца.
@@ -382,13 +515,28 @@ pub enum Under {
 
 /// `x`, `y` — место курсора на снимке.
 pub fn under(f: &Frame, g: &Grid, x: f32, y: f32) -> Under {
+    under_kind(f, g, Kind::Ritual, x, y)
+}
+
+/// То же, но с учётом числа строк окна (ритуал 12×10 или торговец 12×11).
+pub fn under_kind(f: &Frame, g: &Grid, kind: Kind, x: f32, y: f32) -> Under {
     let (c, r) = ((x - g.x) / g.cell, (y - g.y) / g.cell);
-    let (cols, rows) = (COLS as f32, ROWS as f32);
+    let (cols, rows) = (COLS as f32, kind.rows() as f32);
     if (0.0..cols).contains(&c) && (0.0..rows).contains(&r) {
         return if taken(f, g, c as usize, r as usize) { Under::Item } else { Under::Window };
     }
-    // сверху заголовок и дань, снизу кнопка
+    // сверху заголовок и дань/вкладка, снизу кнопка/поиск
     if (-1.0..cols + 1.0).contains(&c) && (-4.0..rows + 3.0).contains(&r) { Under::Window } else { Under::Away }
+}
+
+/// Результат полного сканирования кадра.
+pub enum Scan {
+    /// Распознано окно ритуала или торговца униками.
+    Hit(Kind, Grid, Vec<Seen>),
+    /// Найдена сетка 12×11 обычного торговца (уников мало) — не откатываемся к ритуалу, воде и книге.
+    OtherVendor,
+    /// Ни ритуала, ни торговца на кадре нет.
+    None,
 }
 
 impl Icons {
@@ -456,25 +604,79 @@ impl Icons {
 
     /// Прочитать окно даров. None — на снимке его нет.
     pub fn read(&self, f: &Frame) -> Option<(Grid, Vec<Seen>)> {
+        self.read_kind(f, Kind::Ritual)
+    }
+
+    /// Прочитать окно торговца униками (12×11) или окно даров ритуала (12×10).
+    pub fn read_any(&self, f: &Frame) -> Option<(Kind, Grid, Vec<Seen>)> {
+        match self.read_scan(f) {
+            Scan::Hit(kind, g, seen) => Some((kind, g, seen)),
+            Scan::OtherVendor | Scan::None => None,
+        }
+    }
+
+    /// Полное сканирование с различением обычного торговца (чтобы не запускать на нём проверку вод и книги).
+    pub fn read_scan(&self, f: &Frame) -> Scan {
+        if f.w < 200 || f.h < 200 || f.px.len() < f.w * f.h * 4 {
+            return Scan::None;
+        }
+        let lum = Sums::new(f);
+        let v = grid_dy(f, &lum, Kind::Vendor);
+        let r = grid_dy(f, &lum, Kind::Ritual);
+        // Если совпали обе геометрии — выбираем ту, чей верх ближе к расчётному (`|dy| / cell`).
+        let winner = match (v, r) {
+            (Some((vg, vd)), Some((rg, rd))) => if vd <= rd { Some((Kind::Vendor, vg)) } else { Some((Kind::Ritual, rg)) },
+            (Some((vg, _)), None) => Some((Kind::Vendor, vg)),
+            (None, Some((rg, _))) => Some((Kind::Ritual, rg)),
+            (None, None) => None,
+        };
+        let Some((kind, g)) = winner else {
+            return Scan::None;
+        };
+        let (seen, occupied) = self.read_grid(f, &lum, &g, kind);
+        if kind == Kind::Vendor {
+            // Обычный городской торговец имеет ту же сетку 12×11 — запускаемся только если внутри
+            // действительно в основном однозначно узнанные уники (Безымянный прорицатель).
+            let uniq1 = seen.iter().filter(|s| s.names.len() == 1).count();
+            let uniq1_cells: usize = seen.iter().filter(|s| s.names.len() == 1).map(|s| s.w * s.h).sum();
+            return if uniq1 >= 3 && uniq1_cells * 5 >= occupied * 2 {
+                Scan::Hit(Kind::Vendor, g, seen)
+            } else {
+                Scan::OtherVendor
+            };
+        }
+        Scan::Hit(Kind::Ritual, g, seen)
+    }
+
+    fn read_kind(&self, f: &Frame, kind: Kind) -> Option<(Grid, Vec<Seen>)> {
         if f.w < 200 || f.h < 200 || f.px.len() < f.w * f.h * 4 {
             return None;
         }
         let lum = Sums::new(f);
-        let g = grid(f, &lum)?;
-        let mut free = [[false; ROWS]; COLS];
+        let g = grid(f, &lum, kind)?;
+        Some((g, self.read_grid(f, &lum, &g, kind).0))
+    }
+
+    fn read_grid(&self, f: &Frame, lum: &Sums, g: &Grid, kind: Kind) -> (Vec<Seen>, usize) {
+        let n_rows = kind.rows();
+        let uniques_only = kind == Kind::Vendor;
+        let allow_framed = kind == Kind::Ritual;
+        let mut free = [[false; VENDOR_ROWS]; COLS];
+        let mut occupied = 0usize;
         for (c, col) in free.iter_mut().enumerate() {
-            for (r, cell) in col.iter_mut().enumerate() {
-                *cell = taken(f, &g, c, r);
+            for (r, cell) in col.iter_mut().take(n_rows).enumerate() {
+                *cell = taken(f, g, c, r);
+                occupied += *cell as usize;
             }
         }
-        let fits = |free: &[[bool; ROWS]; COLS], c: usize, r: usize, w: usize, h: usize| c + w <= COLS && r + h <= ROWS && (c..c + w).all(|x| (r..r + h).all(|y| free[x][y]));
-        let mut sizes: Vec<(usize, usize)> = self.list.iter().map(|i| (i.w, i.h)).collect();
+        let fits = |free: &[[bool; VENDOR_ROWS]; COLS], c: usize, r: usize, w: usize, h: usize| c + w <= COLS && r + h <= n_rows && (c..c + w).all(|x| (r..r + h).all(|y| free[x][y]));
+        let mut sizes: Vec<(usize, usize)> = self.list.iter().filter(|i| !uniques_only || (!i.goods && !i.en.starts_with("Omen of"))).map(|i| (i.w, i.h)).collect();
         sizes.sort();
         sizes.dedup();
         let mut hits: Vec<(f32, usize, usize, usize, usize, Vec<usize>)> = vec![];
-        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
+        for (c, r) in (0..COLS).flat_map(|c| (0..n_rows).map(move |r| (c, r))) {
             for &(w, h) in sizes.iter().filter(|s| fits(&free, c, r, s.0, s.1)) {
-                if let Some((score, who)) = self.best(&lum, &g, c, r, w, h, false) {
+                if let Some((score, who)) = self.best(lum, g, c, r, w, h, false, uniques_only, allow_framed) {
                     hits.push((score, c, r, w, h, who));
                 }
             }
@@ -487,8 +689,10 @@ impl Icons {
                 continue;
             }
             (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
-            let mut who = if w * h == 1 { self.by_sparks(f, &lum, &g, c, r, who) } else { self.by_colour(f, &g, c, r, who) };
-            if w * h > 1 && score < SURE_GOODS || score < SURE_ALONE && who.iter().any(|&i| self.list[i].goods) {
+            let mut who = if w * h == 1 { self.by_sparks(f, lum, g, c, r, who, allow_framed) } else { self.by_colour(f, g, c, r, who) };
+            // На торговце однозначные многоклеточные уники (напр. Tangletongue 0.79) не сносим из-за соседней неизвестной вещи.
+            let weak_unique = !uniques_only || who.len() != 1;
+            if (w * h > 1 && score < SURE_GOODS && weak_unique) || (score < SURE_ALONE && who.iter().any(|&i| self.list[i].goods)) {
                 shaky.push((c, r, w, h));
             }
             if who.len() > MANY {
@@ -496,39 +700,43 @@ impl Icons {
             }
             out.push(Seen { col: c, row: r, w, h, names: who.iter().map(|&i| self.list[i].en.clone()).collect() });
         }
-        // другой оверлей мог закрыть низ значка своей ценой: смотрим на верх, но верим только одному названию
-        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
-            if !free[c][r] {
-                continue;
-            }
-            if let Some((_, who)) = self.best(&lum, &g, c, r, 1, 1, true).filter(|x| x.1.len() == 1) {
-                free[c][r] = false;
-                out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![self.list[who[0]].en.clone()] });
+        // другой оверлей мог закрыть низ значка своей ценой: смотрим на верх, но верим только одному названию (только ритуал)
+        if allow_framed {
+            for (c, r) in (0..COLS).flat_map(|c| (0..n_rows).map(move |r| (c, r))) {
+                if !free[c][r] {
+                    continue;
+                }
+                if let Some((_, who)) = self.best(lum, g, c, r, 1, 1, true, uniques_only, true).filter(|x| x.1.len() == 1) {
+                    free[c][r] = false;
+                    out.push(Seen { col: c, row: r, w: 1, h: 1, names: vec![self.list[who[0]].en.clone()] });
+                }
             }
         }
         // «товар» или слабое совпадение вплотную к незнакомой вещи скорее её кусок: возвращаем клетки ей
         for (c, r, w, h) in shaky {
             let side = (r..r + h).any(|y| c > 0 && free[c - 1][y] || c + w < COLS && free[c + w][y]);
-            if side || (c..c + w).any(|x| r > 0 && free[x][r - 1] || r + h < ROWS && free[x][r + h]) {
+            if side || (c..c + w).any(|x| r > 0 && free[x][r - 1] || r + h < n_rows && free[x][r + h]) {
                 (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = true));
                 out.retain(|s| (s.col, s.row) != (c, r));
             }
         }
-        // рамка показывает точные границы, даже если сама вещь незнакома
-        for (c, r) in (0..COLS).flat_map(|c| (0..ROWS).map(move |r| (c, r))) {
-            if let Some(&(w, h)) = sizes.iter().rev().find(|s| fits(&free, c, r, s.0, s.1) && framed(&lum, &g, c, r, s.0, s.1)) {
-                (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
-                out.push(Seen { col: c, row: r, w, h, names: vec![] });
+        // рамка показывает точные границы отложенной награды ритуала, даже если сама вещь незнакома
+        if allow_framed {
+            for (c, r) in (0..COLS).flat_map(|c| (0..n_rows).map(move |r| (c, r))) {
+                if let Some(&(w, h)) = sizes.iter().rev().find(|s| fits(&free, c, r, s.0, s.1) && framed(lum, g, c, r, s.0, s.1)) {
+                    (c..c + w).for_each(|x| (r..r + h).for_each(|y| free[x][y] = false));
+                    out.push(Seen { col: c, row: r, w, h, names: vec![] });
+                }
             }
         }
         // занятые клетки, которые остались: соседние считаем одной незнакомой вещью
-        for r in 0..ROWS {
+        for r in 0..n_rows {
             for c in 0..COLS {
                 if free[c][r] {
                     let (mut left, mut right, mut below) = (c, c, r);
                     let mut todo = vec![(c, r)];
                     while let Some((x, y)) = todo.pop() {
-                        if x < COLS && y < ROWS && std::mem::take(&mut free[x][y]) {
+                        if x < COLS && y < n_rows && std::mem::take(&mut free[x][y]) {
                             (left, right, below) = (left.min(x), right.max(x), below.max(y));
                             todo.extend([(x + 1, y), (x.wrapping_sub(1), y), (x, y + 1), (x, y.wrapping_sub(1))]);
                         }
@@ -538,16 +746,16 @@ impl Icons {
             }
         }
         out.sort_by_key(|s| (s.row, s.col));
-        Some((g, out))
+        (out, occupied)
     }
 
     /// Самый похожий значок такого размера и все, кто от него почти не отличается.
     #[allow(clippy::too_many_arguments)]
-    fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize, hidden: bool) -> Option<(f32, Vec<usize>)> {
+    fn best(&self, lum: &Sums, g: &Grid, c: usize, r: usize, w: usize, h: usize, hidden: bool, uniques_only: bool, allow_framed: bool) -> Option<(f32, Vec<usize>)> {
         let n = self.list.iter().find(|i| (i.w, i.h) == (w, h))?.n;
         let covers = if hidden { vec![(0..w * n * h * n).map(|i| ((i / (w * n)) as f32 <= (h * n) as f32 * PLATE) as u8 as f32).collect()] } else {
             let mut all = covers(w, h, n);
-            if framed(lum, g, c, r, w, h) {
+            if allow_framed && framed(lum, g, c, r, w, h) {
                 let open = unmarked(w, h, n);
                 all.iter_mut().for_each(|c| c.iter_mut().zip(&open).for_each(|(c, o)| *c *= o));
             }
@@ -555,7 +763,7 @@ impl Icons {
         };
         let score = |i: &Icon, p: &[f32]| covers.iter().map(|seen| i.score(p, seen)).fold(-1.0, f32::max);
         let p = patch(lum, g, c, r, w, h, n, (0.0, 0.0));
-        let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h)).map(|(k, i)| (score(i, &p), k)).collect();
+        let mut v: Vec<(f32, usize)> = self.list.iter().enumerate().filter(|(_, i)| (i.w, i.h) == (w, h) && (!uniques_only || (!i.goods && !i.en.starts_with("Omen of")))).map(|(k, i)| (score(i, &p), k)).collect();
         v.sort_by(|a, b| b.0.total_cmp(&a.0));
         v.truncate(48);
         if v.first().is_none_or(|x| x.0 < SURE - 0.3) {
@@ -578,12 +786,13 @@ impl Icons {
 
     /// Близнецы в одну клетку отличаются только искрами. Рисуем каждый так, как его нарисовала бы игра, цветным и серым,
     /// и сравниваем со снимком там, где близнецы расходятся.
-    fn by_sparks(&self, f: &Frame, lum: &Sums, g: &Grid, c: usize, r: usize, who: Vec<usize>) -> Vec<usize> {
+    #[allow(clippy::too_many_arguments)]
+    fn by_sparks(&self, f: &Frame, lum: &Sums, g: &Grid, c: usize, r: usize, who: Vec<usize>, allow_framed: bool) -> Vec<usize> {
         if who.len() < 2 {
             return who;
         }
         let n = self.list[who[0]].n;
-        let open = if framed(lum, g, c, r, 1, 1) { unmarked(1, 1, n) } else { vec![1.0; n * n] };
+        let open = if allow_framed && framed(lum, g, c, r, 1, 1) { unmarked(1, 1, n) } else { vec![1.0; n * n] };
         let [b, gr, re] = backdrop(f, g, c, r).map(|v| v as f32 / 255.0);
         let draw = |k: usize, grey: bool| -> Vec<[f32; 3]> {
             let i = &self.list[k];
@@ -814,18 +1023,30 @@ fn backdrop_at(f: &Frame, x0: f32, y0: f32, side: usize) -> [usize; 3] {
     if side == 0 {
         return [0, 0, 0];
     }
-    let dark = |ch: usize| {
-        let mut n = [0usize; 256];
-        for i in 0..side * side {
-            let (x, y) = (x0.max(0.0) as usize + i % side, y0.max(0.0) as usize + i / side);
-            if x < f.w && y < f.h {
-                n[f.px[(y * f.w + x) * 4 + ch] as usize] += 1;
-            }
+    let mut n = [[0usize; 256]; 3];
+    let (bx, by) = (x0.max(0.0) as usize, y0.max(0.0) as usize);
+    for dy in 0..side {
+        let y = by + dy;
+        if y >= f.h {
+            break;
         }
+        let row = y * f.w * 4;
+        for dx in 0..side {
+            let x = bx + dx;
+            if x >= f.w {
+                break;
+            }
+            let p = &f.px[row + x * 4..][..3];
+            n[0][p[0] as usize] += 1;
+            n[1][p[1] as usize] += 1;
+            n[2][p[2] as usize] += 1;
+        }
+    }
+    let pick = |hist: &[usize; 256]| {
         let mut left = side * side * 3 / 10;
-        n.iter().position(|k| { let done = *k > left; left = left.saturating_sub(*k); done }).unwrap_or(0)
+        hist.iter().position(|k| { let done = *k > left; left = left.saturating_sub(*k); done }).unwrap_or(0)
     };
-    [dark(0), dark(1), dark(2)]
+    [pick(&n[0]), pick(&n[1]), pick(&n[2])]
 }
 
 /// Тёмный фон произвольной клетки `(x0, y0, cell)` в явном порядке `[R, G, B]` (0..1).
