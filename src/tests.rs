@@ -1234,7 +1234,8 @@ fn query_is_what_the_window_shows() {
             let q = &q["query"];
             let f = |g: &str, k: &str| q["filters"][g]["filters"][k].clone();
             let near = |v: &serde_json::Value, x: Option<f32>| match x { None => v.is_null(), Some(x) => (v.as_f64().unwrap() as f32 - x).abs() < 0.006 };
-            assert_eq!(q["status"]["option"], shop.status);
+            let want_status = if crate::eval::on_exchange(&it) && shop.status == "securable" { "available" } else { shop.status };
+            assert_eq!(q["status"]["option"], want_status);
             assert_eq!(f("trade_filters", "price")["option"].as_str().unwrap_or(""), shop.currency);
             assert_eq!(f("trade_filters", "indexed")["option"].as_str().unwrap_or(""), shop.listed);
             let stats: Vec<&serde_json::Value> = q["stats"].as_array().unwrap().iter().flat_map(|g| g["filters"].as_array().unwrap()).collect();
@@ -2453,6 +2454,36 @@ fn every_exchange_item_is_recognised() {
     // так игра отдаёт осколок по простому Ctrl+C
     let it = parse(&p, "Класс предмета: Валюта\r\nРедкость: Валюта\r\nОсколок Разлома\r\n--------\r\nРазмер стопки: 10/300\r\n--------\r\nОбъедините 300 осколков, чтобы создать откровенный дар утробы.\r\n").unwrap();
     assert_eq!((it.base_en.as_str(), it.stack), ("Breach Splinter", 10));
+}
+
+#[test]
+fn exchange_query_uses_available_status() {
+    let p = Pack::load();
+    let cases = [
+        ("Валюта", "Божественная сфера", "Divine Orb"),
+        ("Валюта", "Сфера хаоса", "Chaos Orb"),
+        ("Валюта", "Предзнаменование света", "Omen of Light"),
+        ("Валюта", "Древняя челюсть", "Ancient Jawbone"),
+        ("Валюта", "Неогранённый камень умения (уровень 20)", "Uncut Skill Gem (Level 20)"),
+        ("Камни поддержки", "Поток Ракиаты", "Rakiata's Flow"),
+    ];
+    for (cls, ru, en) in cases {
+        let is_gem = cls.contains("Камни");
+        let text = if is_gem {
+            format!("Класс предмета: {cls}\nРедкость: Камень\n{ru}\n--------\nПоддержка\n")
+        } else {
+            format!("Класс предмета: {cls}\nРедкость: Валюта\n{ru}\n--------\nРазмер стопки: 1/20\n")
+        };
+        let it = parse(&p, &text).unwrap_or_else(|e| panic!("{en}: {e}"));
+        assert!(crate::eval::on_exchange(&it), "{en} must be on_exchange");
+        let pl = plan(&p, &it, 0.1, None);
+        assert_eq!(pl.query(&it, &Shop { status: "securable", ..Default::default() }, 0)["query"]["status"]["option"], "available", "{en}");
+        assert_eq!(pl.query(&it, &Shop { status: "online", ..Default::default() }, 0)["query"]["status"]["option"], "online", "{en}");
+        assert_eq!(pl.query(&it, &Shop { status: "any", ..Default::default() }, 0)["query"]["status"]["option"], "any", "{en}");
+    }
+    let gear = parse(&p, SWORD).unwrap();
+    assert!(!crate::eval::on_exchange(&gear));
+    assert_eq!(plan(&p, &gear, 0.1, None).query(&gear, &Shop { status: "securable", ..Default::default() }, 0)["query"]["status"]["option"], "securable");
 }
 
 /// Просьба игрока: у уникальных отмечены все свойства. Проверка на вещах с trade2 нашла ещё три случая.

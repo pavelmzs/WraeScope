@@ -1080,6 +1080,9 @@ impl App {
         if self.panel.wait() > 0 {
             return;
         }
+        if matches!(self.panel.state, State::Exchange(_)) && self.market.old(net::now()) {
+            self.refresh_prices(true);
+        }
         self.panel.limit = None; // клик игрока снимает паузу, дальше поиск снова идёт сам
         // новые условия или клик «Найти лоты» из примерной оценки — сначала память ответов; те же самые после Done — свежий поиск
         self.how = if self.panel.dirty || matches!(self.panel.state, State::Approx(_)) { How::Click } else { How::Fresh };
@@ -1731,7 +1734,13 @@ impl App {
         let ru = self.panel.item.as_ref().map_or(true, |i| i.russian);
         let list: Vec<(&'static str, &'static str)> = match n {
             0 => [("", "Любая валюта", "Any currency"), ("divine", "Божественные сферы", "Divine orbs"), ("exalted", "Сферы возвышения", "Exalted orbs"), ("chaos", "Сферы хаоса", "Chaos orbs")].iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect(),
-            1 => [("securable", "Сразу купить", "Instant buyout"), ("online", "Продавец в сети (личный обмен)", "Seller online (in person)")].iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect(),
+            1 => {
+                if self.panel.item.as_ref().is_some_and(eval::on_exchange) {
+                    [("securable", "Выкуп и в сети", "Buyout & online"), ("online", "Продавец в сети (личный обмен)", "Seller online (in person)"), ("any", "Все (включая оффлайн)", "Any (incl. offline)")].iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect()
+                } else {
+                    [("securable", "Сразу купить", "Instant buyout"), ("online", "Продавец в сети (личный обмен)", "Seller online (in person)")].iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect()
+                }
+            }
             _ => LISTED.iter().map(|x| (x.0, if ru { x.1 } else { x.2 })).collect(),
         };
         let shop = &self.panel.shop;

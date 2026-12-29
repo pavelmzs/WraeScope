@@ -1056,7 +1056,10 @@ impl Plan {
             s
         };
 
-        let mut q = json!({"status": {"option": shop.status}, "stats": stats});
+        // На trade2 валюта и товары обмена Альвы не выставляются в Instant Buyout (`securable` всегда даёт 0 лотов),
+        // поэтому для них по умолчанию ищем `available` (выкуп + в сети).
+        let status = if on_exchange(it) && shop.status == "securable" { "available" } else { shop.status };
+        let mut q = json!({"status": {"option": status}, "stats": stats});
         if let Some(n) = &self.name_en {
             q["name"] = json!(n);
         }

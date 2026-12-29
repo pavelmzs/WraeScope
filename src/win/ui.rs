@@ -1185,7 +1185,7 @@ impl Panel {
 
     fn foot(&mut self, c: &mut Canvas, market: &Market, x0: f32, mut y: f32, width: f32, ru: bool) -> f32 {
         if self.plan.as_ref().is_some_and(|p| p.searchable()) {
-            y = self.go(c, x0, y, width, ru);
+            y = self.go(c, market, x0, y, width, ru);
         }
         let r = Rect::new(x0 + 10.0, y, width - 20.0, self.card_height());
         c.fill(r, 8.0, CARD);
@@ -1233,7 +1233,7 @@ impl Panel {
 
     // ------------------------------------------------------------------ кнопка поиска
     /// Сразу под строками предмета, большая и по центру. Она же показывает отсчёт лимита.
-    fn go(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32, ru: bool) -> f32 {
+    fn go(&mut self, c: &mut Canvas, market: &Market, x0: f32, y: f32, width: f32, ru: bool) -> f32 {
         let t = |a: &'static str, b: &'static str| if ru { a } else { b };
         let left = self.wait();
         let busy = matches!(self.state, State::Busy);
@@ -1250,10 +1250,12 @@ impl Panel {
         let w = (width - 20.0).min(300.0);
         let r = Rect::new(x0 + (width - w) / 2.0, y, w, 38.0);
         let hot = left == 0 && !busy && self.hit(r, Act::Refresh);
-        // золотая — поиск ждёт нажатия, серая — цена уже свежая (и при trust >= 2 для Approx)
+        // золотая — поиск ждёт нажатия, серая — цена уже свежая (и при trust >= 2 для Approx / надёжной цене биржи)
+        let exchange_weak = self.item.as_ref().is_some_and(|i| market.thin(&i.base_en)) || market.old(self.now);
         let need = left == 0
             && !busy
             && match &self.state {
+                State::Exchange(_) => self.dirty || self.limit.is_some() || exchange_weak,
                 State::Approx(e) => self.dirty || self.limit.is_some() || e.trust() <= 1,
                 _ => self.dirty || self.limit.is_some() || self.again.is_some() || !matches!(self.state, State::Done(..)),
             };
@@ -1515,6 +1517,7 @@ impl Panel {
             }
             State::Done(f, None) => {
                 let weak = self.weak().is_some();
+                let ex_msg;
                 let (a, b) = if f.total == 0 && self.again.is_some() {
                     (t("Лотов нет", "Nothing for sale"), t("Условия те же, ответ почти наверняка будет тот же. Нажми ещё раз, если нужен повтор", "Same filters, most likely the same answer. Press again to repeat"))
                 } else if self.spotless() {
@@ -1528,7 +1531,17 @@ impl Panel {
                         t("Точно таких вещей не продают. Нажми «Показать похожие» или уменьши числа", "Nothing exactly like this. Press Show similar or lower the numbers")
                     })
                 } else if f.total == 0 && self.item.as_ref().is_some_and(crate::eval::on_exchange) {
-                    (t("На бирже этой вещи нет", "Not on the exchange"), t("За последние сутки цены на неё нет, отдельных лотов тоже не нашлось.", "No price for the last day and no listings either."))
+                    if let Some(ex) = self.item.as_ref().and_then(|i| m.get(&i.base_en)) {
+                        let (v, u) = pretty(ex, m.divine);
+                        ex_msg = if ru {
+                            format!("На бирже Альвы — {v} {u}. Отдельных лотов на trade2 не нашлось.")
+                        } else {
+                            format!("Alva exchange price — {v} {u}. No individual listings on trade2.")
+                        };
+                        (t("Отдельных лотов нет", "No individual listings"), ex_msg.as_str())
+                    } else {
+                        (t("На бирже этой вещи нет", "Not on the exchange"), t("За последние сутки цены на неё нет, отдельных лотов тоже не нашлось.", "No price for the last day and no listings either."))
+                    }
                 } else if f.total == 0 {
                     (t("Лотов нет, даже похожих", "Nothing for sale, not even similar"), if weak { t("Сними строку в рамке или уменьши числа, потом нажми «Искать»", "Untick the framed line or lower the numbers, then press Search") } else { t("Уменьши числа и нажми «Искать». Возможно, вещь редкая и дорогая", "Lower the numbers and press Search") })
                 } else if m.len() == 0 {
@@ -1642,8 +1655,11 @@ impl Panel {
             "chaos" => t("Хаоса", "Chaos"),
             _ => t("Любая валюта", "Any currency"),
         };
+        let on_ex = self.item.as_ref().is_some_and(crate::eval::on_exchange);
         let who = match self.shop.status {
             "online" => t("Продавец в сети", "Seller online"),
+            "any" => t("Все (вкл. оффлайн)", "Any (incl. offline)"),
+            _ if on_ex => t("Выкуп и в сети", "Buyout & online"),
             _ => t("Сразу купить", "Instant buyout"),
         };
         let when = LISTED.iter().find(|x| x.0 == self.shop.listed).map_or("", |x| if ru { x.1 } else { x.2 });
