@@ -71,7 +71,7 @@ impl Source {
         let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
         (ok(owner) && ok(repo)).then(|| Source {
             api: format!("https://api.github.com/repos/{name}/releases/latest"),
-            releases: format!("https://api.github.com/repos/{name}/releases?per_page=15"),
+            releases: format!("https://api.github.com/repos/{name}/releases?per_page=25"),
             files: format!("https://github.com/{name}/releases/download/"),
         })
     }
@@ -170,12 +170,15 @@ fn parse_release(src: &Source, v: &serde_json::Value, ch: Channel, ver: Version)
 
 fn find_in_channel(body: &[u8], ch: Channel) -> Result<Option<(serde_json::Value, Version)>, String> {
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| "GitHub прислал непонятный ответ".to_string())?;
-    let want_pre = ch == Channel::Beta;
+    // Stable никогда не берёт prerelease. Beta берёт самую свежую не-draft версию вообще:
+    // если вышел более новый Stable, Beta плавно обновится на него (сохраняя канал Beta),
+    // а при выходе следующей беты (например, 0.6.1-beta.1 > 0.6.0) сразу подхватит её.
+    let only_stable = ch == Channel::Stable;
     match v {
         serde_json::Value::Object(_) => {
             let tag = v["tag_name"].as_str().ok_or("в ответе GitHub нет номера версии")?;
             let ver = version(tag).ok_or_else(|| format!("непонятный номер версии: {tag}"))?;
-            if v["draft"] == true || (v["prerelease"] == true) != want_pre {
+            if v["draft"] == true || (only_stable && v["prerelease"] == true) {
                 return Ok(None);
             }
             Ok(Some((v, ver)))
@@ -184,7 +187,7 @@ fn find_in_channel(body: &[u8], ch: Channel) -> Result<Option<(serde_json::Value
             let mut best: Option<(serde_json::Value, Version)> = None;
             let mut bad_tag: Option<String> = None;
             for item in list {
-                if item["draft"] == true || (item["prerelease"] == true) != want_pre {
+                if item["draft"] == true || (only_stable && item["prerelease"] == true) {
                     continue;
                 }
                 let Some(tag) = item["tag_name"].as_str() else {

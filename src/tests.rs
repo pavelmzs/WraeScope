@@ -1428,7 +1428,7 @@ mod updating {
     fn dual_channels_and_asset_selection() {
         let s = src();
         assert_eq!(s.api_for(Channel::Stable), "https://api.github.com/repos/someone/WraeScope/releases/latest");
-        assert_eq!(s.api_for(Channel::Beta), "https://api.github.com/repos/someone/WraeScope/releases?per_page=15");
+        assert_eq!(s.api_for(Channel::Beta), "https://api.github.com/repos/someone/WraeScope/releases?per_page=25");
 
         // порядок версий: 0.5.15 < 0.5.16-beta < 0.5.16-beta.1 < 0.5.16-beta.2 < 0.5.16
         let ord = ["v0.5.15", "v0.5.16-beta", "v0.5.16-beta.1", "v0.5.16-beta2", "v0.5.16"];
@@ -1465,10 +1465,44 @@ mod updating {
         assert_eq!((st.version, st.sha, st.url), (ver(0, 5, 16), [0x55; 32], dl("v0.5.16", "WraeScope_stable.exe")));
         assert_eq!(newer_for(&s, &feed, Channel::Stable, ver(0, 5, 16)), Ok(None));
 
-        // Beta смотрит только prerelease (не draft), берёт свежайший beta.2 и выбирает WraeScope_beta.exe
+        // Beta берёт свежайший не-draft выпуск (и prerelease, и stable): здесь 0.6.0-beta.2 > 0.5.16
         let bt = newer_for(&s, &feed, Channel::Beta, beta_ver(0, 6, 0, 1)).unwrap().unwrap();
         assert_eq!((bt.version, bt.sha, bt.url), (beta_ver(0, 6, 0, 2), [0x22; 32], dl("v0.6.0-beta.2", "WraeScope_beta.exe")));
         assert_eq!(newer_for(&s, &feed, Channel::Beta, beta_ver(0, 6, 0, 2)), Ok(None));
+
+        // Когда вышел Stable 0.6.0 и новее беты нет, Beta плавно грузит Stable 0.6.0 (через WraeScope.exe),
+        // а после выхода 0.6.1-beta.1 автоматически подхватывает её; Stable остаётся на 0.6.0.
+        let stable_newer = serde_json::json!([
+            {"tag_name": "v0.6.0", "draft": false, "prerelease": false, "assets": [
+                asset("v0.6.0", "WraeScope.exe", "60"),
+                asset("v0.6.0", "WraeScope_stable.exe", "61")
+            ]},
+            {"tag_name": "v0.6.0-beta.1", "draft": false, "prerelease": true, "assets": [
+                asset("v0.6.0-beta.1", "WraeScope_beta.exe", "59")
+            ]}
+        ])
+        .to_string()
+        .into_bytes();
+        let bt_st = newer_for(&s, &stable_newer, Channel::Beta, beta_ver(0, 6, 0, 1)).unwrap().unwrap();
+        assert_eq!((bt_st.version, bt_st.sha, bt_st.url), (ver(0, 6, 0), [0x60; 32], dl("v0.6.0", "WraeScope.exe")));
+        assert_eq!(latest_for(&s, &stable_newer, Channel::Beta).unwrap().unwrap().version, ver(0, 6, 0));
+        assert_eq!(detect_channel(std::path::Path::new("WraeScope_beta.exe"), "0.6.0", None), Some(Channel::Beta));
+
+        let next_beta = serde_json::json!([
+            {"tag_name": "v0.6.1-beta.1", "draft": false, "prerelease": true, "assets": [
+                asset("v0.6.1-beta.1", "WraeScope_beta.exe", "71"),
+                asset("v0.6.1-beta.1", "WraeScope.exe", "70")
+            ]},
+            {"tag_name": "v0.6.0", "draft": false, "prerelease": false, "assets": [
+                asset("v0.6.0", "WraeScope.exe", "60"),
+                asset("v0.6.0", "WraeScope_stable.exe", "61")
+            ]}
+        ])
+        .to_string()
+        .into_bytes();
+        let bt_next = newer_for(&s, &next_beta, Channel::Beta, ver(0, 6, 0)).unwrap().unwrap();
+        assert_eq!((bt_next.version, bt_next.sha, bt_next.url), (beta_ver(0, 6, 1, 1), [0x71; 32], dl("v0.6.1-beta.1", "WraeScope_beta.exe")));
+        assert_eq!(newer_for(&s, &next_beta, Channel::Stable, ver(0, 6, 0)), Ok(None));
 
         // Запасной выбор WraeScope.exe, если в выпуске лежит только один общий файл
         let fallback_beta = serde_json::json!([
