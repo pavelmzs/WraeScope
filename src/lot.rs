@@ -411,7 +411,7 @@ const PROPS: [(&str, &str); 28] = [
 ];
 
 /// Класс в базе, по-английски, по-русски.
-const CLASSES: [(&str, &str, &str); 36] = [
+const CLASSES: [(&str, &str, &str); 45] = [
     ("Amulet", "Amulet", "Амулет"),
     ("Belt", "Belt", "Пояс"),
     ("Ring", "Ring", "Кольцо"),
@@ -443,9 +443,27 @@ const CLASSES: [(&str, &str, &str); 36] = [
     ("Spear", "Spear", "Копьё"),
     ("Sceptre", "Sceptre", "Скипетр"),
     ("Talisman", "Talisman", "Талисман"),
+    ("TrapTool", "Trap", "Ловушка"),
     ("Jewel", "Jewel", "Самоцвет"),
     ("Map", "Waystone", "Путевой камень"),
     ("TowerAugment", "Tablet", "Плитка"),
+    ("Flask", "Flask", "Флакон"),
     ("Charm", "Charm", "Оберег"),
+    ("UtilityFlask", "Charm", "Оберег"),
     ("Relic", "Relic", "Реликвия"),
+    ("ExpeditionLogbook", "Logbook", "Журнал экспедиции"),
+    ("MiscMapItem", "Trial Key", "Ключ испытания"),
+    ("Active Skill Gem", "Skill Gem", "Камень умения"),
+    ("MetaSkillGem", "Skill Gem", "Камень умения"),
+    ("SkillGem", "Skill Gem", "Камень умения"),
+    ("Support Skill Gem", "Support Gem", "Камень поддержки"),
 ];
+
+/// Короткое название класса для интерфейса.
+pub fn class_label(cat: &str, ru: bool) -> &str {
+    CLASSES
+        .iter()
+        .find(|x| x.0 == cat)
+        .map(|x| if ru { x.2 } else { x.1 })
+        .unwrap_or(cat)
+}

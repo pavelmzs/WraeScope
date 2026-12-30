@@ -127,6 +127,12 @@ pub enum Act {
     ChannelBar,
     /// Переключить канал версии (Stable / Beta).
     Channel(Channel),
+    /// Переключить область временной памяти выбора (Этот уник / База / Класс).
+    MemoryScope,
+    /// Закрепить память выбора до выхода или вернуть таймер автосброса.
+    MemoryPin,
+    /// Сбросить память выбора и вернуть исходный автовыбор.
+    MemoryReset,
 }
 
 /// Поиск цен для списка ритуала, по кнопке под ним.
@@ -242,6 +248,8 @@ pub struct Panel {
     pub league: String,
     /// Откуда взята важность аффиксов.
     pub note: String,
+    /// Активное правило временной памяти выбора для текущего предмета.
+    pub memory: Option<crate::eval::MemSnap>,
     /// Лимит trade2: раньше искать нельзя, позже — только по кнопке. Живёт дольше предмета.
     pub limit: Option<Instant>,
     /// Сколько секунд идёт поиск (вместе с ожиданием окна лимита).
@@ -317,6 +325,7 @@ impl Panel {
             open: None,
             league: String::new(),
             note: String::new(),
+            memory: None,
             limit: None,
             waited: 0,
             net_waited: 0,
@@ -594,6 +603,9 @@ impl Panel {
                 y = self.item_rows(c, &plan, x0, y, width, ru);
                 if plan.category.is_some() && plan.rows.iter().any(|r| r.is_mod() || r.sect == Sect::Props) {
                     y = self.presets(c, &plan, x0, y, width, ru);
+                }
+                if self.memory.is_some() {
+                    y = self.memory_bar(c, x0, y, width, ru);
                 }
             }
             if self.item.is_some() {
@@ -1255,6 +1267,95 @@ impl Panel {
             c.text(s, f_row, Rect::new(r.x + 24.0, r.y, r.w - 24.0, r.h), Align::Left, false, if on || hot { TEXT } else { DIM });
         }
         y + ph + 8.0
+    }
+
+    /// Компактная полоса активной памяти выбора: область (кликабельна), таймер/булавка и сброс.
+    fn memory_bar(&mut self, c: &mut Canvas, x0: f32, y: f32, width: f32, ru: bool) -> f32 {
+        let Some(m) = self.memory else { return y };
+        let t = |a: &'static str, b: &'static str| if ru { a } else { b };
+        let Some(scope_base) = self.item.as_ref().map(|it| match m.scope {
+            crate::eval::MemScope::Unique => t("Этот уник", "This unique").to_string(),
+            crate::eval::MemScope::Base => format!("{}: {}", t("База", "Base"), it.base),
+            crate::eval::MemScope::Class => format!(
+                "{}: {}",
+                t("Класс", "Class"),
+                crate::lot::class_label(crate::eval::ChoiceMemory::class_key(&it.category), ru)
+            ),
+        }) else {
+            return y;
+        };
+        let st = self.style;
+        let hk = st.hk();
+        let (f_small, f_tiny) = (st.small(), st.tiny());
+        let bar_h = (26.0 * hk).round();
+        let bar = Rect::new(x0 + 10.0, y, width - 20.0, bar_h);
+        c.fill(bar, 6.0, CARD);
+        c.stroke(bar, 6.0, 1.0, Color(GOLD.0, if m.pinned { 0.55 } else { 0.30 }));
+
+        let btn_h = bar_h - 6.0;
+        let btn_y = bar.y + 3.0;
+        let mut rx = bar.x + bar.w - 4.0;
+
+        // Кнопка «Сбросить»
+        let rst_lbl = t("Сбросить", "Reset");
+        let rst_w = (c.measure(rst_lbl, f_tiny, 120.0, false).0 + 14.0).max(52.0);
+        rx -= rst_w;
+        let rst_r = Rect::new(rx, btn_y, rst_w, btn_h);
+        let rst_hot = self.hit(rst_r, Act::MemoryReset);
+        c.fill(rst_r, 4.0, if rst_hot { CARD_HOT } else { Color(BG.0, 0.65) });
+        c.stroke(rst_r, 4.0, 1.0, if rst_hot { BAD } else { LINE });
+        c.text(rst_lbl, f_tiny, rst_r, Align::Center, false, if rst_hot { TEXT } else { DIM });
+
+        rx -= 4.0;
+
+        // Пилюля таймера / булавки «15м» ↔ «до выхода»
+        let pin_lbl = if m.pinned {
+            t("до выхода", "pinned").to_string()
+        } else {
+            format!("{}{}", m.mins_left.max(1), t("м", "m"))
+        };
+        let pin_w = (c.measure(&pin_lbl, f_tiny, 100.0, false).0 + 14.0).max(34.0);
+        rx -= pin_w;
+        let pin_r = Rect::new(rx, btn_y, pin_w, btn_h);
+        let pin_hot = self.hit(pin_r, Act::MemoryPin);
+        c.fill(pin_r, 4.0, if pin_hot { CARD_HOT } else if m.pinned { Color(GOLD.0, 0.16) } else { Color(BG.0, 0.65) });
+        c.stroke(pin_r, 4.0, 1.0, if pin_hot || m.pinned { GOLD } else { LINE });
+        c.text(&pin_lbl, f_tiny, pin_r, Align::Center, false, if m.pinned || pin_hot { GOLD } else { DIM });
+
+        rx -= 6.0;
+
+        // Метка «Память» слева (на узкой панели — компактная золотая точка, чтобы не теснить область)
+        let tag = t("Память", "Memory");
+        let lx = bar.x + 8.0;
+        let tag_w = c.measure(tag, f_tiny, 80.0, false).0 + 2.0;
+        let sx = if rx - (lx + tag_w + 5.0) >= 72.0 {
+            c.text(tag, f_tiny, Rect::new(lx, bar.y, tag_w, bar_h), Align::Left, false, GOLD);
+            lx + tag_w + 5.0
+        } else {
+            c.dot(lx + 3.0, bar.y + bar_h / 2.0, 3.0, GOLD);
+            lx + 11.0
+        };
+
+        // Кликабельная пилюля области действия (стрелка ▾ рисуется отдельно, чтобы многоточие её не срезало)
+        let avail = (rx - sx).max(0.0);
+        if avail >= 24.0 {
+            let arrow_w = if m.can_cycle { 12.0 } else { 0.0 };
+            let text_w = c.measure(&scope_base, f_small, (avail - arrow_w - 10.0).max(8.0), false).0;
+            let sw = (text_w + arrow_w + 14.0).min(avail);
+            let sc_r = Rect::new(sx, btn_y, sw, btn_h);
+            let sc_hot = m.can_cycle && self.hit(sc_r, Act::MemoryScope);
+            c.fill(sc_r, 4.0, if sc_hot { CARD_HOT } else { Color(BG.0, 0.65) });
+            c.stroke(sc_r, 4.0, 1.0, if sc_hot { GOLD } else { Color(GOLD.0, 0.35) });
+            let ink = if sc_hot { TEXT } else { Color(TEXT.0, 0.9) };
+            let tr = Rect::new(sc_r.x + 5.0, sc_r.y, (sc_r.w - 10.0 - arrow_w).max(6.0), sc_r.h);
+            c.text(&scope_base, f_small, tr, Align::Left, false, ink);
+            if m.can_cycle {
+                let ar = Rect::new(sc_r.x + sc_r.w - arrow_w - 3.0, sc_r.y, arrow_w, sc_r.h);
+                c.text("▾", f_tiny, ar, Align::Center, false, if sc_hot { GOLD } else { DIM });
+            }
+        }
+
+        y + bar_h + 7.0
     }
 
     /// Точных лотов меньше трёх, а мягче без спроса не ищем.
