@@ -32,10 +32,62 @@ pub trait Http {
     }
 }
 
+/// Отдельный бакет правил одного имени (`ip`, `account`, ...), чтобы чужие запросы в одном правиле не удваивались в другом.
+/// Метки времени хранятся в знаковых миллисекундах `i64` относительно `Limiter::origin` (отрицательные метки
+/// корректно представляют до-загрузочную историю при uptime Windows < 5 мин, не блокируя короткие окна `Alt+E`).
+struct RuleBucket {
+    name: String,
+    rules: Vec<(usize, u64)>,
+    hits_ms: Vec<i64>,
+}
+
+impl RuleBucket {
+    fn new(name: &str, rules: &[(usize, u64)]) -> Self {
+        RuleBucket { name: name.into(), rules: rules.to_vec(), hits_ms: vec![] }
+    }
+
+    fn used(&self, now_ms: i64, win: u64) -> usize {
+        let win_ms = (win as i64 + 1) * 1000;
+        self.hits_ms.iter().filter(|&&h| now_ms - h < win_ms).count()
+    }
+
+    fn wait(&self, now_ms: i64) -> Duration {
+        let mut w = Duration::ZERO;
+        for &(max, win) in &self.rules {
+            let win_ms = (win as i64 + 1) * 1000;
+            let recent: Vec<i64> = self.hits_ms.iter().copied().filter(|&h| now_ms - h < win_ms).collect();
+            if max > 0 && recent.len() >= max {
+                let oldest = recent[recent.len() - max];
+                let rem_ms = (win_ms - (now_ms - oldest)).max(0) as u64;
+                w = w.max(Duration::from_millis(rem_ms));
+            }
+        }
+        w
+    }
+
+    fn hit(&mut self, now_ms: i64) {
+        let keep_ms = (self.rules.iter().map(|r| r.1).max().unwrap_or(60) as i64 + 1) * 1000;
+        self.hits_ms.retain(|&h| now_ms - h < keep_ms);
+        self.hits_ms.push(now_ms);
+    }
+
+    fn foreign(&mut self, mut seen: Vec<(u64, u64)>, now_ms: i64) {
+        seen.sort();
+        let mut newest: i64 = 0;
+        for (win, n) in seen {
+            let mine = self.used(now_ms, win) as u64;
+            let t_ms = now_ms - newest * 1000;
+            (mine..n).for_each(|_| self.hits_ms.push(t_ms));
+            self.hits_ms.sort_unstable();
+            newest = win as i64 + 1;
+        }
+    }
+}
+
 /// Повторяет правила сервера (`x-rate-limit-*`): не больше max запросов за window секунд.
 pub struct Limiter {
-    rules: Vec<(usize, u64)>,
-    hits: Vec<Instant>,
+    origin: Instant,
+    buckets: Vec<RuleBucket>,
     blocked: Option<Instant>,
     /// Получали ли уже настоящие правила от сервера (после старта или reset — ещё нет).
     learned: bool,
@@ -43,18 +95,23 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new(rules: &[(usize, u64)]) -> Self {
-        Limiter { rules: rules.to_vec(), hits: vec![], blocked: None, learned: false }
+        Limiter { origin: Instant::now(), buckets: vec![RuleBucket::new("_default", rules)], blocked: None, learned: false }
+    }
+
+    fn now_ms(&self, now: Instant) -> i64 {
+        if now >= self.origin {
+            now.duration_since(self.origin).as_millis().min(i64::MAX as u128) as i64
+        } else {
+            -(self.origin.duration_since(now).as_millis().min(i64::MAX as u128) as i64)
+        }
     }
 
     /// Сколько ждать до следующего разрешённого запроса.
     pub fn wait(&self, now: Instant) -> Duration {
         let mut w = self.blocked.map_or(Duration::ZERO, |b| b.saturating_duration_since(now));
-        for &(max, win) in &self.rules {
-            let win = Duration::from_secs(win + 1);
-            let recent: Vec<&Instant> = self.hits.iter().filter(|h| now.duration_since(**h) < win).collect();
-            if max > 0 && recent.len() >= max {
-                w = w.max(win - now.duration_since(*recent[recent.len() - max]));
-            }
+        let now_ms = self.now_ms(now);
+        for b in &self.buckets {
+            w = w.max(b.wait(now_ms));
         }
         w
     }
@@ -63,47 +120,116 @@ impl Limiter {
         self.blocked.is_some_and(|b| b > now)
     }
 
-    /// Хватает ли свободных слотов сразу на `n` запросов во всех окнах без нарушения лимита.
-    pub fn can_fit(&self, n: usize, now: Instant) -> bool {
-        !self.is_blocked(now)
-            && !self.rules.is_empty()
-            && self.rules.iter().all(|&(max, win)| max > 0 && self.used(now, win) + n <= max)
+    pub fn is_learned(&self) -> bool {
+        self.learned
     }
 
-    fn used(&self, now: Instant, win: u64) -> usize {
-        self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count()
+    pub fn has_window_at_least(&self, min_win: u64) -> bool {
+        self.buckets.iter().any(|b| b.rules.iter().any(|&(max, win)| max > 0 && win >= min_win))
+    }
+
+    /// Хватает ли свободных слотов сразу на `n` запросов во всех окнах без нарушения лимита.
+    pub fn can_fit(&self, n: usize, now: Instant) -> bool {
+        let now_ms = self.now_ms(now);
+        !self.is_blocked(now)
+            && !self.buckets.is_empty()
+            && self.buckets.iter().all(|b| !b.rules.is_empty() && b.rules.iter().all(|&(max, win)| max > 0 && b.used(now_ms, win) + n <= max))
     }
 
     /// Критичный остаток в длинных окнах (минута, 5 минут, 6 часов): оставляем ~10% (2 из 15, 3 из 30, 10 из 600)
     /// на ручной поиск, чтобы автопоиск не уводил в долгий блок. Короткое окно (5 за 10 с) не триггерит кнопку.
     pub fn tight(&self, now: Instant) -> bool {
-        self.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| {
-            let reserve = max.div_ceil(10).clamp(1, 10);
-            max > 0 && self.used(now, win) + reserve >= max
+        let now_ms = self.now_ms(now);
+        self.buckets.iter().any(|b| {
+            b.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| {
+                let reserve = max.div_ceil(10).clamp(1, 10);
+                max > 0 && b.used(now_ms, win) + reserve >= max
+            })
         })
     }
 
     /// Предельный остаток для серий однотипных предметов и однозапросных проверок (карты, уники):
     /// пропускаем автопоиск почти до конца лимита, оставляя последний слот на ручную кнопку.
     pub fn critical(&self, now: Instant) -> bool {
-        self.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| {
-            let reserve = if max >= 100 { 5 } else { 1 };
-            max > 0 && self.used(now, win) + reserve >= max
+        let now_ms = self.now_ms(now);
+        self.buckets.iter().any(|b| {
+            b.rules.iter().filter(|r| r.1 >= 60).any(|&(max, win)| {
+                let reserve = if max >= 100 { 5 } else { 1 };
+                max > 0 && b.used(now_ms, win) + reserve >= max
+            })
+        })
+    }
+
+    /// Проверка фазового запаса для распределённого помощника по всем выученным бакетам.
+    pub fn helper_search_ok(&self, steps_left: usize, now: Instant) -> bool {
+        if !self.learned || self.is_blocked(now) || !self.wait(now).is_zero() || !self.has_window_at_least(3600) {
+            return false;
+        }
+        let now_ms = self.now_ms(now);
+        let need = steps_left.max(1);
+        self.buckets.iter().all(|b| {
+            !b.rules.is_empty()
+                && b.rules.iter().all(|&(max, win)| {
+                    if max == 0 {
+                        return false;
+                    }
+                    let u = b.used(now_ms, win);
+                    if win <= 15 {
+                        u == 0
+                    } else if win < 3600 {
+                        (u + need) * 4 <= max
+                    } else {
+                        (u + need) * 3 <= max
+                    }
+                })
+        })
+    }
+
+    /// Проверка фазового запаса `/fetch` для помощника (`allow_one_short`: допускаем наш 1 хит из `HelpFetch1`).
+    pub fn helper_fetch_ok(&self, need_fetches: usize, allow_one_short: bool, now: Instant) -> bool {
+        if !self.learned || self.is_blocked(now) || !self.wait(now).is_zero() {
+            return false;
+        }
+        let now_ms = self.now_ms(now);
+        let need = need_fetches.max(1);
+        self.buckets.iter().all(|b| {
+            !b.rules.is_empty()
+                && b.rules.iter().all(|&(max, win)| {
+                    if max == 0 {
+                        return false;
+                    }
+                    let u = b.used(now_ms, win);
+                    if win <= 5 {
+                        if allow_one_short {
+                            u <= 1 && (u + 1) * 4 <= max
+                        } else {
+                            u == 0
+                        }
+                    } else {
+                        (u + need) * 4 <= max
+                    }
+                })
         })
     }
 
     pub fn hit(&mut self, now: Instant) {
-        let keep = Duration::from_secs(self.rules.iter().map(|r| r.1).max().unwrap_or(60) + 1);
-        self.hits.retain(|h| now.duration_since(*h) < keep);
-        self.hits.push(now);
+        let now_ms = self.now_ms(now);
+        for b in &mut self.buckets {
+            b.hit(now_ms);
+        }
     }
 
     pub fn learn(&mut self, r: &Resp, now: Instant) {
+        let now_ms = self.now_ms(now);
         if let Some(names) = r.header("x-rate-limit-rules") {
-            let mut rules = vec![];
-            for n in names.split(',').map(str::trim) {
-                let limit = r.header(&format!("x-rate-limit-{n}")).unwrap_or("");
-                let state = r.header(&format!("x-rate-limit-{n}-state")).unwrap_or("");
+            let mut parsed_any = false;
+            let mut active_names: Vec<String> = Vec::new();
+            let default_hits = self.buckets.iter().find(|b| b.name == "_default").map(|b| b.hits_ms.clone());
+            for raw_n in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let key = raw_n.to_ascii_lowercase();
+                let limit = r.header(&format!("x-rate-limit-{raw_n}")).unwrap_or("");
+                let state = r.header(&format!("x-rate-limit-{raw_n}-state")).unwrap_or("");
+                let mut rules = vec![];
                 let mut seen: Vec<(u64, u64)> = vec![];
                 for (l, s) in limit.split(',').zip(state.split(',').chain(std::iter::repeat(""))) {
                     let v: Vec<u64> = l.split(':').filter_map(|x| x.trim().parse().ok()).collect();
@@ -115,33 +241,30 @@ impl Limiter {
                         self.block(now, p);
                     }
                 }
-                self.foreign(seen, now);
+                if !rules.is_empty() {
+                    parsed_any = true;
+                    active_names.push(key.clone());
+                    if let Some(b) = self.buckets.iter_mut().find(|b| b.name == key) {
+                        b.rules = rules;
+                        b.foreign(seen, now_ms);
+                    } else {
+                        let mut b = RuleBucket::new(&key, &rules);
+                        if let Some(h) = &default_hits {
+                            b.hits_ms = h.clone();
+                        }
+                        b.foreign(seen, now_ms);
+                        self.buckets.push(b);
+                    }
+                }
             }
-            if !rules.is_empty() {
-                self.rules = rules;
+            if parsed_any {
+                self.buckets.retain(|b| active_names.iter().any(|n| n == &b.name));
                 self.learned = true;
             }
         }
         if r.status == 429 {
             let s = r.header("retry-after").and_then(|v| v.trim().parse().ok()).unwrap_or(60);
             self.block(now, s);
-        }
-    }
-
-    /// Сервер насчитал больше нашего: с того же адреса искали браузер или другой оверлей, либо программу
-    /// перезапускали. `seen` — окно и сколько в нём запросов. Чужой запрос, который есть в окне 6 часов,
-    /// но не в окне 5 минут, старше 5 минут: записать его как только что сделанный значит заблокировать самих себя.
-    fn foreign(&mut self, mut seen: Vec<(u64, u64)>, now: Instant) {
-        seen.sort();
-        let mut newest = 0;
-        for (win, n) in seen {
-            let mine = self.hits.iter().filter(|h| now.duration_since(**h).as_secs() <= win).count() as u64;
-            // компьютер включён недавно, и такого момента для него ещё не было
-            if let Some(t) = now.checked_sub(Duration::from_secs(newest)) {
-                (mine..n).for_each(|_| self.hits.push(t));
-            }
-            self.hits.sort();
-            newest = win + 1;
         }
     }
 
@@ -152,7 +275,9 @@ impl Limiter {
 
     /// Сбросить накопленную историю запросов и активную блокировку (например, после смены IP).
     pub fn reset(&mut self) {
-        self.hits.clear();
+        for b in &mut self.buckets {
+            b.hits_ms.clear();
+        }
         self.blocked = None;
         self.learned = false;
     }
@@ -427,13 +552,19 @@ impl Desk {
     pub fn next(&self, now: Instant) -> Duration {
         let calm = self.client.asked.map_or(Duration::ZERO, |t| Duration::from_millis(2500).saturating_sub(now.duration_since(t)));
         let hold = self.hold.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
-        calm.max(hold).max(self.client.search.wait(now))
+        calm.max(hold).max(self.client.search.wait(now)).max(self.client.fetch.wait(now))
     }
 
     /// Самые дешёвые лоты уникальной вещи или камня умения: один поиск и десять лотов. Вызывать, когда `next` вернул ноль.
     /// Условия те же, что у сайта в unique_market.py: цены должны совпадать.
     pub fn named(&mut self, http: &dyn Http, league: &str, name: &str) -> Result<Found, Trouble> {
-        self.hold = None; // список ищет только кнопка, а она снимает прошедшую паузу
+        let now = Instant::now();
+        if let Some(t) = self.hold {
+            if now < t {
+                return Err(Trouble::Limit(t));
+            }
+            self.hold = None;
+        }
         self.client.fetch_warn = None;
         let mut q = json!({"query": {"status": {"option": "securable"}, "stats": [{"type": "and", "filters": []}]}, "sort": {"price": "asc"}});
         match crate::uniq::gem(name) {
@@ -482,8 +613,8 @@ struct Part {
 const PART: Duration = Duration::from_secs(300);
 
 pub struct Client {
-    search: Limiter,
-    fetch: Limiter,
+    pub(crate) search: Limiter,
+    pub(crate) fetch: Limiter,
     /// Какой адрес ответил последним.
     host: usize,
     /// После этого момента новые запросы не начинаем: игрок уже увидел ошибку.
@@ -504,8 +635,30 @@ pub struct Client {
 impl Default for Client {
     fn default() -> Self {
         // Осторожные значения до первого ответа сервера, потом берутся настоящие.
-        Client { search: Limiter::new(&[(5, 10), (15, 60), (30, 300)]), fetch: Limiter::new(&[(12, 4), (16, 12)]), host: 0, until: None, limited: None, part: None, status: 0, asked: None, state: String::new(), fetch_warn: None }
+        Client {
+            search: Limiter::new(&[(5, 10), (15, 60), (30, 300), (600, 21600)]),
+            fetch: Limiter::new(&[(12, 4), (16, 12)]),
+            host: 0,
+            until: None,
+            limited: None,
+            part: None,
+            status: 0,
+            asked: None,
+            state: String::new(),
+            fetch_warn: None,
+        }
     }
+}
+
+/// Ошибка изолированного фонового шага помощника (`helper_find` / `helper_fetch`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelperErr {
+    /// Недостаточно запаса лимитов (или лимиты ещё не выучены) — без штрафа/backoff.
+    NotReady,
+    /// HTTP 429 / 403 / 5xx / сетевой сбой — требует backoff (и `retry_after_secs`, если сервер указал).
+    Backoff { status: u32, retry_after: Option<u64>, msg: String },
+    /// Ошибка формата/отказа самого trade2 без бана (например 400).
+    Rejected(String),
 }
 
 pub fn encode(s: &str) -> String {
@@ -681,6 +834,75 @@ impl Client {
 
     pub fn fetch(&mut self, http: &dyn Http, ids: &[String], query: &str) -> Result<Vec<Listing>, String> {
         Ok(read_all(&self.items(http, ids, query)?))
+    }
+
+    /// Узнали ли уже реальные лимиты `search` (включая >= 1 ч окно) и `fetch` от `trade2`.
+    pub fn helper_learned(&self) -> bool {
+        self.search.is_learned() && self.fetch.is_learned() && self.search.has_window_at_least(3600)
+    }
+
+    /// Проверка фазы `HelpFind` (старт шага): проверяет `search` (с учётом `steps_left`) и `fetch`.
+    pub fn helper_ready_find(&self, steps_left: usize, now: Instant) -> bool {
+        self.search.helper_search_ok(steps_left, now) && self.fetch.helper_fetch_ok(2, false, now)
+    }
+
+    /// Проверка фазы `HelpFetch1` (первые 10 лотов): проверяет ТОЛЬКО `fetch`.
+    pub fn helper_ready_fetch1(&self, need_fetches: usize, now: Instant) -> bool {
+        self.fetch.helper_fetch_ok(need_fetches, false, now)
+    }
+
+    /// Проверка фазы `HelpFetch2` (лоты 11..20): проверяет ТОЛЬКО `fetch`, допуская наш 1 хит из `HelpFetch1`.
+    pub fn helper_ready_fetch2(&self, now: Instant) -> bool {
+        self.fetch.helper_fetch_ok(1, true, now)
+    }
+
+    /// Изолированный 1-запросный поиск помощника: строго текущий хост, 0 ретраев, 0 sleep,
+    /// `lim.hit()` до отправки, `lim.learn()` на каждом ответе, НЕ трогает `Desk::hold`/`asked`/`host`/`state`/`part`.
+    pub fn helper_find(&mut self, http: &dyn Http, league: &str, body: &str, steps_left: usize) -> Result<SearchBody, HelperErr> {
+        let now = Instant::now();
+        if !self.helper_ready_find(steps_left, now) {
+            return Err(HelperErr::NotReady);
+        }
+        self.search.hit(now);
+        let (host, prefix) = HOSTS[self.host];
+        let path = format!("{prefix}/search/poe2/{}", encode(league));
+        let r = http.send("POST", host, &path, Some(body)).map_err(|msg| HelperErr::Backoff { status: 0, retry_after: None, msg })?;
+        self.search.learn(&r, Instant::now());
+        if r.status == 429 || r.status == 403 || r.status >= 500 {
+            let ra = r.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.min(21_600));
+            return Err(HelperErr::Backoff { status: r.status, retry_after: ra, msg: format!("trade2 status {}", r.status) });
+        }
+        match serde_json::from_slice::<SearchBody>(&r.body) {
+            Ok(b) if b.error.is_none() && r.status == 200 => Ok(b),
+            Ok(b) => Err(HelperErr::Rejected(trouble(r.status, b.error))),
+            Err(_) => Err(HelperErr::Rejected(trouble(r.status, None))),
+        }
+    }
+
+    /// Изолированная 1-запросная загрузка лотов помощника (до 10 ID за фазу): строго текущий хост, 0 ретраев, 0 sleep.
+    pub fn helper_fetch(&mut self, http: &dyn Http, ids: &[String], query: &str, second_chunk: bool, need_fetches: usize) -> Result<Vec<Value>, HelperErr> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let now = Instant::now();
+        let ok = if second_chunk { self.helper_ready_fetch2(now) } else { self.helper_ready_fetch1(need_fetches, now) };
+        if !ok {
+            return Err(HelperErr::NotReady);
+        }
+        self.fetch.hit(now);
+        let (host, prefix) = HOSTS[self.host];
+        let path = format!("{prefix}/fetch/{}?query={}", ids.join(","), encode(query));
+        let r = http.send("GET", host, &path, None).map_err(|msg| HelperErr::Backoff { status: 0, retry_after: None, msg })?;
+        self.fetch.learn(&r, Instant::now());
+        if r.status == 429 || r.status == 403 || r.status >= 500 {
+            let ra = r.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.min(21_600));
+            return Err(HelperErr::Backoff { status: r.status, retry_after: ra, msg: format!("trade2 fetch status {}", r.status) });
+        }
+        let b: FetchBody = serde_json::from_slice(&r.body).map_err(|_| HelperErr::Rejected(trouble(r.status, None)))?;
+        if b.error.is_some() || r.status != 200 {
+            return Err(HelperErr::Rejected(trouble(r.status, b.error)));
+        }
+        Ok(b.result)
     }
 
     /// Лоты как прислал trade2: вместе с границами значений.

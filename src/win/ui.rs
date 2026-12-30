@@ -1592,11 +1592,12 @@ impl Panel {
                 if e.is_range {
                     let ((lo, lu), (hi, hu)) = pretty_pair(e.low, e.high, e.divine);
                     if (&lo, lu) == (&hi, hu) {
-                        self.big(c, r, e.low, e.divine, "≈ ");
+                        self.big(c, r, e.low, e.divine, if e.disp_hi_plus { "≥ " } else { "≈ " });
                     } else {
+                        let hi_s = if e.disp_hi_plus { format!("{hi}+") } else { hi };
                         let mut f = if !wide && lu != hu { st.font(22.0, true) } else { st.font(25.0, true) };
                         let mut sz = (if !wide && lu != hu { 26.0 } else { 30.0 } * hk).round();
-                        let approx_w = c.measure(&format!("{lo} – {hi}"), f, 600.0, false).0 + sz * if lu != hu { 2.3 } else { 1.2 };
+                        let approx_w = c.measure(&format!("{lo} – {hi_s}"), f, 600.0, false).0 + sz * if lu != hu { 2.3 } else { 1.2 };
                         if approx_w > r.w - 24.0 {
                             f = st.font(20.0, true);
                             sz = (24.0 * hk).round();
@@ -1605,7 +1606,7 @@ impl Panel {
                         if lu != hu {
                             bits.push(Bit::Coin(lu, sz));
                         }
-                        bits.extend([Bit::Text(" – ", f, DIM), Bit::Text(&hi, f, TEXT), Bit::Coin(hu, sz)]);
+                        bits.extend([Bit::Text(" – ", f, DIM), Bit::Text(&hi_s, f, TEXT), Bit::Coin(hu, sz)]);
                         flow(c, st, Rect::new(r.x, r.y + (19.0 * hk).round(), r.w, (36.0 * hk).round()), &bits);
                     }
                 } else {
@@ -1675,6 +1676,14 @@ impl Panel {
 
                 // Строка 4: рыночный коридор + надёжность
                 let ((mlo, mlu), (mhi, mhu)) = pretty_pair(e.market_low, e.market_high, e.divine);
+                let same_mkt = (&mlo, mlu) == (&mhi, mhu) || (e.market_ceiling_cut && e.market_high <= e.market_low * 1.05);
+                let mhi_disp = if same_mkt && e.market_ceiling_cut {
+                    format!("{mlo}+")
+                } else if e.market_ceiling_cut {
+                    format!("{mhi}+")
+                } else {
+                    mhi
+                };
                 let (word, col) = match (e.trust, wide) {
                     (3, true) => (t("высокая", "high"), GOOD),
                     (3, false) => (t("выс.", "high"), GOOD),
@@ -1691,14 +1700,14 @@ impl Panel {
                 };
                 let csz = (17.0 * hk).round();
                 let mut bits = vec![Bit::Text(&mkt_lbl, f_small, DIM)];
-                if (&mlo, mlu) != (&mhi, mhu) {
+                if !same_mkt {
                     bits.push(Bit::Text(&mlo, f_small, TEXT));
                     if mlu != mhu {
                         bits.push(Bit::Coin(mlu, csz));
                     }
                     bits.push(Bit::Text(" – ", f_small, DIM));
                 }
-                bits.extend([Bit::Text(&mhi, f_small, TEXT), Bit::Coin(mhu, csz), Bit::Text(&conf_lbl, f_small, DIM), Bit::Text(word, f_label, col)]);
+                bits.extend([Bit::Text(&mhi_disp, f_small, TEXT), Bit::Coin(if same_mkt { mlu } else { mhu }, csz), Bit::Text(&conf_lbl, f_small, DIM), Bit::Text(word, f_label, col)]);
                 let y4 = if has_row3 { r.y + (76.0 * hk).round() } else { r.y + (56.0 * hk).round() };
                 flow(c, st, Rect::new(r.x, y4, r.w, (16.0 * hk).round()), &bits);
             }
@@ -2340,10 +2349,12 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
     let line_h = (26.0 * hk).round();
     for (i, r) in list.iter().enumerate() {
         let known = r.guesses.iter().any(|g| g.price.is_some());
-        let wide = |p: (f32, f32)| p.1 > p.0 * 1.05;
+        let is_wide = |g: &crate::uniq::Guess, p: (f32, f32)| p.1 > p.0 * if g.ceiling_cut { 1.15 } else { 1.05 };
         let max_days = r.guesses.iter().map(|g| g.days).max().unwrap_or(0);
         let any_thin = r.guesses.iter().any(|g| g.thin);
         let any_noisy = r.guesses.iter().any(|g| g.noisy);
+        let any_cut = r.guesses.iter().any(|g| g.ceiling_cut);
+        let any_stale = r.guesses.iter().any(|g| g.stale);
         let mut notes: Vec<String> = vec![];
         if r.guesses.len() > 1 {
             notes.push("одно из этих: наведи курсор и посмотри".into());
@@ -2358,6 +2369,11 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
         if any_thin {
             notes.push("мало сделок".into());
         }
+        if any_cut {
+            notes.push("верх залежался (стена 1 div)".into());
+        } else if any_stale {
+            notes.push("верх залежался".into());
+        }
         if any_noisy {
             notes.push("верх шумит".into());
         }
@@ -2371,8 +2387,9 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
             .guesses
             .iter()
             .map(|g| {
-                let extra = if g.draft && g.price.is_some_and(wide) { 20.0 } else { 0.0 };
-                let pad = (if g.price.is_some_and(wide) { 150.0 + extra } else { 84.0 }) * st.fs().max(1.0);
+                let wide_p = g.price.is_some_and(|p| is_wide(g, p));
+                let extra = if g.draft && wide_p { 20.0 } else if g.ceiling_cut { 8.0 } else { 0.0 };
+                let pad = (if wide_p { 150.0 + extra } else { 84.0 + extra }) * st.fs().max(1.0);
                 let room = (right - left_in - pad).max(90.0);
                 (room, c.measure(&g.name, font, room, true).1.max((18.0 * hk).round()) + 8.0)
             })
@@ -2386,12 +2403,13 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
         for (g, (room, nh)) in r.guesses.iter().zip(lines) {
             c.text(&g.name, font, Rect::new(left_in, line + 4.0, room, nh - 8.0), Align::Left, true, if g.price.is_some() { TEXT } else { DIM });
             match g.price {
-                Some((low, high)) if wide((low, high)) => {
+                Some((low, high)) if is_wide(g, (low, high)) => {
                     let ((va, ua), (vb, ub)) = pretty_pair(low, high, m.divine);
+                    let vb_s = if g.ceiling_cut { format!("{vb}+") } else { vb.clone() };
                     let lx = if (&va, ua) == (&vb, ub) {
-                        coins_val(c, st, &vb, ub, right, line, line_h, tint)
+                        coins_val(c, st, &vb_s, ub, right, line, line_h, tint)
                     } else {
-                        let x = coins_val(c, st, &vb, ub, right, line, line_h, tint);
+                        let x = coins_val(c, st, &vb_s, ub, right, line, line_h, tint);
                         c.text("–", f_row, Rect::new(x - 14.0, line, 12.0, line_h), Align::Center, false, DIM);
                         if ua == ub {
                             let vw = (68.0 * st.fs().max(1.0)).round();
@@ -2405,6 +2423,14 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
                     if g.draft {
                         let dw = (20.0 * st.fs().max(1.0)).round();
                         c.text("от", f_small, Rect::new(lx - dw - 4.0, line, dw, line_h), Align::Right, false, DIM);
+                    }
+                }
+                Some((p, _)) if g.ceiling_cut => {
+                    let (v, u) = pretty(p, m.divine);
+                    let x = coins_val(c, st, &format!("{v}+"), u, right, line, line_h, tint);
+                    if g.draft {
+                        let dw = (20.0 * st.fs().max(1.0)).round();
+                        c.text("от", f_small, Rect::new(x - dw - 4.0, line, dw, line_h), Align::Right, false, DIM);
                     }
                 }
                 Some((p, _)) => {
@@ -2422,7 +2448,7 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
             line += nh;
         }
         if !notes.is_empty() {
-            c.text(&notes_joined, f_small, Rect::new(left_in, line - 4.0, right - left_in, notes_h), Align::Left, true, if any_noisy { GOLD } else { DIM });
+            c.text(&notes_joined, f_small, Rect::new(left_in, line - 4.0, right - left_in, notes_h), Align::Left, true, if any_noisy || any_cut || any_stale { GOLD } else { DIM });
         }
         y += h + 4.0;
     }

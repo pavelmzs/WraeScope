@@ -144,6 +144,7 @@ pub enum MenuAct {
     SetLeague(Option<String>),
     SetDisplay { cfg: DisplayCfg, save: bool },
     ResetLimit,
+    ToggleHelper,
     OpenSettings,
     Reload,
     ToggleAutostart,
@@ -172,6 +173,7 @@ enum ItemId {
     OpenLeagues,
     OpenDisplay,
     ResetLimit,
+    ToggleHelper,
     ToggleSettings,
     OpenSettings,
     Reload,
@@ -203,6 +205,8 @@ pub struct MenuSnap {
     pub leagues: Vec<String>,
     pub wait_secs: u64,
     pub autostart: bool,
+    pub helper_on: bool,
+    pub helper_status: String,
     pub display: DisplayCfg,
     /// Размеры экрана/игры и системный DPI монитора для подсказки: `(w, h, monitor_dpi)`.
     pub screen_info: (i32, i32, u32),
@@ -226,6 +230,8 @@ impl Default for MenuSnap {
             leagues: vec![],
             wait_secs: 0,
             autostart: false,
+            helper_on: false,
+            helper_status: String::new(),
             display: DisplayCfg::default(),
             screen_info: (1920, 1080, 96),
             overlay_visible: false,
@@ -525,6 +531,7 @@ impl MenuInner {
                 h += 29.0; // Проверить предмет
                 h += 29.0; // Лига
                 h += 29.0; // Размер и вид
+                h += 29.0; // Помогать базе
                 if self.show_limit_row() {
                     h += 29.0;
                 }
@@ -734,6 +741,22 @@ impl MenuInner {
             c.text("Размер и вид", F_ROW, Rect::new(r.x + 28.0, r.y, 110.0, r.h), Align::Left, false, TEXT);
             c.text(&size_summary, F_SMALL, Rect::new(r.x + 130.0, r.y, r.w - 152.0, r.h), Align::Right, false, if custom_disp { GOLD } else { DIM });
             draw_chevron(c, r.x + r.w - 14.0, r.y + r.h / 2.0, false, if hot { TEXT } else { FAINT });
+        });
+
+        let help_on = self.snap.helper_on;
+        let help_st = self.snap.helper_status.clone();
+        y = self.draw_row(c, x0, y, w, 29.0, ItemId::ToggleHelper, true, |c, r, hot| {
+            let dot_col = if help_on { ch_accent } else if hot { TEXT } else { DIM };
+            c.dot(r.x + 15.0, r.y + r.h / 2.0, 3.2, dot_col);
+            c.text("Помогать базе", F_ROW, Rect::new(r.x + 28.0, r.y, 108.0, r.h), Align::Left, false, TEXT);
+            if !help_st.is_empty() {
+                c.text(&help_st, F_SMALL, Rect::new(r.x + 126.0, r.y, r.w - 170.0, r.h), Align::Right, false, if help_on { DIM } else { FAINT });
+            }
+            let tr = Rect::new(r.x + r.w - 38.0, r.y + (r.h - 15.0) / 2.0, 28.0, 15.0);
+            c.fill(tr, 7.5, if help_on { Color(GOOD.0, 0.28) } else { CARD });
+            c.stroke(tr, 7.5, 1.0, if help_on { Color(GOOD.0, 0.72) } else { LINE });
+            let kx = if help_on { tr.x + tr.w - 7.5 } else { tr.x + 7.5 };
+            c.dot(kx, tr.y + 7.5, 4.5, if help_on { GOOD } else { FAINT });
         });
 
         if self.show_limit_row() {
@@ -1151,6 +1174,11 @@ impl MenuInner {
             ItemId::DismissSwitchErr => {
                 self.push_event(MenuEvent::Act(MenuAct::DismissSwitchError));
                 MenuCmd::None
+            }
+            ItemId::ToggleHelper => {
+                self.snap.helper_on = !self.snap.helper_on;
+                self.push_event(MenuEvent::Act(MenuAct::ToggleHelper));
+                MenuCmd::Redraw
             }
             ItemId::ToggleAutostart => {
                 self.push_event(MenuEvent::Act(MenuAct::ToggleAutostart));

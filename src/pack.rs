@@ -1,6 +1,8 @@
 //! Встроенная база: шаблоны строк игры, имена предметов, тиры аффиксов.
 //! Всё лежит одним блоком (~1.5 МБ) и ищется двоичным поиском, отдельных строк в памяти нет.
 
+use std::sync::OnceLock;
+
 static PACKED: &[u8] = include_bytes!("../data/pack.bin");
 
 pub struct Pack {
@@ -11,6 +13,7 @@ pub struct Pack {
     t: (usize, usize),
     k: (usize, usize),
     conds: u32,
+    stat_ids: OnceLock<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +134,7 @@ impl Pack {
         let i = m + nm * 20;
         let t = i + ni * 16;
         let k = t + nt * 16;
-        Pack { raw, text, m: (m, nm), i: (i, ni), t: (t, nt), k: (k, nk), conds }
+        Pack { raw, text, m: (m, nm), i: (i, ni), t: (t, nt), k: (k, nk), conds, stat_ids: OnceLock::new() }
     }
 
     fn u32(&self, p: usize) -> u32 {
@@ -238,6 +241,39 @@ impl Pack {
 
     pub fn meta_name(&self, meta: &str) -> Option<&str> {
         self.find(self.k, 16, fnv(meta)).next().map(|p| self.line(self.u32(p + 8)))
+    }
+
+    /// Проверяет, существует ли базовый ID стата (без суффикса `|<option>`) в локальной базе `Pack`.
+    pub fn has_stat_id(&self, id: &str) -> bool {
+        let base = id.split_once('|').map_or(id, |(b, _)| b);
+        if base.is_empty() {
+            return false;
+        }
+        let ids = self.stat_ids.get_or_init(|| {
+            let mut offs: Vec<u32> = (0..self.m.1).map(|i| self.u32(self.m.0 + i * 20 + 8)).collect();
+            offs.sort_unstable();
+            offs.dedup();
+            let mut out = Vec::with_capacity(offs.len() * 2 + 4);
+            for off in offs {
+                for tok in self.stat_at(off).ids.split(' ') {
+                    if !tok.is_empty() {
+                        out.push(fnv(tok));
+                    }
+                }
+            }
+            for pseudo in [
+                "pseudo.pseudo_total_elemental_resistance",
+                "pseudo.pseudo_total_attributes",
+                "pseudo.pseudo_number_of_crafted_mods",
+                "pseudo.pseudo_number_of_empty_affix_mods",
+            ] {
+                out.push(fnv(pseudo));
+            }
+            out.sort_unstable();
+            out.dedup();
+            out
+        });
+        ids.binary_search(&fnv(base)).is_ok()
     }
 
     #[cfg(test)]

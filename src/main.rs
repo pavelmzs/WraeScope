@@ -4,6 +4,7 @@
 
 mod eval;
 mod field;
+mod helper;
 mod icons;
 mod league;
 mod lot;

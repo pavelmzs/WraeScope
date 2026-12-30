@@ -196,6 +196,16 @@ impl Quotes {
     /// Запомнить у себя то, что игрок только что увидел; сайт поступает так же.
     pub fn learn(&mut self, league: &str, s: &Sight, now: u64) {
         let old = self.get(league, &s.name, now).filter(|q| q.low > 0.0).cloned();
+        if let Some(ref o) = old {
+            if o.is_clean_v2() && o.v2.as_ref().is_some_and(|v| v.high_stale) {
+                if s.rolled || !s.clean || now.saturating_sub(o.when) < 48 * HOUR || s.price <= o.low * SPREAD {
+                    return;
+                }
+                // Подтверждённый мета-спайк пола спустя >= 48 ч: сбрасываем устаревшую стену в draft от нового пола.
+                self.put(league, &s.name, Quote { low: s.price, high: s.price, varied: false, when: now, draft: true, v2: None });
+                return;
+            }
+        }
         let mut q = match old {
             None if s.rolled => return,
             None => Quote { low: s.price, high: s.price, varied: false, when: now, draft: true, v2: None },
@@ -388,6 +398,43 @@ pub fn interp_unique_price(u_k: f64, u_0: f64, low: f64, mid_eff: f64, high: f64
     log_v.exp().clamp(low, high)
 }
 
+/// Санация фиктивного потолка `1 div` (стена dump-вкладок) строго в координатах снапшота `snap_div`.
+/// Возвращает `(eff_high_snap, ceiling_cut)`.
+pub fn effective_ceiling(q: &Quote, snap_div: f64) -> (f64, bool) {
+    let lo_base = q.low.max(0.0) as f64;
+    let hi_base = q.high.max(q.low).max(0.0) as f64;
+    let Some(v) = q.v2.as_ref() else {
+        return (hi_base, false);
+    };
+    if snap_div <= 0.0 || lo_base <= 0.0 {
+        return (hi_base, false);
+    }
+    let has_mid = v.has_mid && v.mid > 0.0;
+    let mid_base = if has_mid { (v.mid as f64).clamp(lo_base, hi_base) } else { 0.0 };
+    // Жёсткий abort guard: реальные ролловые уники с дорогим mid (Surrender, Covenant, Acuity, Spinehail, Alkem Eira)
+    if has_mid && mid_base > 0.15 * snap_div {
+        return (hi_base, false);
+    }
+    // Путь 1: сервер уже срезал стену 1 div до mid.max(low) с флагами high_stale + high_noisy + has_mid
+    if v.high_stale
+        && v.high_noisy
+        && has_mid
+        && lo_base <= 0.05 * snap_div
+        && mid_base <= 0.08 * snap_div
+        && hi_base <= 0.08 * snap_div * 1.05
+        && hi_base <= mid_base.max(lo_base) * 1.05
+    {
+        return (hi_base, true);
+    }
+    // Путь 2: сырой необработанный 1 div потолок (Era-1 до перескана или !has_mid && high_stale)
+    let in_1div = hi_base >= 0.95 * snap_div && hi_base <= 1.05 * snap_div;
+    if in_1div && lo_base <= 0.05 * snap_div && ((has_mid && mid_base <= 0.08 * snap_div) || (!has_mid && v.high_stale)) {
+        let eff = if has_mid { mid_base.max(lo_base) } else { lo_base };
+        return (eff, true);
+    }
+    (hi_base, false)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UniqueEstimate {
     pub ex: f32,
@@ -396,6 +443,10 @@ pub struct UniqueEstimate {
     /// Нижняя и верхняя граница всего рынка (для строки 4).
     pub market_low: f32,
     pub market_high: f32,
+    /// Верхняя граница рынка была срезана из-за залежавшейся стены `1 div` (рисовать `+` у потолка).
+    pub market_ceiling_cut: bool,
+    /// Когда `is_range == true` и верхняя граница диапазона срезана: рисовать `+` у `high`.
+    pub disp_hi_plus: bool,
     /// Префикс главной цены: "≈ ", "≥ ", "≤ ", или "" (когда показываем диапазон `low – high`).
     pub prefix: &'static str,
     /// Когда true — главная строка показывает диапазон `low – high`.
@@ -458,13 +509,15 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
     };
 
     let low_snap = q.low as f64;
-    let high_snap = (q.high.max(q.low)) as f64;
+    let raw_high_snap = (q.high.max(q.low)) as f64;
+    let (high_snap, ceiling_cut) = effective_ceiling(q, snap_div);
     let has_mid = v2.is_some_and(|v| v.has_mid && v.mid > 0.0);
     let mid_snap = if has_mid { (v2.unwrap().mid as f64).clamp(low_snap, high_snap) } else { 0.0 };
 
     let low = scale(low_snap);
+    let raw_high = scale(raw_high_snap);
     let high = scale(high_snap);
-    if it.unidentified && (crate::unid::is_lottery_name(name, &it.category) || high > low * 1.3 || high >= exp_thresh) {
+    if it.unidentified && (ceiling_cut || crate::unid::is_lottery_name(name, &it.category) || raw_high > low * 1.3 || raw_high >= exp_thresh) {
         return None;
     }
     let mid_live = if has_mid { scale(mid_snap).clamp(low, high) } else { 0.0 };
@@ -522,10 +575,12 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             raw_chips.push((prio, s));
         }
     };
-    if high_stale {
-        push_chip(100, "Залежались", "Stale lots");
+    if ceiling_cut {
+        push_chip(59, "Стена 1 div", "1 div wall");
+    } else if high_stale {
+        push_chip(59, "Залежались", "Stale lots");
     } else if high_noisy {
-        push_chip(95, "Верх шумит", "Noisy high");
+        push_chip(57, "Верх шумит", "Noisy high");
     }
     if it.unidentified {
         push_chip(80, "Неопознано", "Unidentified");
@@ -592,11 +647,12 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         Some((u_k, has_spike, p_uk, p_uk_snap, roll_pct, roll_max_pct))
     };
 
-    let (ex, disp_lo, disp_hi, prefix, is_range, mut trust, est_snap, roll_pct_out, roll_max_out, spike_out): (
+    let (ex, disp_lo, disp_hi, prefix, is_range, disp_hi_plus, mut trust, est_snap, roll_pct_out, roll_max_out, spike_out): (
         f64,
         f64,
         f64,
         &'static str,
+        bool,
         bool,
         u8,
         f64,
@@ -626,12 +682,13 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         disp_hi = high.max(base_p);
         prefix = "≥ ";
         is_range = false;
+        disp_hi_plus = false;
         trust = 1;
         est_snap = base_snap;
         roll_pct_out = None;
         roll_max_out = None;
         spike_out = false;
-    } else if plain_corrupted && !vaal_only && high <= low * 1.3 && high < exp_thresh {
+    } else if plain_corrupted && !vaal_only && !ceiling_cut && high <= low * 1.3 && high < exp_thresh {
         // Ветка 2: дешёвый плоский предмет с простым осквернением
         push_chip(55, "Осквернено", "Corrupted");
         ex = low;
@@ -639,19 +696,30 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         disp_hi = low;
         prefix = "≤ ";
         is_range = false;
+        disp_hi_plus = false;
         trust = 2;
         est_snap = low_snap;
         roll_pct_out = None;
         roll_max_out = None;
         spike_out = false;
     } else if high <= low * 1.3 && (!it.unidentified || high < exp_thresh) && (!vaal_only || it.detailed || high < exp_thresh) {
-        // Ветка 3: плоский уник
+        // Ветка 3: плоский уник (или срез стены 1 div до пола)
+        if ceiling_cut && it.corrupted {
+            push_chip(55, "Осквернено", "Corrupted");
+        }
         ex = low;
         disp_lo = low;
         disp_hi = high;
-        prefix = "≈ ";
+        prefix = if ceiling_cut { "≥ " } else { "≈ " };
         is_range = false;
-        trust = if !vaal_only && !it.unidentified && it.detailed && clean && total >= 10 { 3 } else { 2 };
+        disp_hi_plus = false;
+        trust = if ceiling_cut {
+            1
+        } else if !vaal_only && !it.unidentified && it.detailed && clean && total >= 10 {
+            3
+        } else {
+            2
+        };
         est_snap = low_snap;
         roll_pct_out = None;
         roll_max_out = None;
@@ -664,6 +732,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             disp_hi = high;
             prefix = "≥ ";
             is_range = false;
+            disp_hi_plus = false;
         } else {
             if !it.detailed {
                 push_chip(50, "Ctrl+Alt+C для роллов", "Ctrl+Alt+C for rolls");
@@ -673,6 +742,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             disp_hi = high;
             prefix = "";
             is_range = true;
+            disp_hi_plus = ceiling_cut;
         }
         trust = 1;
         est_snap = high_snap;
@@ -693,6 +763,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             disp_hi = mid_live;
             prefix = "";
             is_range = true;
+            disp_hi_plus = false;
             trust = 1;
             est_snap = low_snap;
         } else {
@@ -707,14 +778,16 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
                 disp_hi = high;
                 prefix = "";
                 is_range = true;
-                trust = if high >= exp_thresh || high > low * 2.5 || vaal_only { 1 } else { 2 };
+                disp_hi_plus = ceiling_cut;
+                trust = if ceiling_cut || high >= exp_thresh || high > low * 2.5 || vaal_only { 1 } else { 2 };
             } else if u_k >= 0.85 {
                 // 5b
                 ex = high;
                 disp_lo = high;
                 disp_hi = high;
                 is_range = false;
-                if high >= exp_thresh {
+                disp_hi_plus = false;
+                if ceiling_cut || high >= exp_thresh {
                     prefix = "≥ ";
                     trust = 1;
                 } else {
@@ -726,17 +799,19 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
                 ex = p_uk;
                 disp_lo = p_uk;
                 disp_hi = high;
-                prefix = "≈ ";
+                prefix = if ceiling_cut { "≥ " } else { "≈ " };
                 is_range = false;
-                trust = if high >= exp_thresh || vaal_only { 1 } else if has_mid && total >= 15 { 2 } else { 1 };
+                disp_hi_plus = false;
+                trust = if ceiling_cut || high >= exp_thresh || vaal_only { 1 } else if has_mid && total >= 15 { 2 } else { 1 };
             } else if u_k > 0.35 {
                 // 5d (плавный переход 3 -> 2 -> 1)
                 ex = p_uk;
                 disp_lo = low;
                 disp_hi = high;
-                prefix = "≈ ";
+                prefix = if ceiling_cut && u_k >= 0.50 { "≥ " } else { "≈ " };
                 is_range = false;
-                trust = if (has_mid || high <= low * 3.0) && total >= 15 && !vaal_only { 2 } else { 1 };
+                disp_hi_plus = false;
+                trust = if !ceiling_cut && (has_mid || high <= low * 3.0) && total >= 15 && !vaal_only { 2 } else { 1 };
             } else {
                 // 5e
                 ex = p_uk;
@@ -744,7 +819,8 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
                 disp_hi = high;
                 prefix = "≈ ";
                 is_range = false;
-                let good_curve = total >= 15 && (has_mid || high <= low * 3.0) && !vaal_only;
+                disp_hi_plus = false;
+                let good_curve = !ceiling_cut && total >= 15 && (has_mid || high <= low * 3.0) && !vaal_only;
                 trust = if good_curve && low < cheap_thresh && mid_eff < exp_thresh && clean {
                     3
                 } else if good_curve {
@@ -757,7 +833,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
     }
 
     // Пост-коррекции надёжности
-    if high_stale || high_noisy || high > low * 10.0 {
+    if ceiling_cut || high_stale || high_noisy || high > low * 10.0 {
         trust = 1;
     }
     if div_cliff && profile.is_some_and(|pr| pr.0 > 0.35) {
@@ -809,6 +885,8 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         high: disp_hi as f32,
         market_low: low as f32,
         market_high: high as f32,
+        market_ceiling_cut: ceiling_cut,
+        disp_hi_plus,
         prefix,
         is_range,
         trust,
@@ -987,6 +1065,10 @@ pub struct Guess {
     pub unsold: bool,
     pub thin: bool,
     pub noisy: bool,
+    /// Потолок `1 div` срезан из-за залежавшейся стены (рисовать `+`, без `от`).
+    pub ceiling_cut: bool,
+    /// Верхние лоты залежались (`high_stale`).
+    pub stale: bool,
     pub days: u64,
 }
 
@@ -1028,8 +1110,10 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                                 }
                                 x
                             };
+                            let snap_div = v2.map_or(0.0, |v| v.snap_div as f64);
+                            let (eff_high_snap, ceiling_cut) = effective_ceiling(q, snap_div);
                             let low = if q.low > 0.0 { scale(q.low) } else { 0.0 };
-                            let high = if q.low > 0.0 { scale(q.high.max(q.low)) } else { 0.0 };
+                            let high = if q.low > 0.0 { scale(eff_high_snap as f32) } else { 0.0 };
                             let age = now.saturating_sub(q.when);
                             let old_age = if let Some(v) = v2 {
                                 let div_ref = if market_ok { market.divine } else if v.snap_div > 0.0 { v.snap_div } else { 300.0 };
@@ -1044,6 +1128,7 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                             } else {
                                 OLD
                             };
+                            let stale = v2.is_some_and(|v| v.high_stale);
                             Guess {
                                 name,
                                 price: (q.low > 0.0).then_some((low, high)),
@@ -1051,7 +1136,9 @@ pub fn rewards(pack: &Pack, market: &Market, quotes: &Quotes, league: &str, seen
                                 draft: q.draft && q.low > 0.0,
                                 unsold: q.low <= 0.0,
                                 thin: v2.is_some_and(|v| v.total > 0 && v.total < 5),
-                                noisy: v2.is_some_and(|v| v.high_noisy || v.high_stale || v.has_random_mod || v.high_missing),
+                                noisy: !ceiling_cut && !stale && v2.is_some_and(|v| v.high_noisy || v.has_random_mod || v.high_missing),
+                                ceiling_cut,
+                                stale,
                                 days: if age >= old_age { (age / 86400).max(1) } else { 0 },
                             }
                         }

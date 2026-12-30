@@ -5698,3 +5698,578 @@ fn unique_pricing_stage1_math_liquidity_and_parser() {
     assert_eq!(life_line.value, Some(1234.0));
     assert!(!life_line.decimal, "comma thousands separator must not set decimal=true");
 }
+
+#[test]
+fn unique_1div_wall_effective_ceiling_ritual_and_learn() {
+    use crate::icons::Seen;
+    use crate::price::Market;
+    use crate::tags::ritual as ritual_tags;
+    use crate::uniq::{effective_ceiling, estimate_unique, rewards, Quote, QuoteV2, Quotes, Sight};
+
+    let pack = Pack::load();
+    let mk_q = |low: f32, mid: f32, high: f32, snap_div: f32, has_mid: bool, noisy: bool, stale: bool| Quote {
+        low,
+        high,
+        varied: false,
+        when: 10_000,
+        draft: false,
+        v2: Some(QuoteV2 {
+            checked: 10_000,
+            snap_div,
+            mid,
+            total: 1000,
+            sellers: 10,
+            want: 2,
+            usual_sockets: 1,
+            has_mid,
+            clean: true,
+            high_noisy: noisy,
+            high_stale: stale,
+            ..Default::default()
+        }),
+    };
+
+    let assert_ceil = |q: &Quote, snap_div: f64, exp_hi: f64, exp_cut: bool| {
+        let (hi, cut) = effective_ceiling(q, snap_div);
+        assert!(
+            (hi - exp_hi).abs() < 0.02 && cut == exp_cut,
+            "got ({hi}, {cut}), expected ({exp_hi}, {exp_cut})"
+        );
+    };
+
+    // 1. False-positive protection: real roll-dependent uniques MUST NOT be cut.
+    let surrender = mk_q(2.0, 349.9, 349.9, 349.9, true, true, true);
+    assert_ceil(&surrender, 349.9, 349.9, false);
+    let covenant = mk_q(2.0, 370.4, 370.4, 370.4, true, true, true);
+    assert_ceil(&covenant, 370.4, 370.4, false);
+    let acuity = mk_q(15.0, 337.1, 382.8, 382.8, true, true, true);
+    assert_ceil(&acuity, 382.8, 382.8, false);
+    let spinehail = mk_q(1.0, 200.0, 359.0, 359.0, true, true, true);
+    assert_ceil(&spinehail, 359.0, 359.0, false);
+    let alkem = mk_q(1.0, 1.0, 531.1, 354.1, true, true, true);
+    assert_ceil(&alkem, 354.1, 531.1, false);
+    let flat_stale = mk_q(1.0, 0.0, 1.0, 360.0, false, true, true);
+    assert_ceil(&flat_stale, 360.0, 1.0, false);
+    let noisy_only = mk_q(1.0, 0.0, 382.8, 382.8, false, true, false);
+    assert_ceil(&noisy_only, 382.8, 382.8, false);
+
+    // 2. True-positive suppression: Path 2 (raw 1 div) and Path 1 (server-suppressed high == mid).
+    let aurseize_raw = mk_q(1.0, 7.5, 379.0, 379.0, true, false, false);
+    assert_ceil(&aurseize_raw, 379.0, 7.5, true);
+    let aurseize_srv = mk_q(1.0, 7.5, 7.5, 379.0, true, true, true);
+    assert_ceil(&aurseize_srv, 379.0, 7.5, true);
+    let crown_raw = mk_q(1.0, 1.0, 369.0, 369.0, true, false, false);
+    assert_ceil(&crown_raw, 369.0, 1.0, true);
+    let ako_stale = mk_q(1.0, 0.0, 378.4, 378.4, false, true, true);
+    assert_ceil(&ako_stale, 378.4, 1.0, true);
+
+    // 3. estimate_unique: divine drift invariance (0.7x and 1.5x), roll bar preserved, Branches 2/3/4/5a/5 & unidentified.
+    let aur_det = parse(
+        &pack,
+        "Item Class: Gloves\nRarity: Unique\nAurseize\nLayered Gauntlets\n--------\nItem Level: 80\n--------\n{ Unique Modifier }\n55(40-60)% increased Armour and Evasion\n46(40-50)% increased Rarity of Items found\n",
+    )
+    .unwrap();
+    let aur_plan = plan(&pack, &aur_det, 0.1, None);
+    let mut qs = Quotes::default();
+    qs.put("L", "Aurseize", aurseize_raw.clone());
+    qs.put("L", "Ako's Answer", ako_stale.clone());
+    qs.put("L", "Atziri's Acuity", acuity.clone());
+
+    for live_div in [265.0f32, 379.0, 570.0] {
+        let e = estimate_unique(&pack, &qs, "L", &aur_plan, &aur_det, live_div, 10_100).unwrap();
+        assert!(e.market_ceiling_cut, "ceiling_cut must survive divine drift live_div={live_div}");
+        assert!(e.roll_pct.is_some(), "roll bar must stay visible when ceiling_cut with mid");
+        assert!(e.market_high < 12.0 && e.ex <= 12.0, "price must stay capped near mid, got ex={} mhi={}", e.ex, e.market_high);
+        assert_eq!((e.prefix, e.is_range, e.trust), ("≥ ", false, 1));
+    }
+
+    // Branch 5a (has_spike: u_max=0.75, u_k=0.50) -> open range without "≥ " prefix, disp_hi_plus = true.
+    let aur_spike = parse(
+        &pack,
+        "Item Class: Gloves\nRarity: Unique\nAurseize\nLayered Gauntlets\n--------\nItem Level: 80\n--------\n{ Unique Modifier }\n55(40-60)% increased Armour and Evasion\n45(40-50)% increased Rarity of Items found\n",
+    )
+    .unwrap();
+    let aur_spike_plan = plan(&pack, &aur_spike, 0.1, None);
+    let e_spike = estimate_unique(&pack, &qs, "L", &aur_spike_plan, &aur_spike, 379.0, 10_100).unwrap();
+    assert_eq!((e_spike.prefix, e_spike.is_range, e_spike.disp_hi_plus, e_spike.trust), ("", true, true, 1));
+
+    // Ctrl+C (!detailed) on Aurseize -> Branch 4 open range `1 – 7,5+ ex` (disp_hi_plus = true).
+    let mut aur_brief = aur_det.clone();
+    aur_brief.detailed = false;
+    let e_brief = estimate_unique(&pack, &qs, "L", &aur_plan, &aur_brief, 379.0, 10_100).unwrap();
+    assert!(e_brief.is_range && e_brief.disp_hi_plus && e_brief.market_ceiling_cut && e_brief.high < 8.0);
+
+    // Unidentified with ceiling_cut (both Path 2 raw and Path 1 server-suppressed) -> None.
+    let mut aur_unid = aur_det.clone();
+    aur_unid.unidentified = true;
+    assert!(estimate_unique(&pack, &qs, "L", &aur_plan, &aur_unid, 379.0, 10_100).is_none());
+    let mut qs_srv = Quotes::default();
+    qs_srv.put("L", "Aurseize", aurseize_srv);
+    assert!(estimate_unique(&pack, &qs_srv, "L", &aur_plan, &aur_unid, 379.0, 10_100).is_none());
+
+    // Item-state chip (double_corrupted) must outrank "1 div wall" chip.
+    let mut aur_dc = aur_det.clone();
+    aur_dc.corrupted = true;
+    aur_dc.double_corrupted = true;
+    let e_dc = estimate_unique(&pack, &qs, "L", &aur_plan, &aur_dc, 379.0, 10_100).unwrap();
+    assert!(e_dc.chips[0].contains("Double") || e_dc.chips[0].contains("Осквернено"), "chips={:?}", e_dc.chips);
+
+    // Branch 3 & Branch 2 skip on cut flat unique (Ako's Answer: low=1, eff_high=1).
+    let ako_it = parse(&pack, "Item Class: Shields\nRarity: Unique\nAko's Answer\nSplintered Tower Shield\n--------\nItem Level: 80\n").unwrap();
+    let ako_plan = plan(&pack, &ako_it, 0.1, None);
+    let mut ako_det = ako_it.clone();
+    ako_det.detailed = true;
+    let e_ako = estimate_unique(&pack, &qs, "L", &ako_plan, &ako_det, 378.4, 10_100).unwrap();
+    assert_eq!((e_ako.prefix, e_ako.trust, e_ako.is_range, e_ako.market_ceiling_cut), ("≥ ", 1, false, true));
+    let mut ako_cor = ako_det.clone();
+    ako_cor.corrupted = true;
+    let e_ako_cor = estimate_unique(&pack, &qs, "L", &ako_plan, &ako_cor, 378.4, 10_100).unwrap();
+    assert_eq!((e_ako_cor.prefix, e_ako_cor.trust), ("≥ ", 1));
+    assert!(e_ako_cor.chips.iter().any(|c| c.contains("Corrupted") || c.contains("Осквернено")));
+
+    // 4. Ritual rewards(): worth() ranking & tags::ritual() formatting.
+    let mkt_json = br#"{"league":"L","latest_epoch":10000,"items":[{"name":"Divine Orb","price_ex":379.0},{"name":"Chaos Orb","price_ex":15.0}]}"#;
+    let mkt = Market::from_site(mkt_json).unwrap();
+    let seen = vec![
+        Seen { col: 0, row: 0, w: 1, h: 1, names: vec!["Aurseize".into()] },
+        Seen { col: 1, row: 0, w: 1, h: 1, names: vec!["Ako's Answer".into()] },
+        Seen { col: 2, row: 0, w: 1, h: 1, names: vec!["Chaos Orb".into()] },
+    ];
+    let r = rewards(&pack, &mkt, &qs, "L", &seen, 10_100);
+    // Chaos Orb (15 ex) MUST outrank cut Aurseize (sqrt(1*7.5)=2.74 ex) and Ako's Answer (1 ex)!
+    assert_eq!(r[0].guesses[0].name, pack.item(crate::pack::Ns::Item, "Chaos Orb").unwrap().ru);
+    let g_aur = r.iter().find(|x| x.at.0 == 0).unwrap().guesses[0].clone();
+    let g_ako = r.iter().find(|x| x.at.0 == 1).unwrap().guesses[0].clone();
+    assert!(g_aur.ceiling_cut && !g_aur.noisy && g_aur.price == Some((1.0, 7.5)));
+    assert!(g_ako.ceiling_cut && g_ako.stale && !g_ako.noisy && g_ako.price == Some((1.0, 1.0)));
+
+    let tags = ritual_tags(&r, &[], &mkt, (0.0, 0.0, 64.0));
+    let t_aur = tags.iter().find(|t| t.on.0 == 0.0).unwrap();
+    let t_ako = tags.iter().find(|t| t.on.0 == 64.0).unwrap();
+    assert_eq!(t_aur.lines, vec![("1–7,5+".into(), "ex")]);
+    assert_eq!(t_ako.lines, vec![("1+".into(), "ex")]);
+
+    // 5. Quotes::learn() guard against high_stale quotes (never resurrect 1 ex – 1 div!).
+    let mut ql = Quotes::default();
+    ql.put("L", "Ako's Answer", ako_stale.clone());
+    // Rolled sight -> ignored
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 500.0, rolled: true, clean: true }, 10_200);
+    assert_eq!(ql.get("L", "Ako's Answer", 10_200).unwrap().high, 378.4);
+    assert!(ql.get("L", "Ako's Answer", 10_200).unwrap().v2.as_ref().unwrap().high_stale);
+    // Clean unrolled < 48h -> ignored
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 50.0, rolled: false, clean: true }, 10_000 + 24 * 3600);
+    assert_eq!(ql.get("L", "Ako's Answer", 10_000 + 24 * 3600).unwrap().low, 1.0);
+    // Clean unrolled >= 48h with NO floor spike (still 1 ex) -> keeps v2 & high_stale intact!
+    let t49 = 10_000 + 49 * 3600;
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 1.0, rolled: false, clean: true }, t49);
+    let q_no_spike = ql.get("L", "Ako's Answer", t49).unwrap();
+    assert!(q_no_spike.v2.as_ref().is_some_and(|v| v.high_stale && v.clean));
+    // Clean unrolled >= 48h WITH real floor spike (50 ex) -> draft from 50 ex, never 50 – 378 ex!
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 50.0, rolled: false, clean: true }, t49);
+    let q_spike = ql.get("L", "Ako's Answer", t49).unwrap();
+    assert_eq!((q_spike.low, q_spike.high, q_spike.draft), (50.0, 50.0, true));
+    assert!(q_spike.v2.is_none());
+}
+
+#[test]
+fn stage3_pack_has_stat_id_and_syntax() {
+    use crate::helper::valid_stat_id_syntax;
+    let pack = Pack::load();
+    // Реальные stat ID из пакета (explicit, implicit, pseudo) и с опцией `|<num>`
+    assert!(pack.has_stat_id("explicit.stat_1570770415"));
+    assert!(pack.has_stat_id("explicit.stat_1570770415|42"));
+    assert!(pack.has_stat_id("explicit.stat_3299347043"));
+    assert!(!pack.has_stat_id("explicit.stat_999999999999"));
+    assert!(!pack.has_stat_id("explicit.stat_abc"));
+    assert!(!pack.has_stat_id(""));
+
+    assert!(valid_stat_id_syntax("explicit.stat_12345"));
+    assert!(valid_stat_id_syntax("implicit.stat_12345|7"));
+    assert!(valid_stat_id_syntax("enchant.stat_99"));
+    assert!(valid_stat_id_syntax("pseudo.pseudo_total_life"));
+    assert!(!valid_stat_id_syntax("crafted.stat_12345"));
+    assert!(!valid_stat_id_syntax("explicit.stat_12345|abc"));
+    assert!(!valid_stat_id_syntax("explicit.stat_"));
+    assert!(!valid_stat_id_syntax("pseudo.pseudo_BAD"));
+}
+
+#[test]
+fn stage3_limiter_signed_i64_multirule_and_phases() {
+    let origin = Instant::now();
+    // 1. Uptime 5 с + foreign() в окне 21600 с (500/600): не ломает короткие окна игрока (10/60/300 с), но блокирует помощника.
+    let mut lim = Limiter::new(&[(5, 10), (15, 60), (30, 300), (600, 21600)]);
+    let t5 = origin + Duration::from_secs(5);
+    let hdr_500 = Resp {
+        status: 200,
+        headers: vec![
+            ("x-rate-limit-rules".into(), "Ip".into()),
+            ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+            ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,500:21600:0".into()),
+        ],
+        body: vec![],
+    };
+    lim.learn(&hdr_500, t5);
+    assert!(lim.is_learned() && lim.has_window_at_least(3600));
+    // Игрок по Alt+E должен проходить мгновенно: 500 чужих хитов из прошлого не застряли в origin!
+    assert_eq!(lim.wait(t5), Duration::ZERO);
+    assert!(lim.can_fit(1, t5));
+    // А помощнику нельзя: 500/600 > 33%.
+    assert!(!lim.helper_search_ok(1, t5));
+
+    // 2. Мульти-правила `Ip,Account`: отдельные RuleBucket без двойного учёта.
+    let mut multi = Limiter::new(&[(5, 10)]);
+    let hdr_multi = Resp {
+        status: 200,
+        headers: vec![
+            ("x-rate-limit-rules".into(), "Ip,Account".into()),
+            ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+            ("x-rate-limit-ip-state".into(), "0:10:0,1:60:0,1:300:0,10:21600:0".into()),
+            ("x-rate-limit-account".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+            ("x-rate-limit-account-state".into(), "0:10:0,1:60:0,1:300:0,10:21600:0".into()),
+        ],
+        body: vec![],
+    };
+    multi.learn(&hdr_multi, t5);
+    // При 1/15 и 1/30 и 10/600 оба бакета независимы и пропускают steps_left=2: (1+2)*4=12 <= 15.
+    assert!(multi.helper_search_ok(2, t5));
+    assert!(multi.can_fit(4, t5));
+
+    // 3. Фазовые проверки HelpFind -> HelpFetch1 -> HelpFetch2 (без самоблокировки!).
+    let mut cli = Client::default();
+    assert!(!cli.helper_learned());
+    assert!(!cli.helper_ready_find(2, t5));
+
+    // Учим реальные заголовки search + fetch через 1 нормальный поиск
+    struct BootHttp;
+    impl Http for BootHttp {
+        fn send(&self, _m: &str, _h: &str, path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            if path.contains("/fetch/") {
+                Ok(Resp {
+                    status: 200,
+                    headers: vec![
+                        ("x-rate-limit-rules".into(), "Ip".into()),
+                        ("x-rate-limit-ip".into(), "12:4:60,16:12:60".into()),
+                        ("x-rate-limit-ip-state".into(), "1:4:0,1:12:0".into()),
+                    ],
+                    body: br#"{"result":[]}"#.to_vec(),
+                })
+            } else {
+                Ok(Resp {
+                    status: 200,
+                    headers: vec![
+                        ("x-rate-limit-rules".into(), "Ip".into()),
+                        ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+                        ("x-rate-limit-ip-state".into(), "1:10:0,1:60:0,1:300:0,10:21600:0".into()),
+                    ],
+                    body: br#"{"id":"q1","total":15,"result":["a1","a2","a3","a4","a5","a6","a7","a8","a9","a10","a11","a12"]}"#.to_vec(),
+                })
+            }
+        }
+    }
+    let _ = cli.find(&BootHttp, "L", "{}").unwrap();
+    let _ = cli.fetch(&BootHttp, &["a1".into()], "q1").unwrap();
+    assert!(cli.helper_learned());
+
+    // Через 15 с после обычного поиска оба коротких окна чисты -> HelpFind готов!
+    let t_idle = Instant::now() + Duration::from_secs(15);
+    assert!(cli.helper_ready_find(2, t_idle));
+    assert!(cli.helper_ready_fetch1(2, t_idle));
+
+    // Проверяем фазы напрямую на Limiter:
+    // после HelpFind (search.hit) search в 10с окне занят -> helper_search_ok=false, но fetch всё ещё свободен (HelpFetch1=true)
+    // после HelpFetch1 (fetch.hit) fetch в 4с окне имеет u=1 -> helper_fetch_ok(1, true)=true (HelpFetch2 разрешён!),
+    // а при втором внешнем fetch (u=2) -> helper_fetch_ok(1, true)=false (внешняя нагрузка стопорит HelpFetch2!).
+    let mut f_lim = Limiter::new(&[(12, 4), (16, 12)]);
+    f_lim.learn(
+        &Resp {
+            status: 200,
+            headers: vec![
+                ("x-rate-limit-rules".into(), "Ip".into()),
+                ("x-rate-limit-ip".into(), "12:4:60,16:12:60".into()),
+                ("x-rate-limit-ip-state".into(), "0:4:0,0:12:0".into()),
+            ],
+            body: vec![],
+        },
+        t5,
+    );
+    assert!(f_lim.helper_fetch_ok(2, false, t5));
+    f_lim.hit(t5); // HelpFetch1
+    assert!(!f_lim.helper_fetch_ok(1, false, t5));
+    assert!(f_lim.helper_fetch_ok(1, true, t5)); // HelpFetch2 допускает наш собственный 1 хит
+    f_lim.hit(t5); // Внешний /fetch (например, игрок) -> u=2 в 4с окне
+    assert!(!f_lim.helper_fetch_ok(1, true, t5)); // Стоп!
+}
+
+#[test]
+fn stage3_helper_client_isolation_and_desk_named_hold() {
+    use crate::trade::HelperErr;
+    use std::cell::Cell;
+
+    struct CountHttp<F: Fn() -> Result<Resp, String>> {
+        calls: Cell<usize>,
+        make: F,
+    }
+    impl<F: Fn() -> Result<Resp, String>> Http for CountHttp<F> {
+        fn send(&self, _m: &str, _h: &str, _path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            self.calls.set(self.calls.get() + 1);
+            (self.make)()
+        }
+    }
+
+    let learn_clean = |c: &mut Client| {
+        let now = Instant::now();
+        c.search.learn(
+            &Resp {
+                status: 200,
+                headers: vec![
+                    ("x-rate-limit-rules".into(), "Ip".into()),
+                    ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+                    ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,0:21600:0".into()),
+                ],
+                body: vec![],
+            },
+            now,
+        );
+        c.fetch.learn(
+            &Resp {
+                status: 200,
+                headers: vec![
+                    ("x-rate-limit-rules".into(), "Ip".into()),
+                    ("x-rate-limit-ip".into(), "12:4:60,16:12:60".into()),
+                    ("x-rate-limit-ip-state".into(), "0:4:0,0:12:0".into()),
+                ],
+                body: vec![],
+            },
+            now,
+        );
+    };
+
+    // 1. Холодный старт (!learned): 0 HTTP-вызовов, NotReady!
+    let mut desk = Desk::default();
+    let probe = CountHttp { calls: Cell::new(0), make: || Err("should not be called".into()) };
+    assert!(matches!(desk.client.helper_find(&probe, "L", "{}", 2), Err(HelperErr::NotReady)));
+    assert_eq!(probe.calls.get(), 0);
+
+    // 2. После learn_clean и reset_limit() -> learned сбрасывается -> снова NotReady с 0 HTTP-вызовами!
+    learn_clean(&mut desk.client);
+    assert!(desk.client.helper_learned());
+    desk.reset_limit();
+    assert!(!desk.client.helper_learned());
+    assert!(matches!(desk.client.helper_find(&probe, "L", "{}", 2), Err(HelperErr::NotReady)));
+    assert_eq!(probe.calls.get(), 0);
+
+    // 3. helper_find при 429: ровно 1 попытка (0 ретраев), парсит Retry-After, учит search-лимитер, НЕ трогает Desk::hold!
+    learn_clean(&mut desk.client);
+    let h429 = CountHttp {
+        calls: Cell::new(0),
+        make: || Ok(Resp { status: 429, headers: vec![("Retry-After".into(), "120".into())], body: vec![] }),
+    };
+    assert!(matches!(
+        desk.client.helper_find(&h429, "L", "{}", 2),
+        Err(HelperErr::Backoff { status: 429, retry_after: Some(120), .. })
+    ));
+    assert_eq!(h429.calls.get(), 1);
+    assert!(desk.client.search.is_blocked(Instant::now()));
+    assert!(!desk.held()); // Desk::hold игрока не мутирован помощником
+
+    // 4. helper_find при сетевом таймауте: ровно 1 попытка (0 ретраев), хит записан в search-лимитер до отправки!
+    let mut c_to = Client::default();
+    learn_clean(&mut c_to);
+    let h_to = CountHttp { calls: Cell::new(0), make: || Err("timeout".into()) };
+    assert!(matches!(c_to.helper_find(&h_to, "L", "{}", 2), Err(HelperErr::Backoff { status: 0, .. })));
+    assert_eq!(h_to.calls.get(), 1);
+    // Поскольку хит записан в 10с окно, повторный helper_ready_find сейчас false (1 != 0)
+    assert!(!c_to.helper_ready_find(1, Instant::now()));
+
+    // 5. helper_find при 403 (Cloudflare): ровно 1 попытка (0 ретраев на второй хост), Backoff { status: 403 }.
+    let mut c_403 = Client::default();
+    learn_clean(&mut c_403);
+    let h_403 = CountHttp { calls: Cell::new(0), make: || Ok(Resp { status: 403, headers: vec![], body: vec![] }) };
+    assert!(matches!(c_403.helper_find(&h_403, "L", "{}", 2), Err(HelperErr::Backoff { status: 403, .. })));
+    assert_eq!(h_403.calls.get(), 1);
+
+    // 6. Desk::named() при активном hold обязан вернуть Err(Trouble::Limit) с 0 HTTP-вызовами!
+    let mut desk2 = Desk::default();
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let err429 = CountHttp {
+        calls: Cell::new(0),
+        make: || Ok(Resp { status: 429, headers: vec![("Retry-After".into(), "90".into())], body: vec![] }),
+    };
+    assert!(matches!(desk2.search(&err429, "L", &pl, &it, &Shop::default(), How::Auto), Err(Trouble::Limit(_))));
+    assert!(desk2.held());
+    let before_calls = err429.calls.get();
+    assert!(matches!(desk2.named(&err429, "L", "Aurseize"), Err(Trouble::Limit(_))));
+    assert_eq!(err429.calls.get(), before_calls);
+    assert!(desk2.next(Instant::now()) >= Duration::from_secs(60));
+}
+
+#[test]
+fn stage3_helper_validation_query_lots_and_state() {
+    use crate::helper::*;
+    let pack = Pack::load();
+
+    let valid_stat = "explicit.stat_3299347043";
+    assert!(pack.has_stat_id(valid_stat));
+
+    let mk_task = |kind: &str, name: &str, item_type: Option<&str>, steps: Vec<StepSpec>| TaskSpec {
+        lease_id: "lease-abc-123".into(),
+        expires_in: 180,
+        league: "Dawn of the Hunt".into(),
+        kind: kind.into(),
+        name: name.into(),
+        item_type: item_type.map(str::to_string),
+        steps,
+    };
+    let low_step = StepSpec { slot: "low".into(), corrupted: Some(false), filters: vec![], count_min: 0 };
+    let high_step = StepSpec {
+        slot: "high".into(),
+        corrupted: Some(false),
+        filters: vec![FilterSpec { id: valid_stat.into(), min: Some(50.0), max: None }],
+        count_min: 1,
+    };
+
+    // Валидные задачи: уник, Grand Spectrum с type, камень
+    let t_uniq = mk_task("unique", "Aurseize", None, vec![low_step.clone(), high_step.clone()]);
+    assert!(validate_task(&pack, &t_uniq, "Dawn of the Hunt", "Dawn of the Hunt").is_ok());
+
+    let t_gs = mk_task("unique", "Grand Spectrum", Some("Ruby"), vec![low_step.clone()]);
+    assert!(validate_task(&pack, &t_gs, "Dawn of the Hunt", "Dawn of the Hunt").is_ok());
+
+    let t_gem = mk_task("gem", "Spark (Level 20)", None, vec![low_step.clone()]);
+    assert!(validate_task(&pack, &t_gem, "Dawn of the Hunt", "Dawn of the Hunt").is_ok());
+
+    // Отклонённые задачи
+    assert!(validate_task(&pack, &t_uniq, "Standard", "Dawn of the Hunt").is_err()); // чужая лига
+    assert!(validate_task(&pack, &t_uniq, "Dawn of the Hunt", "").is_err()); // пустая site_league
+    assert!(validate_task(&pack, &mk_task("unique", "Fake Unique XYZ", None, vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("unique", "Grand Spectrum", None, vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("unique", "Aurseize", Some("Ruby"), vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("gem", "Fake Gem XYZ (Level 20)", None, vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("gem", "Spark (Level 20)", None, vec![low_step.clone(), high_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+
+    // mid запрещён в начальной задаче, но разрешён в validate_step(..., allow_mid = true)
+    let mid_step = StepSpec {
+        slot: "mid".into(),
+        corrupted: Some(false),
+        filters: vec![FilterSpec { id: valid_stat.into(), min: None, max: Some(-10.0) }],
+        count_min: 1,
+    };
+    assert!(validate_task(&pack, &mk_task("unique", "Aurseize", None, vec![low_step.clone(), mid_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_step(&pack, &mid_step, false, true).is_ok());
+
+    // Неизвестный stat id или min > max -> Err
+    let bad_stat = StepSpec {
+        slot: "high".into(),
+        corrupted: None,
+        filters: vec![FilterSpec { id: "explicit.stat_999999999".into(), min: Some(1.0), max: None }],
+        count_min: 1,
+    };
+    assert!(validate_step(&pack, &bad_stat, false, false).is_err());
+    let bad_minmax = StepSpec {
+        slot: "high".into(),
+        corrupted: None,
+        filters: vec![FilterSpec { id: valid_stat.into(), min: Some(100.0), max: Some(50.0) }],
+        count_min: 1,
+    };
+    assert!(validate_step(&pack, &bad_minmax, false, false).is_err());
+
+    // Локальная сборка trade2 JSON: corrupted=false/true/None, count vs and, min & max
+    let q_high: serde_json::Value = serde_json::from_str(&build_trade_query(&t_uniq, &high_step)).unwrap();
+    assert_eq!(q_high["query"]["name"], "Aurseize");
+    assert_eq!(q_high["query"]["status"]["option"], "securable");
+    assert_eq!(q_high["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "false");
+    assert_eq!(q_high["query"]["stats"][0]["type"], "and");
+    assert_eq!(q_high["query"]["stats"][0]["filters"][0]["id"], valid_stat);
+    assert_eq!(q_high["query"]["stats"][0]["filters"][0]["value"]["min"], 50.0);
+
+    let count_step = StepSpec {
+        slot: "high".into(),
+        corrupted: Some(true),
+        filters: vec![
+            FilterSpec { id: valid_stat.into(), min: Some(10.0), max: None },
+            FilterSpec { id: "explicit.stat_1570770415".into(), min: None, max: Some(-5.0) },
+        ],
+        count_min: 1,
+    };
+    let q_cnt: serde_json::Value = serde_json::from_str(&build_trade_query(&t_uniq, &count_step)).unwrap();
+    assert_eq!(q_cnt["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "true");
+    assert_eq!(q_cnt["query"]["stats"][0]["type"], "count");
+    assert_eq!(q_cnt["query"]["stats"][0]["value"]["min"], 1);
+    assert_eq!(q_cnt["query"]["stats"][0]["filters"][1]["value"]["max"], -5.0);
+
+    let q_none_cor: serde_json::Value = serde_json::from_str(&build_trade_query(
+        &t_uniq,
+        &StepSpec { slot: "low".into(), corrupted: None, filters: vec![], count_min: 0 },
+    ))
+    .unwrap();
+    assert!(q_none_cor["query"]["filters"]["misc_filters"]["filters"].get("corrupted").is_none());
+    assert_eq!(q_none_cor["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"], "false");
+
+    // extract_lots и salt_seller(lease_id, account): разная соль на разные lease_id, пустой аккаунт -> "", флаги fl
+    assert_eq!(salt_seller("lease-1", ""), "");
+    let s1 = salt_seller("lease-1", "PlayerOne");
+    let s2 = salt_seller("lease-2", "PlayerOne");
+    assert_eq!(s1.len(), 8);
+    assert_ne!(s1, s2);
+
+    let raw_items = vec![
+        serde_json::json!({
+            "listing": {
+                "indexed": "2026-12-30T01:00:00Z",
+                "account": { "name": "Alice" },
+                "price": { "amount": 5.0, "currency": "exalted" }
+            },
+            "item": {
+                "corrupted": true,
+                "mirrored": true,
+                "twiceCorrupted": true,
+                "sanctified": true,
+                "sockets": [{}, {}]
+            }
+        }),
+        serde_json::json!({
+            "listing": {
+                "indexed": "2026-12-30T01:05:00Z",
+                "account": { "name": "" },
+                "price": { "amount": 1.0, "currency": "divine" }
+            },
+            "item": {}
+        }),
+    ];
+    let lots = extract_lots(&raw_items, "lease-xyz");
+    assert_eq!(lots.len(), 2);
+    assert_eq!((lots[0].a, lots[0].c.as_str(), lots[0].sk, lots[0].fl), (5.0, "exalted", 2, 1 | 2 | 4 | 8));
+    assert_eq!(lots[0].s, salt_seller("lease-xyz", "Alice"));
+    assert_eq!((lots[1].a, lots[1].c.as_str(), lots[1].s.as_str(), lots[1].sk, lots[1].fl), (1.0, "divine", "", 0, 0));
+
+    // HelperState: атомарный save/load, 6ч квота (72), очистка будущих меток t > now, backoff 900->1800->3600 и сброс на success
+    let dir = std::env::temp_dir().join(format!("ws_helper_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut st = HelperState::default();
+    st.enabled = true;
+    let now = 1_800_000_000u64;
+    for i in 0..(SELF_CAP_6H - 1) {
+        st.record_hit(now - 100 + i as u64);
+    }
+    st.helper_hits_unix.push(now + 9999); // метка из будущего (откат часов) — должна отброситься
+    st.helper_hits_unix.push(now - WINDOW_6H - 10); // протухшая (> 6ч) — должна отброситься
+    assert_eq!(st.hits_in_6h(now), SELF_CAP_6H - 1);
+    assert!(st.can_spend(1, now));
+    assert!(!st.can_spend(2, now));
+
+    assert_eq!(st.apply_backoff(None, now), 900);
+    assert_eq!(st.apply_backoff(None, now), 1800);
+    assert_eq!(st.apply_backoff(Some(50_000), now), WINDOW_6H); // clamp до 21600
+    assert!(!st.can_spend(1, now));
+
+    st.record_success(now + WINDOW_6H + 10);
+    assert_eq!(st.backoff_step, 0);
+    assert_eq!(st.today(now + WINDOW_6H + 10), 1);
+
+    st.save(&dir);
+    let loaded = HelperState::load(&dir);
+    assert_eq!(loaded, st);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -17,16 +17,17 @@ mod upgrade;
 
 use crate::eval;
 use crate::field::{Edit, Key};
+use crate::helper::{self, HelperState, ReportReply, StepReport, TaskSpec};
 use crate::league::{self, Arrived};
 use crate::pack::Pack;
 use crate::parse;
 use crate::price::Market;
 use crate::stay::{self, Area, Place};
-use crate::trade::{web_link, How, Trouble};
+use crate::trade::{web_link, HelperErr, How, Trouble};
 use crate::{maps, tags, uniq};
 use config::Config;
 use crate::meta::{Store, ALL};
-use net::{log, PriceJob, Reply, TradeJob, WM_NET};
+use net::{log, HelperJob, PriceJob, Reply, TradeJob, WM_NET};
 use std::time::{Duration, Instant};
 use tray_menu::{CloseReason, MenuAct, MenuEvent, MenuSnap, MenuView, WM_MENU_EVENT};
 use ui::{Act, Fresh, Hunt, More, Panel, State, LISTED, MARGIN};
@@ -71,6 +72,8 @@ const T_REST: usize = 6;
 const T_LIMIT: usize = 7;
 /// Пора узнать, не вышла ли новая версия программы.
 const T_UPDATE: usize = 8;
+/// Планировщик фонового помощника обновления базы уников.
+const T_HELPER: usize = 9;
 /// Сколько холст ждёт следующего предмета. С готовыми буквами окно появляется заметно быстрее.
 const REST_MS: u32 = 60_000;
 /// Дольше этого поиск не длится: показываем ошибку, а не вечное ожидание.
@@ -168,6 +171,36 @@ struct App {
     tray_menu: tray_menu::TrayMenu,
     /// Запущенная новая версия: ждёт, пока закроется эта.
     next: Option<crate::update::Started>,
+    /// Персистентное состояние и квота фонового помощника (`helper_state.json`).
+    helper_state: HelperState,
+    /// Поколение текущей операции помощника: устаревшие ответы игнорируются (с освобождением аренды).
+    helper_gen: u64,
+    helper_phase: HelpPhase,
+    helper_next_at: Instant,
+    /// Поток `trade2` уже получил реальные заголовки лимитов GGG.
+    helper_learned: bool,
+    /// Момент последнего действия игрока (для окна тишины 90 с).
+    last_user_activity: Instant,
+}
+
+enum HelpPhase {
+    Idle,
+    Probing,
+    FetchingTask,
+    RunningStep {
+        task: TaskSpec,
+        lease_until: Instant,
+        pending: Vec<helper::StepSpec>,
+        done: Vec<StepReport>,
+        mid_phase: bool,
+        in_flight: bool,
+        next_step_at: Instant,
+    },
+    Reporting {
+        task: TaskSpec,
+        lease_until: Instant,
+        mid_phase: bool,
+    },
 }
 
 /// К чему привязаны плашки с ценами, в пикселях экрана.
@@ -262,6 +295,7 @@ impl App {
         self.maps_fast_tries = 0;
         self.asked_maps = 0;
         self.stop_hunt();
+        self.helper_cancel(true);
         self.sync_tray_menu();
         if self.panel.scan.is_some() || self.panel.waters.is_some() {
             self.redraw();
@@ -318,6 +352,7 @@ impl App {
 
     // ------------------------------------------------------------------ проверка предмета
     fn check(&mut self, from_clipboard: bool) {
+        self.helper_user_activity();
         // пока правят число, Ctrl+C наш, и копия предмета до игры не дойдёт
         let had_edit = self.panel.edit.is_some();
         self.commit(false);
@@ -861,6 +896,7 @@ impl App {
         let names = self.unpriced();
         self.panel.hunt = if names.is_empty() { Hunt::None } else { Hunt::Trade(0, names.len()) };
         if !names.is_empty() {
+            self.helper_user_activity();
             let _ = self.net.trade.send(TradeJob::Names { league: self.league(), names: names.clone() });
         }
         self.hunted = names;
@@ -926,8 +962,15 @@ impl App {
     }
 
     fn save_quotes(&self) {
-        let _ = std::fs::write(config::dir().join("uniques.cache"), self.quotes.save());
-        let _ = std::fs::write(config::dir().join("uniques_v2.cache"), self.quotes.save_v2());
+        let dir = config::dir();
+        let pid = std::process::id();
+        for (name, body) in [("uniques.cache", self.quotes.save()), ("uniques_v2.cache", self.quotes.save_v2())] {
+            let dst = dir.join(name);
+            let tmp = dir.join(format!("{name}.{pid}.tmp"));
+            if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
 
     /// Пересчитать список с экрана по свежим курсам.
@@ -1133,6 +1176,7 @@ impl App {
 
     fn search(&mut self) {
         let (Some(it), Some(plan)) = (self.panel.item.clone(), self.panel.plan.clone()) else { return };
+        self.helper_user_activity();
         if !plan.searchable() {
             self.panel.state = State::Fail(if it.russian { "Не узнал этот предмет, искать не по чему.".into() } else { "Unknown item, nothing to search by.".into() });
             return;
@@ -1156,6 +1200,8 @@ impl App {
         log(&format!("поиск {}: отправлен", self.panel.gen));
         if let Err(e) = self.net.trade.send(job) {
             log("поток trade2 не отвечает, запускаю новый");
+            self.helper_learned = false;
+            self.helper_cancel(true);
             self.net.trade = net::start_trade(self.hwnd);
             let _ = self.net.trade.send(e.0);
         }
@@ -1676,9 +1722,14 @@ impl App {
             }
             Act::More => {
                 // второй щелчок, пока идёт первый запрос, ничего не добавит
-                if let (State::Done(f, _), true) = (&self.panel.state, self.panel.more != More::Busy) {
+                let found = match (&self.panel.state, self.panel.more != More::Busy) {
+                    (State::Done(f, _), true) => Some(f.clone()),
+                    _ => None,
+                };
+                if let Some(found) = found {
+                    self.helper_user_activity();
                     self.panel.more = More::Busy;
-                    let _ = self.net.trade.send(TradeJob::More { gen: self.panel.gen, found: f.clone() });
+                    let _ = self.net.trade.send(TradeJob::More { gen: self.panel.gen, found });
                 }
             }
         }
@@ -2154,6 +2205,22 @@ impl App {
                     Err(Trouble::Limit(_)) => {}
                 }
             }
+            Reply::HelperReady { gen, learned, ready } => {
+                self.on_helper_ready(gen, learned, ready);
+                return;
+            }
+            Reply::HelperTask { gen, res, retry_after } => {
+                self.on_helper_task(gen, res, retry_after);
+                return;
+            }
+            Reply::HelperStepDone { gen, res } => {
+                self.on_helper_step_done(gen, res);
+                return;
+            }
+            Reply::HelperReport { gen, lease_id, res } => {
+                self.on_helper_report(gen, lease_id, res);
+                return;
+            }
         }
         self.redraw();
     }
@@ -2234,6 +2301,9 @@ impl App {
         self.sync_display_surface();
         self.foreground();
         self.switched();
+        if !self.cfg.share || self.cfg.site.is_empty() {
+            self.helper_cancel(true);
+        }
         self.refresh_prices(true);
         self.sync_tray_menu();
         self.redraw();
@@ -2311,6 +2381,8 @@ impl App {
             display: self.cfg.display(),
             screen_info: ((area.right - area.left).max(1), (area.bottom - area.top).max(1), mon_dpi),
             overlay_visible: self.visible,
+            helper_on: self.helper_state.enabled,
+            helper_status: self.helper_status_text(),
         }
     }
 
@@ -2399,6 +2471,7 @@ impl App {
                     }
                 }
                 MenuAct::ResetLimit => self.reset_trade_limit(),
+                MenuAct::ToggleHelper => self.helper_toggle(),
                 MenuAct::SetLeague(choice) => {
                     self.cfg.league = choice.unwrap_or_default();
                     self.cfg.save();
@@ -2441,10 +2514,420 @@ impl App {
             self.panel.state = State::Limit;
         }
         let _ = self.net.trade.send(TradeJob::ResetLimit);
+        self.helper_learned = false;
+        self.helper_cancel(true);
         log(&format!("сброс таймера блокировки trade2 из меню (оставалось {had} с)"));
         self.sync_tray_menu();
         self.redraw();
         self.balloon("Таймер блокировки сброшен", "Ограничение запросов trade2 снято. Можно искать снова.");
+    }
+
+    // ------------------------------------------------------------------ помощник базы уников
+    fn helper_active_lease(&self) -> Option<String> {
+        match &self.helper_phase {
+            HelpPhase::RunningStep { task, .. } | HelpPhase::Reporting { task, .. } => Some(task.lease_id.clone()),
+            _ => None,
+        }
+    }
+
+    fn helper_arm(&self, ms: u32) {
+        unsafe {
+            SetTimer(Some(self.hwnd), T_HELPER, ms.clamp(1_000, 60_000), None);
+        }
+    }
+
+    fn helper_disarm(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_HELPER);
+        }
+    }
+
+    fn helper_release(&self, lease_id: String) {
+        if lease_id.is_empty() || self.cfg.site.is_empty() {
+            return;
+        }
+        let _ = self.net.helper.send(HelperJob::Release {
+            site: self.cfg.site.clone(),
+            lease_id,
+            client_id: self.helper_state.client_id.clone(),
+        });
+    }
+
+    fn helper_cancel(&mut self, release_lease: bool) {
+        self.helper_gen = self.helper_gen.wrapping_add(1);
+        let _ = self.net.trade.send(TradeJob::CancelHelp);
+        let prev = std::mem::replace(&mut self.helper_phase, HelpPhase::Idle);
+        if release_lease {
+            if let HelpPhase::RunningStep { task, .. } | HelpPhase::Reporting { task, .. } = prev {
+                self.helper_release(task.lease_id);
+            }
+        }
+        if self.helper_state.enabled {
+            self.helper_arm(10_000);
+        } else {
+            self.helper_disarm();
+        }
+        self.sync_tray_menu();
+    }
+
+    fn helper_user_activity(&mut self) {
+        self.last_user_activity = Instant::now();
+        if !matches!(self.helper_phase, HelpPhase::Idle) {
+            self.helper_cancel(true);
+        }
+    }
+
+    fn helper_toggle(&mut self) {
+        self.helper_state.enabled = !self.helper_state.enabled;
+        if self.helper_state.enabled {
+            self.helper_next_at = Instant::now();
+            self.helper_arm(2_000);
+            log("помощник базы: включён");
+        } else {
+            self.helper_cancel(true);
+            log("помощник базы: выключен");
+        }
+        self.helper_state.save(&config::dir());
+        self.sync_tray_menu();
+    }
+
+    fn helper_status_text(&self) -> String {
+        let now_u = net::now();
+        let today = self.helper_state.today(now_u);
+        if !self.helper_state.enabled {
+            return "выкл".into();
+        }
+        if !self.cfg.share || self.cfg.site.is_empty() {
+            return "откл. (share=0)".into();
+        }
+        if self.site_league.is_empty() || self.league() != self.site_league {
+            return "другая лига".into();
+        }
+        if now_u < self.helper_state.backoff_until_unix {
+            let mins = ((self.helper_state.backoff_until_unix - now_u) + 59) / 60;
+            return format!("пауза {mins}м");
+        }
+        let hits = self.helper_state.hits_in_6h(now_u);
+        if hits >= helper::SELF_CAP_6H {
+            return format!("лимит 6ч · {today} сег.");
+        }
+        if !self.helper_learned {
+            return "ждёт проверки".into();
+        }
+        match self.helper_phase {
+            HelpPhase::RunningStep { .. } | HelpPhase::Reporting { .. } | HelpPhase::FetchingTask => {
+                if today > 0 { format!("работает · {today} сег.") } else { "работает".into() }
+            }
+            _ => {
+                if today > 0 { format!("ждёт · {today} сег.") } else { "ждёт".into() }
+            }
+        }
+    }
+
+    fn helper_eligible(&mut self, now_u: u64, now_i: Instant, need_steps: usize) -> bool {
+        self.helper_state.enabled
+            && self.cfg.share
+            && !self.cfg.site.is_empty()
+            && !self.site_league.is_empty()
+            && self.league() == self.site_league
+            && !self.visible
+            && !matches!(self.panel.state, State::Busy)
+            && self.panel.more != More::Busy
+            && matches!(self.panel.hunt, Hunt::None)
+            && self.panel.wait() == 0
+            && self.copying.is_none()
+            && self.pending_unid.is_none()
+            && now_i.saturating_duration_since(self.last_user_activity) >= Duration::from_secs(helper::USER_IDLE_SECS)
+            && self.helper_state.can_spend(need_steps, now_u)
+    }
+
+    fn helper_dispatch_step(&mut self) {
+        let now_u = net::now();
+        let now_i = Instant::now();
+        let (steps_left, lease_ok) = match &self.helper_phase {
+            HelpPhase::RunningStep { pending, lease_until, in_flight: false, .. } if !pending.is_empty() => (
+                pending.len(),
+                lease_until.saturating_duration_since(now_i) >= Duration::from_secs(helper::MIN_LEASE_REM_SECS),
+            ),
+            _ => return,
+        };
+        if !lease_ok || !self.helper_eligible(now_u, now_i, steps_left) {
+            self.helper_cancel(true);
+            return;
+        }
+        let HelpPhase::RunningStep { task, pending, in_flight, .. } = &mut self.helper_phase else {
+            return;
+        };
+        let step = pending.remove(0);
+        let query = helper::build_trade_query(task, &step);
+        let league = task.league.clone();
+        let lease_id = task.lease_id.clone();
+        *in_flight = true;
+        // Фиксируем расход бюджета на диске ДО отправки запроса в trade2.
+        self.helper_state.record_hit(now_u);
+        self.helper_state.save(&config::dir());
+        let _ = self.net.trade.send(TradeJob::HelpStep {
+            gen: self.helper_gen,
+            league,
+            slot: step.slot,
+            lease_id,
+            query,
+            steps_left,
+        });
+        self.sync_tray_menu();
+    }
+
+    fn helper_tick(&mut self) {
+        if !self.helper_state.enabled {
+            self.helper_disarm();
+            return;
+        }
+        let now_u = net::now();
+        let now_i = Instant::now();
+        match &self.helper_phase {
+            HelpPhase::Idle => {
+                if now_i < self.helper_next_at || !self.helper_eligible(now_u, now_i, 2) {
+                    self.helper_arm(15_000);
+                    return;
+                }
+                self.helper_gen = self.helper_gen.wrapping_add(1);
+                self.helper_phase = HelpPhase::Probing;
+                let _ = self.net.trade.send(TradeJob::HelpProbe { gen: self.helper_gen, steps_left: 2 });
+                self.helper_arm(15_000);
+            }
+            HelpPhase::RunningStep { in_flight: false, next_step_at, lease_until, .. } => {
+                let rem_lease = lease_until.saturating_duration_since(now_i);
+                if rem_lease < Duration::from_secs(helper::MIN_LEASE_REM_SECS) {
+                    self.helper_cancel(true);
+                    return;
+                }
+                if now_i >= *next_step_at {
+                    self.helper_dispatch_step();
+                } else {
+                    let wait_ms = next_step_at.saturating_duration_since(now_i).as_millis().clamp(1_000, 15_000) as u32;
+                    self.helper_arm(wait_ms);
+                }
+            }
+            HelpPhase::RunningStep { in_flight: true, lease_until, .. } | HelpPhase::Reporting { lease_until, .. } => {
+                if now_i > *lease_until + Duration::from_secs(30) {
+                    self.helper_cancel(false);
+                } else {
+                    self.helper_arm(10_000);
+                }
+            }
+            HelpPhase::Probing | HelpPhase::FetchingTask => {
+                self.helper_arm(10_000);
+            }
+        }
+    }
+
+    fn on_helper_ready(&mut self, gen: u64, learned: bool, ready: bool) {
+        self.helper_learned = learned;
+        self.sync_tray_menu();
+        if gen != self.helper_gen || !matches!(self.helper_phase, HelpPhase::Probing) {
+            return;
+        }
+        if !ready || !self.helper_eligible(net::now(), Instant::now(), 2) {
+            self.helper_phase = HelpPhase::Idle;
+            self.helper_next_at = Instant::now() + Duration::from_secs(if learned { 30 } else { 60 });
+            self.helper_arm(15_000);
+            return;
+        }
+        self.helper_phase = HelpPhase::FetchingTask;
+        let _ = self.net.helper.send(HelperJob::Task {
+            gen,
+            site: self.cfg.site.clone(),
+            league: self.league(),
+            client_id: self.helper_state.client_id.clone(),
+        });
+        self.sync_tray_menu();
+    }
+
+    fn on_helper_task(&mut self, gen: u64, res: Result<Option<TaskSpec>, String>, retry_after: u64) {
+        if gen != self.helper_gen || !matches!(self.helper_phase, HelpPhase::FetchingTask) {
+            if let Ok(Some(task)) = res {
+                self.helper_release(task.lease_id);
+            }
+            return;
+        }
+        match res {
+            Ok(Some(mut task)) => {
+                if let Err(e) = helper::validate_task(self.pack, &task, &self.league(), &self.site_league) {
+                    log(&format!("помощник: отклонил задачу {}: {e}", task.lease_id));
+                    self.helper_release(task.lease_id);
+                    self.helper_phase = HelpPhase::Idle;
+                    self.helper_next_at = Instant::now() + Duration::from_secs(300);
+                    self.helper_arm(15_000);
+                    self.sync_tray_menu();
+                    return;
+                }
+                if !self.helper_eligible(net::now(), Instant::now(), task.steps.len()) {
+                    self.helper_release(task.lease_id);
+                    self.helper_phase = HelpPhase::Idle;
+                    self.helper_arm(15_000);
+                    self.sync_tray_menu();
+                    return;
+                }
+                task.steps.sort_by_key(|s| if s.slot == "low" { 0u8 } else { 1u8 });
+                let lease_until = Instant::now() + Duration::from_secs(task.expires_in);
+                let pending = task.steps.clone();
+                log(&format!("помощник: задача {} ({}, шагов {})", task.lease_id, task.name, pending.len()));
+                self.helper_phase = HelpPhase::RunningStep {
+                    task,
+                    lease_until,
+                    pending,
+                    done: Vec::new(),
+                    mid_phase: false,
+                    in_flight: false,
+                    next_step_at: Instant::now(),
+                };
+                self.helper_dispatch_step();
+                self.helper_arm(5_000);
+            }
+            Ok(None) => {
+                self.helper_phase = HelpPhase::Idle;
+                self.helper_next_at = Instant::now() + Duration::from_secs(retry_after.max(60));
+                self.helper_arm(15_000);
+                self.sync_tray_menu();
+            }
+            Err(e) => {
+                log(&format!("помощник: ошибка /task: {e}"));
+                self.helper_phase = HelpPhase::Idle;
+                self.helper_next_at = Instant::now() + Duration::from_secs(retry_after.max(120));
+                self.helper_arm(15_000);
+                self.sync_tray_menu();
+            }
+        }
+    }
+
+    fn on_helper_step_done(&mut self, gen: u64, res: Result<StepReport, Option<HelperErr>>) {
+        if gen != self.helper_gen || !matches!(self.helper_phase, HelpPhase::RunningStep { .. }) {
+            return;
+        }
+        match res {
+            Ok(rep) => {
+                let more_steps = if let HelpPhase::RunningStep { pending, done, in_flight, next_step_at, .. } = &mut self.helper_phase {
+                    done.push(rep);
+                    *in_flight = false;
+                    if !pending.is_empty() {
+                        *next_step_at = Instant::now() + Duration::from_secs(helper::STEP_GAP_SECS);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    return;
+                };
+                if more_steps {
+                    self.helper_arm((helper::STEP_GAP_SECS as u32) * 1000);
+                    return;
+                }
+                let prev = std::mem::replace(&mut self.helper_phase, HelpPhase::Idle);
+                if let HelpPhase::RunningStep { task, lease_until, done, mid_phase, .. } = prev {
+                    let lease_id = task.lease_id.clone();
+                    let body = serde_json::json!({
+                        "proto": helper::PROTO,
+                        "lease_id": lease_id,
+                        "client_id": self.helper_state.client_id,
+                        "steps": done,
+                    })
+                    .to_string();
+                    self.helper_phase = HelpPhase::Reporting { task, lease_until, mid_phase };
+                    let _ = self.net.helper.send(HelperJob::Report { gen, site: self.cfg.site.clone(), lease_id, body });
+                    self.helper_arm(15_000);
+                }
+            }
+            Err(None) => {
+                self.helper_cancel(true);
+            }
+            Err(Some(err)) => {
+                let now_u = net::now();
+                match err {
+                    HelperErr::NotReady => {
+                        self.helper_cancel(true);
+                        self.helper_next_at = Instant::now() + Duration::from_secs(60);
+                    }
+                    HelperErr::Backoff { status, retry_after, msg } => {
+                        let wait = self.helper_state.apply_backoff(retry_after, now_u);
+                        self.helper_state.save(&config::dir());
+                        log(&format!("помощник: trade2 status={status} ({msg}), пауза {wait} с"));
+                        self.helper_cancel(true);
+                    }
+                    HelperErr::Rejected(msg) => {
+                        log(&format!("помощник: trade2 отклонил запрос: {msg}"));
+                        self.helper_cancel(true);
+                        self.helper_next_at = Instant::now() + Duration::from_secs(300);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_helper_report(&mut self, gen: u64, lease_id: String, res: Result<ReportReply, String>) {
+        if gen != self.helper_gen || !matches!(self.helper_phase, HelpPhase::Reporting { .. }) {
+            if let Ok(rep) = res {
+                if rep.need_mid.is_some() {
+                    self.helper_release(lease_id);
+                }
+            }
+            return;
+        }
+        let prev = std::mem::replace(&mut self.helper_phase, HelpPhase::Idle);
+        let HelpPhase::Reporting { task, lease_until, mid_phase } = prev else {
+            return;
+        };
+        match res {
+            Ok(rep) => {
+                if let Some(mid_step) = rep.need_mid {
+                    if mid_phase {
+                        self.helper_release(task.lease_id);
+                        self.helper_next_at = Instant::now() + Duration::from_secs(helper::MIN_TASK_DELAY_SECS);
+                    } else {
+                        let new_until = rep
+                            .expires_in
+                            .map(|s| Instant::now() + Duration::from_secs(s.clamp(30, 600)))
+                            .unwrap_or(lease_until);
+                        let valid = helper::validate_step(self.pack, &mid_step, task.kind == "gem", true);
+                        let rem_ok = new_until.saturating_duration_since(Instant::now()) >= Duration::from_secs(helper::MIN_LEASE_REM_SECS);
+                        if valid.is_ok() && rem_ok && self.helper_eligible(net::now(), Instant::now(), 1) {
+                            log(&format!("помощник: фаза mid для {} ({})", task.lease_id, task.name));
+                            self.helper_phase = HelpPhase::RunningStep {
+                                task,
+                                lease_until: new_until,
+                                pending: vec![mid_step],
+                                done: Vec::new(),
+                                mid_phase: true,
+                                in_flight: false,
+                                next_step_at: Instant::now() + Duration::from_secs(helper::STEP_GAP_SECS),
+                            };
+                            self.helper_arm((helper::STEP_GAP_SECS as u32) * 1000);
+                            self.sync_tray_menu();
+                            return;
+                        }
+                        if let Err(e) = valid {
+                            log(&format!("помощник: отклонил mid {}: {e}", task.lease_id));
+                        }
+                        self.helper_release(task.lease_id);
+                        self.helper_next_at = Instant::now() + Duration::from_secs(helper::MIN_TASK_DELAY_SECS);
+                    }
+                } else {
+                    if rep.accepted {
+                        self.helper_state.record_success(net::now());
+                        self.helper_state.save(&config::dir());
+                        log(&format!("помощник: задача {} ({}) принята", task.lease_id, task.name));
+                    }
+                    let delay = rep.next_delay_secs.unwrap_or(helper::MIN_TASK_DELAY_SECS).clamp(helper::MIN_TASK_DELAY_SECS, 3600);
+                    self.helper_next_at = Instant::now() + Duration::from_secs(delay);
+                }
+            }
+            Err(e) => {
+                log(&format!("помощник: ошибка /report: {e}"));
+                self.helper_release(task.lease_id);
+                self.helper_next_at = Instant::now() + Duration::from_secs(helper::MIN_TASK_DELAY_SECS);
+            }
+        }
+        self.helper_arm(15_000);
+        self.sync_tray_menu();
     }
 }
 
@@ -2603,6 +3086,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 upgrade::check(h, app.channel, false);
             }
         }
+        WM_TIMER if wp.0 == T_HELPER => app.helper_tick(),
         WM_TIMER if wp.0 == T_LIMIT => {
             let wait = app.panel.wait();
             if (!app.visible && !(app.tray_menu.is_open() && wait > 0)) || wait == 0 {
@@ -2744,6 +3228,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         WM_DESTROY => {
+            app.helper_disarm();
+            if let Some(lease_id) = app.helper_active_lease() {
+                if !app.cfg.site.is_empty() {
+                    net::release_detached(app.cfg.site.clone(), lease_id, app.helper_state.client_id.clone());
+                }
+            }
             input::COPY_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
             app.copy_tx.take();
             if app.hot {
@@ -2893,6 +3383,12 @@ pub fn run() {
             checking_update: false,
             tray_menu: tray_menu::TrayMenu::new(hwnd),
             next: None,
+            helper_state: HelperState::load(&config::dir()),
+            helper_gen: 0,
+            helper_phase: HelpPhase::Idle,
+            helper_next_at: Instant::now() + Duration::from_secs(helper::USER_IDLE_SECS),
+            helper_learned: false,
+            last_user_activity: Instant::now(),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         let a = &mut *app;
@@ -2916,6 +3412,9 @@ pub fn run() {
         let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
         SetTimer(Some(hwnd), T_GAME, 1000, None);
         SetTimer(Some(hwnd), T_UPDATE, 3000, None);
+        if a.helper_state.enabled {
+            a.helper_arm(15_000);
+        }
         // DEMO_LIST=1 — снять экран и прочитать, иначе список через «;» — сразу показать
         #[cfg(feature = "demo")]
         if let Ok(l) = std::env::var("DEMO_LIST") {
