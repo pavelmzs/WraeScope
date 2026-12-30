@@ -179,10 +179,34 @@ impl Limiter {
                     } else if win < 3600 {
                         (u + need) * 4 <= max
                     } else {
-                        (u + need) * 3 <= max
+                        (u + need) * 2 <= max
                     }
                 })
         })
+    }
+
+    /// Текущее заполнение `(used, max)` самого тесного длинного окна (`win >= 3600 с`) после обучения заголовкам.
+    pub fn long_window_usage(&self, now: Instant) -> Option<(usize, usize)> {
+        if !self.learned {
+            return None;
+        }
+        let now_ms = self.now_ms(now);
+        let mut best: Option<(usize, usize)> = None;
+        for b in &self.buckets {
+            for &(max, win) in &b.rules {
+                if win >= 3600 && max > 0 {
+                    let u = b.used(now_ms, win);
+                    let replace = match best {
+                        None => true,
+                        Some((bu, bm)) => u * bm > bu * max || (u * bm == bu * max && max < bm),
+                    };
+                    if replace {
+                        best = Some((u, max));
+                    }
+                }
+            }
+        }
+        best
     }
 
     /// Проверка фазового запаса `/fetch` для помощника (`allow_one_short`: допускаем наш 1 хит из `HelpFetch1`).
@@ -839,6 +863,11 @@ impl Client {
     /// Узнали ли уже реальные лимиты `search` (включая >= 1 ч окно) и `fetch` от `trade2`.
     pub fn helper_learned(&self) -> bool {
         self.search.is_learned() && self.fetch.is_learned() && self.search.has_window_at_least(3600)
+    }
+
+    /// Текущее заполнение `(used, max)` длинного окна (`>= 1 ч`) поиска для адаптивной квоты и статуса трея.
+    pub fn helper_long_usage(&self, now: Instant) -> Option<(usize, usize)> {
+        self.search.long_window_usage(now)
     }
 
     /// Проверка фазы `HelpFind` (старт шага): проверяет `search` (с учётом `steps_left`) и `fetch`.

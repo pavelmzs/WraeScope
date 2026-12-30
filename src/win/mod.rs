@@ -124,6 +124,8 @@ struct App {
     /// Вещи, которым кнопка «Найти цены» ещё ищет цену.
     hunted: Vec<String>,
     picks: eval::Picks,
+    memory: eval::ChoiceMemory,
+    baseline: Option<eval::Baseline>,
     game: HWND,
     /// Следующий поиск — по кнопке «Обновить», недавний ответ не подходит.
     how: How,
@@ -179,6 +181,8 @@ struct App {
     helper_next_at: Instant,
     /// Поток `trade2` уже получил реальные заголовки лимитов GGG.
     helper_learned: bool,
+    /// Последнее известное заполнение `(used, max)` 6-часового окна `trade2` для адаптивной квоты и статуса в трее.
+    helper_ip_usage: Option<(usize, usize)>,
     /// Момент последнего действия игрока (для окна тишины 90 с).
     last_user_activity: Instant,
 }
@@ -325,6 +329,8 @@ impl App {
         // фильтры, которые игрок настроил сам (вкл. смену пресета/валюты), не трогаем
         if !self.panel.plan.as_ref().is_some_and(|p| p.chosen) && self.panel.edit.is_none() && !self.panel.dirty {
             self.replan();
+        } else {
+            self.panel.memory = None;
         }
         self.reprice(was_approx);
     }
@@ -407,6 +413,7 @@ impl App {
     fn reset_for_list(&mut self) {
         self.commit(false);
         self.pending_unid = None;
+        self.baseline = None;
         self.drag = None;
         self.clicked = None;
         self.moving = None;
@@ -427,6 +434,7 @@ impl App {
         p.scroll = 0.0;
         p.max_scroll = 0.0;
         p.note.clear();
+        p.memory = None;
         p.message = None;
         p.state = State::Idle;
         p.pace_until = None;
@@ -507,7 +515,7 @@ impl App {
                     self.ask_maps();
                     self.panel.league = self.league();
                     self.replan();
-                    if !self.approx_item() {
+                    if self.memory_applied() || !self.approx_item() {
                         self.search();
                     }
                     self.show();
@@ -611,7 +619,7 @@ impl App {
         self.ask_maps();
         self.panel.league = self.league();
         self.replan();
-        if self.panel.item.is_some() && !self.exchange() && !self.approx_item() {
+        if self.panel.item.is_some() && !self.exchange() && (self.memory_applied() || !self.approx_item()) {
             self.search();
         }
         self.show();
@@ -1058,7 +1066,12 @@ impl App {
             .map(|v| v.usual_sockets)
             .filter(|&s| s >= 0);
         let mut plan = eval::plan_with_sockets(self.pack, it, self.cfg.slack / 100.0, known, v2_usual);
-        self.picks.settle(format!("{league}\n{v2_usual:?}\n{it:?}"), &mut plan, std::time::Instant::now());
+        let now_inst = std::time::Instant::now();
+        self.picks.settle(format!("{league}\n{v2_usual:?}\n{it:?}"), &mut plan, now_inst);
+        let base = eval::Baseline::of(&plan);
+        let mem = self.memory.apply(&league, it, &base, &mut plan, now_inst);
+        self.baseline = Some(base);
+        self.panel.memory = mem;
         self.panel.plan = Some(plan);
         self.panel.note = match known {
             Some(c) => format!("важность по рынку: {} дорогих и {} дешёвых", c.hi, c.lo),
@@ -1084,13 +1097,32 @@ impl App {
         self.affixes_due
     }
 
+    /// Применилось ли правило памяти выбора, изменившее фильтры или режим текущего предмета.
+    fn memory_applied(&self) -> bool {
+        self.panel.memory.is_some_and(|m| m.applied)
+    }
+
+    /// Обновить правило памяти выбора на лету после ручной правки строк или режима.
+    fn sync_memory(&mut self) {
+        let league = self.league();
+        let (Some(it), Some(base), Some(plan)) = (&self.panel.item, &self.baseline, &self.panel.plan) else { return };
+        let active = self.panel.memory.map(|m| m.scope);
+        self.panel.memory = self.memory.sync(&league, it, base, plan, active, Instant::now());
+    }
+
     /// Важность пересчитана: оценки показываем новые, а выбор строк и цену на экране не трогаем,
     /// иначе она меняется сама собой.
     fn reweigh(&mut self) {
         let old = self.panel.plan.take();
+        let old_base = self.baseline.take();
+        let old_mem = self.panel.memory.take();
         self.replan();
         if let (Some(p), Some(old)) = (&mut self.panel.plan, old) {
             p.keep(&old);
+            if old_base.as_ref().is_some_and(|b| b.marks.len() == p.rows.len()) {
+                self.baseline = old_base;
+                self.panel.memory = old_mem;
+            }
         }
     }
 
@@ -1201,6 +1233,7 @@ impl App {
         if let Err(e) = self.net.trade.send(job) {
             log("поток trade2 не отвечает, запускаю новый");
             self.helper_learned = false;
+            self.helper_ip_usage = None;
             self.helper_cancel(true);
             self.net.trade = net::start_trade(self.hwnd);
             let _ = self.net.trade.send(e.0);
@@ -1574,6 +1607,7 @@ impl App {
                 if let Some(r) = self.panel.plan.as_mut().and_then(|p| p.rows.get_mut(i)) {
                     r.on = !r.on;
                     self.changed(true);
+                    self.sync_memory();
                 }
             }
             Act::SlotMin(i) => {
@@ -1602,6 +1636,7 @@ impl App {
                 }
                 self.panel.custom = false;
                 self.changed(false);
+                self.sync_memory();
             }
             Act::Refresh if self.panel.wait() > 0 => {}
             // лотов не было и условия те же: повтор только со второго, отдельного щелчка
@@ -1619,6 +1654,7 @@ impl App {
                     r.on = false;
                 }
                 self.changed(true);
+                self.sync_memory();
                 self.press();
             }
             Act::AnyUnid => {
@@ -1626,6 +1662,7 @@ impl App {
                     r.on = false;
                 }
                 self.changed(true);
+                self.sync_memory();
                 self.press();
             }
             Act::UnidPick => {
@@ -1667,7 +1704,7 @@ impl App {
                     self.panel.plan = None;
                     self.how = How::Click;
                     self.replan();
-                    if !self.approx_item() {
+                    if self.memory_applied() || !self.approx_item() {
                         self.search();
                     }
                 }
@@ -1704,6 +1741,32 @@ impl App {
                 self.refresh_channel_state();
             }
             Act::Channel(ch) => return self.switch_channel(ch),
+            Act::MemoryScope => {
+                let league = self.league();
+                if let (Some(it), Some(m)) = (&self.panel.item, self.panel.memory) {
+                    self.panel.memory = self.memory.cycle_scope(&league, it, m.scope, m.applied, Instant::now());
+                }
+            }
+            Act::MemoryPin => {
+                let league = self.league();
+                if let (Some(it), Some(m)) = (&self.panel.item, self.panel.memory) {
+                    self.panel.memory = self.memory.toggle_pin(&league, it, m.scope, m.applied, Instant::now());
+                }
+            }
+            Act::MemoryReset => {
+                let league = self.league();
+                if let (Some(it), Some(m)) = (&self.panel.item, self.panel.memory.take()) {
+                    self.memory.reset(&league, it, m.scope);
+                }
+                if let (Some(plan), Some(base)) = (&mut self.panel.plan, &self.baseline) {
+                    plan.mark(&base.marks);
+                    plan.range(base.preset);
+                    plan.chosen = false;
+                    plan.similar = false;
+                }
+                self.panel.custom = false;
+                self.panel.dirty = self.panel.stale();
+            }
             Act::Prices => self.hunt(),
             Act::Pick(n) => return self.ask_menu(2 + n as usize),
             Act::Lot(i) => self.panel.open = if self.panel.open == Some(i) { None } else { Some(i) },
@@ -1786,9 +1849,13 @@ impl App {
                 // нетронутое число ничего не меняет, стёртое убирает границу
                 if let Some(v) = e.result() {
                     *(if e.max { &mut r.max } else { &mut r.min }) = v;
+                    let was_on = r.on;
                     r.on = true;
                     self.panel.custom = true;
                     self.changed(true);
+                    if !was_on {
+                        self.sync_memory();
+                    }
                 }
             }
         }
@@ -1862,6 +1929,7 @@ impl App {
         r.max = None;
         r.on = true;
         self.changed(true);
+        self.sync_memory();
         true
     }
 
@@ -2073,7 +2141,7 @@ impl App {
                     self.panel.item = Some(applied);
                     self.panel.plan = None;
                     self.replan();
-                    if !self.approx_item() {
+                    if self.memory_applied() || !self.approx_item() {
                         self.search();
                     }
                 } else {
@@ -2209,8 +2277,8 @@ impl App {
                     Err(Trouble::Limit(_)) => {}
                 }
             }
-            Reply::HelperReady { gen, learned, ready } => {
-                self.on_helper_ready(gen, learned, ready);
+            Reply::HelperReady { gen, learned, ready, ip_usage } => {
+                self.on_helper_ready(gen, learned, ready, ip_usage);
                 return;
             }
             Reply::HelperTask { gen, res, retry_after } => {
@@ -2519,6 +2587,7 @@ impl App {
         }
         let _ = self.net.trade.send(TradeJob::ResetLimit);
         self.helper_learned = false;
+        self.helper_ip_usage = None;
         self.helper_cancel(true);
         log(&format!("сброс таймера блокировки trade2 из меню (оставалось {had} с)"));
         self.sync_tray_menu();
@@ -2582,9 +2651,13 @@ impl App {
     }
 
     fn helper_sync_learned(&self) {
-        if !self.helper_learned {
+        if !self.helper_learned || self.helper_state.enabled {
             let _ = self.net.trade.send(TradeJob::HelpProbe { gen: 0, steps_left: 2 });
         }
+    }
+
+    fn helper_effective_cap(&self) -> usize {
+        HelperState::effective_cap_6h(self.helper_ip_usage.map(|(_, m)| m))
     }
 
     fn helper_toggle(&mut self) {
@@ -2619,11 +2692,16 @@ impl App {
             return format!("пауза {mins}м");
         }
         let hits = self.helper_state.hits_in_6h(now_u);
-        if hits >= helper::SELF_CAP_6H {
+        if hits >= self.helper_effective_cap() {
             return format!("лимит 6ч · {today} сег.");
         }
         if !self.helper_learned {
             return "ждёт проверки".into();
+        }
+        if let Some((u, m)) = self.helper_ip_usage {
+            if (u + 2) * 2 > m {
+                return format!("лимит IP {u}/{m}");
+            }
         }
         match self.helper_phase {
             HelpPhase::RunningStep { .. } | HelpPhase::Reporting { .. } | HelpPhase::FetchingTask => {
@@ -2649,7 +2727,7 @@ impl App {
             && self.copying.is_none()
             && self.pending_unid.is_none()
             && now_i.saturating_duration_since(self.last_user_activity) >= Duration::from_secs(helper::USER_IDLE_SECS)
-            && self.helper_state.can_spend(need_steps, now_u)
+            && self.helper_state.can_spend_cap(need_steps, self.helper_effective_cap(), now_u)
     }
 
     fn helper_dispatch_step(&mut self) {
@@ -2732,8 +2810,9 @@ impl App {
         }
     }
 
-    fn on_helper_ready(&mut self, gen: u64, learned: bool, ready: bool) {
+    fn on_helper_ready(&mut self, gen: u64, learned: bool, ready: bool, ip_usage: Option<(usize, usize)>) {
         self.helper_learned = learned;
+        self.helper_ip_usage = ip_usage;
         self.sync_tray_menu();
         if gen == 0 || gen != self.helper_gen || !matches!(self.helper_phase, HelpPhase::Probing) {
             return;
@@ -3361,6 +3440,8 @@ pub fn run() {
             seen_items: vec![],
             pending_unid: None,
             picks: eval::Picks::default(),
+            memory: eval::ChoiceMemory::default(),
+            baseline: None,
             how: How::Auto,
             front: false,
             seen: HWND::default(),
@@ -3399,6 +3480,7 @@ pub fn run() {
             helper_phase: HelpPhase::Idle,
             helper_next_at: Instant::now() + Duration::from_secs(helper::USER_IDLE_SECS),
             helper_learned: false,
+            helper_ip_usage: None,
             last_user_activity: Instant::now(),
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);

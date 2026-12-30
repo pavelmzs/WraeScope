@@ -5913,8 +5913,41 @@ fn stage3_limiter_signed_i64_multirule_and_phases() {
     // Игрок по Alt+E должен проходить мгновенно: 500 чужих хитов из прошлого не застряли в origin!
     assert_eq!(lim.wait(t5), Duration::ZERO);
     assert!(lim.can_fit(1, t5));
-    // А помощнику нельзя: 500/600 > 33%.
+    // А помощнику нельзя: 500/600 > 50%.
     assert!(!lim.helper_search_ok(1, t5));
+    assert_eq!(lim.long_window_usage(t5), Some((500, 600)));
+
+    // 1b. Новое урезанное окно GGG 300/6ч: порог <= 50% (148+2=150 ок, 149+2=151 стоп, 235/300 стоп).
+    let mut lim300 = Limiter::new(&[(5, 10), (15, 60), (30, 300), (600, 21600)]);
+    lim300.learn(
+        &Resp {
+            status: 200,
+            headers: vec![
+                ("x-rate-limit-rules".into(), "Ip".into()),
+                ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,300:21600:3600".into()),
+                ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,148:21600:0".into()),
+            ],
+            body: vec![],
+        },
+        t5,
+    );
+    assert_eq!(lim300.long_window_usage(t5), Some((148, 300)));
+    assert!(lim300.helper_search_ok(2, t5));
+    assert!(!lim300.helper_search_ok(3, t5));
+    lim300.learn(
+        &Resp {
+            status: 200,
+            headers: vec![
+                ("x-rate-limit-rules".into(), "Ip".into()),
+                ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,300:21600:3600".into()),
+                ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,235:21600:0".into()),
+            ],
+            body: vec![],
+        },
+        t5,
+    );
+    assert_eq!(lim300.long_window_usage(t5), Some((235, 300)));
+    assert!(!lim300.helper_search_ok(1, t5));
 
     // 2. Мульти-правила `Ip,Account`: отдельные RuleBucket без двойного учёта.
     let mut multi = Limiter::new(&[(5, 10)]);
@@ -6258,6 +6291,11 @@ fn stage3_helper_validation_query_lots_and_state() {
     assert_eq!(st.hits_in_6h(now), SELF_CAP_6H - 1);
     assert!(st.can_spend(1, now));
     assert!(!st.can_spend(2, now));
+    // Адаптивная квота: 300/6ч -> 36 (~12%), 600/6ч -> 72, узкий лимит -> минимум 12.
+    assert_eq!(HelperState::effective_cap_6h(Some(300)), 36);
+    assert_eq!(HelperState::effective_cap_6h(Some(600)), 72);
+    assert_eq!(HelperState::effective_cap_6h(Some(60)), 12);
+    assert!(!st.can_spend_cap(1, 36, now));
 
     assert_eq!(st.apply_backoff(None, now), 900);
     assert_eq!(st.apply_backoff(None, now), 1800);
@@ -6272,4 +6310,247 @@ fn stage3_helper_validation_query_lots_and_state() {
     let loaded = HelperState::load(&dir);
     assert_eq!(loaded, st);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn choice_memory_shrine_sceptre_family_transfers_delta_and_updates_live() {
+    use crate::eval::{Baseline, ChoiceMemory, MemScope, MEM_TTL};
+    let pack = Pack::load();
+    let mind = parse(
+        &pack,
+        "Item Class: Sceptres\nRarity: Unique\nGuiding Palm of the Mind\nShrine Sceptre\n--------\nSpirit: 61 (augmented)\n--------\nItem Level: 80\n--------\nGrants Skill: Level 18 Purity of Lightning\n--------\n\
+{ Unique Modifier }\n39% reduced Spirit\n{ Unique Modifier }\nGain 29% of Damage as Extra Lightning Damage\n\
+{ Unique Modifier }\nAllies in your Presence deal 1 to 50(56-70) added Attack Lightning Damage\n\
+{ Unique Modifier }\n60% of your Base Life Regeneration is granted to Allies in your Presence\n\
+{ Unique Modifier }\n+28(20-30) to Dexterity\n{ Unique Modifier }\n26% increased Light Radius\n\
+{ Unique Modifier }\nGrants effect of Guided Tempest Shrine\n--------\nCorrupted\n",
+    )
+    .unwrap();
+    let eye = parse(
+        &pack,
+        "Item Class: Sceptres\nRarity: Unique\nGuiding Palm of the Eye\nShrine Sceptre\n--------\nSpirit: 58 (augmented)\n--------\nItem Level: 82\n--------\nGrants Skill: Level 17 Purity of Ice\n--------\n\
+{ Unique Modifier }\n42% reduced Spirit\n{ Unique Modifier }\nGain 28% of Damage as Extra Cold Damage\n\
+{ Unique Modifier }\nAllies in your Presence deal 15(15-23) to 26(28-35) added Attack Cold Damage\n\
+{ Unique Modifier }\n61% of your Base Life Regeneration is granted to Allies in your Presence\n\
+{ Unique Modifier }\n+29(20-30) to Intelligence\n{ Unique Modifier }\n29% increased Light Radius\n\
+{ Unique Modifier }\nGrants effect of Guided Freezing Shrine\n--------\nCorrupted\n",
+    )
+    .unwrap();
+
+    let mut mem = ChoiceMemory::default();
+    let t0 = std::time::Instant::now();
+    let mut p_mind = plan(&pack, &mind, 0.1, None);
+    let b_mind = Baseline::of(&p_mind);
+
+    // По умолчанию для уник-скипетра: Дух выключен, уменьшение духа включено, режим Exact.
+    let spirit_row = |p: &Plan| p.rows.iter().position(|r| r.target == Target::Num("equipment_filters", "spirit")).unwrap();
+    let red_row = |p: &Plan| p.rows.iter().position(|r| matches!(&r.target, Target::Stat(ids) if ids[0] == "explicit.stat_3984865854")).unwrap();
+    let ilvl_row = |p: &Plan| p.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(!p_mind.rows[spirit_row(&p_mind)].on);
+    assert!(p_mind.rows[red_row(&p_mind)].on);
+    assert_eq!(p_mind.preset, Preset::Exact);
+
+    // Пользователь включает Дух, выключает уменьшение духа и ставит Быструю цену.
+    let sr = spirit_row(&p_mind);
+    let rr = red_row(&p_mind);
+    p_mind.rows[sr].on = true;
+    p_mind.rows[rr].on = false;
+    p_mind.range(Preset::Quick);
+
+    let snap = mem.sync("Dawn", &mind, &b_mind, &p_mind, None, t0).unwrap();
+    assert_eq!(snap.scope, MemScope::Base);
+    assert!(snap.can_cycle);
+    assert!(!snap.pinned);
+    assert_eq!(snap.mins_left, 15);
+    assert!(snap.applied);
+
+    // Открываем другой вид Длани на той же базе Shrine Sceptre: дельта переносится, числа свежие, моды Eye целы.
+    let mut p_eye = plan(&pack, &eye, 0.1, None);
+    let b_eye = Baseline::of(&p_eye);
+    let snap2 = mem.apply("Dawn", &eye, &b_eye, &mut p_eye, t0 + std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(snap2.scope, MemScope::Base);
+    assert!(snap2.applied);
+    assert!(p_eye.chosen);
+    assert_eq!(p_eye.preset, Preset::Quick);
+    assert!(p_eye.rows[spirit_row(&p_eye)].on);
+    assert_eq!(p_eye.rows[spirit_row(&p_eye)].min, Some(55.0)); // 58 * 0.95 = 55.1 -> 55
+    assert!(!p_eye.rows[red_row(&p_eye)].on);
+    // Собственные моды Eye (холод / интеллект) остались включены.
+    assert!(p_eye.rows.iter().any(|r| r.on && r.text.contains("Intelligence")));
+    assert!(p_eye.rows.iter().any(|r| r.on && r.text.contains("Extra Cold")));
+
+    // Обновление на лету: на Eye дополнительно включаем ilvl -> правило обновляется.
+    let ir = ilvl_row(&p_eye);
+    p_eye.rows[ir].on = true;
+    let snap3 = mem.sync("Dawn", &eye, &b_eye, &p_eye, Some(snap2.scope), t0 + std::time::Duration::from_secs(70)).unwrap();
+    assert_eq!(snap3.scope, MemScope::Base);
+
+    // Снова открываем Mind — теперь и ilvl=80 включился!
+    let mut p_mind2 = plan(&pack, &mind, 0.1, None);
+    let b_mind2 = Baseline::of(&p_mind2);
+    let snap4 = mem.apply("Dawn", &mind, &b_mind2, &mut p_mind2, t0 + std::time::Duration::from_secs(120)).unwrap();
+    assert!(snap4.applied);
+    assert!(p_mind2.rows[ilvl_row(&p_mind2)].on);
+    assert_eq!(p_mind2.rows[ilvl_row(&p_mind2)].min, Some(80.0));
+
+    // Сужаем область: Base -> Class -> Unique (теперь правило только на Mind, Eye не подхватывает).
+    let s_cls = mem.cycle_scope("Dawn", &mind, MemScope::Base, true, t0 + std::time::Duration::from_secs(130)).unwrap();
+    assert_eq!(s_cls.scope, MemScope::Class);
+    let s_uni = mem.cycle_scope("Dawn", &mind, MemScope::Class, true, t0 + std::time::Duration::from_secs(131)).unwrap();
+    assert_eq!(s_uni.scope, MemScope::Unique);
+    let mut p_eye2 = plan(&pack, &eye, 0.1, None);
+    let b_eye2 = Baseline::of(&p_eye2);
+    assert!(mem.apply("Dawn", &eye, &b_eye2, &mut p_eye2, t0 + std::time::Duration::from_secs(132)).is_none());
+
+    // Изоляция по лиге.
+    let mut p_mind3 = plan(&pack, &mind, 0.1, None);
+    let b_mind3 = Baseline::of(&p_mind3);
+    assert!(mem.apply("Standard", &mind, &b_mind3, &mut p_mind3, t0 + std::time::Duration::from_secs(135)).is_none());
+
+    // Закрепление переживает MEM_TTL; снятие булавки + истечение MEM_TTL сбрасывает правило.
+    let pinned = mem.toggle_pin("Dawn", &mind, MemScope::Unique, true, t0 + std::time::Duration::from_secs(140)).unwrap();
+    assert!(pinned.pinned);
+    let far = t0 + MEM_TTL + std::time::Duration::from_secs(600);
+    assert!(mem.apply("Dawn", &mind, &b_mind3, &mut p_mind3, far).is_some());
+    let unpinned = mem.toggle_pin("Dawn", &mind, MemScope::Unique, true, far).unwrap();
+    assert!(!unpinned.pinned);
+    let expired = far + MEM_TTL + std::time::Duration::from_secs(1);
+    let mut p_mind4 = plan(&pack, &mind, 0.1, None);
+    let b_mind4 = Baseline::of(&p_mind4);
+    assert!(mem.apply("Dawn", &mind, &b_mind4, &mut p_mind4, expired).is_none());
+}
+
+#[test]
+fn choice_memory_tablets_and_waystones_share_class_scope_and_keep_ilvl() {
+    use crate::eval::{Baseline, ChoiceMemory, MemScope};
+    let pack = Pack::load();
+
+    // Плитки (TowerAugment): разные базы и редкости (Magic -> Rare) делят одну группу Class.
+    let breach = parse(
+        &pack,
+        "Item Class: Tablet\nRarity: Magic\nBreach Precursor Tablet\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"X\" (Tier: 1) }\n5% increased Quantity of Items found in your Maps\n",
+    )
+    .unwrap();
+    let ritual = parse(
+        &pack,
+        "Item Class: Tablet\nRarity: Rare\nDoom Tablet\nRitual Precursor Tablet\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"X\" (Tier: 1) }\n6% increased Quantity of Items found in your Maps\n",
+    )
+    .unwrap();
+
+    let mut mem = ChoiceMemory::default();
+    let now = std::time::Instant::now();
+    let mut p1 = plan(&pack, &breach, 0.1, None);
+    let b1 = Baseline::of(&p1);
+    let ilvl1 = p1.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(!p1.rows[ilvl1].on);
+    p1.rows[ilvl1].on = true;
+
+    let snap1 = mem.sync("Dawn", &breach, &b1, &p1, None, now).unwrap();
+    assert_eq!(snap1.scope, MemScope::Class);
+
+    let mut p2 = plan(&pack, &ritual, 0.1, None);
+    let b2 = Baseline::of(&p2);
+    let snap2 = mem.apply("Dawn", &ritual, &b2, &mut p2, now + std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(snap2.scope, MemScope::Class);
+    assert!(snap2.applied);
+    let ilvl2 = p2.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(p2.rows[ilvl2].on);
+    assert_eq!(p2.rows[ilvl2].min, Some(82.0));
+
+    // Сброс удаляет правило.
+    assert!(mem.reset("Dawn", &ritual, MemScope::Class));
+    let mut p3 = plan(&pack, &ritual, 0.1, None);
+    let b3 = Baseline::of(&p3);
+    assert!(mem.apply("Dawn", &ritual, &b3, &mut p3, now + std::time::Duration::from_secs(20)).is_none());
+
+    // Путевые камни (Map): разные тиры (T15 -> T14) тоже идут одной группой Class.
+    let t15 = parse(
+        &pack,
+        "Item Class: Waystones\nRarity: Rare\nUnholy Expedition\nWaystone (Tier 15)\n--------\nMonster Level: 79\nItem Rarity: +29% (augmented)\nPack Size: +7% (augmented)\nWaystone Drop Chance: +110% (augmented)\n--------\nItem Level: 82\n",
+    )
+    .unwrap();
+    let t14 = parse(
+        &pack,
+        "Item Class: Waystones\nRarity: Rare\nGrim Path\nWaystone (Tier 14)\n--------\nMonster Level: 78\nItem Rarity: +24% (augmented)\nPack Size: +5% (augmented)\nWaystone Drop Chance: +90% (augmented)\n--------\nItem Level: 81\n",
+    )
+    .unwrap();
+    let mut pm1 = plan(&pack, &t15, 0.1, None);
+    let bm1 = Baseline::of(&pm1);
+    let bonus1 = pm1.rows.iter().position(|r| r.target == Target::Num("map_filters", "map_bonus")).unwrap();
+    pm1.rows[bonus1].on = false;
+    pm1.range(Preset::Quick);
+    let ms1 = mem.sync("Dawn", &t15, &bm1, &pm1, None, now).unwrap();
+    assert_eq!(ms1.scope, MemScope::Class);
+
+    let mut pm2 = plan(&pack, &t14, 0.1, None);
+    let bm2 = Baseline::of(&pm2);
+    let ms2 = mem.apply("Dawn", &t14, &bm2, &mut pm2, now + std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(ms2.scope, MemScope::Class);
+    assert!(ms2.applied);
+    let bonus2 = pm2.rows.iter().position(|r| r.target == Target::Num("map_filters", "map_bonus")).unwrap();
+    assert!(!pm2.rows[bonus2].on);
+    assert_eq!(pm2.preset, Preset::Quick);
+}
+
+#[test]
+fn choice_memory_all_categories_synonyms_trials_gems_and_currency_guard() {
+    use crate::eval::{Baseline, ChoiceMemory, MemScope};
+    let pack = Pack::load();
+    let mut mem = ChoiceMemory::default();
+    let now = std::time::Instant::now();
+
+    // 1. Все категории с trade_category и синонимы имеют русское название в class_label.
+    for cat in [
+        "Amulet", "Belt", "Ring", "Body Armour", "Boots", "Gloves", "Helmet", "Quiver", "Shield", "TowerShield",
+        "Targe", "CrestShield", "Focus", "Buckler", "Bow", "Crossbow", "Claw", "Dagger", "One Hand Axe",
+        "One Hand Mace", "One Hand Sword", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Spear", "Flail",
+        "Sceptre", "Staff", "Warstaff", "Wand", "Talisman", "TrapTool", "Jewel", "Flask", "Charm", "UtilityFlask",
+        "TowerAugment", "Map", "Relic", "ExpeditionLogbook", "MiscMapItem", "Active Skill Gem", "MetaSkillGem",
+    ] {
+        let ru = crate::lot::class_label(ChoiceMemory::class_key(cat), true);
+        assert_ne!(ru, cat, "missing ru class_label for {cat}");
+    }
+
+    // 2. MiscMapItem (Djinn Barya -> Inscribed Ultimatum): единый класс, запоминает ilvl.
+    let barya = parse(&pack, "Item Class: Trial Coins\nRarity: Normal\nDjinn Barya\n--------\nItem Level: 79\n").unwrap();
+    let ult = parse(&pack, "Item Class: Inscribed Ultimatum\nRarity: Normal\nInscribed Ultimatum\n--------\nItem Level: 78\n").unwrap();
+    let mut pb = plan(&pack, &barya, 0.1, None);
+    let bb = Baseline::of(&pb);
+    let ib = pb.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(!pb.rows[ib].on);
+    pb.rows[ib].on = true;
+    let sb = mem.sync("Dawn", &barya, &bb, &pb, None, now).unwrap();
+    assert_eq!(sb.scope, MemScope::Class);
+
+    let mut pu = plan(&pack, &ult, 0.1, None);
+    let bu = Baseline::of(&pu);
+    let su = mem.apply("Dawn", &ult, &bu, &mut pu, now + std::time::Duration::from_secs(5)).unwrap();
+    assert!(su.applied);
+    let iu = pu.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(pu.rows[iu].on);
+    assert_eq!(pu.rows[iu].min, Some(78.0));
+
+    // 3. UtilityFlask (Cleansing Charm) <-> Charm (Amethyst Charm) делят класс Charm.
+    let c1 = parse(&pack, "Item Class: Charms\nRarity: Magic\nCleansing Charm\n--------\nItem Level: 75\n").unwrap();
+    let c2 = parse(&pack, "Item Class: Charms\nRarity: Magic\nAmethyst Charm\n--------\nItem Level: 80\n").unwrap();
+    let mut pc1 = plan(&pack, &c1, 0.1, None);
+    let bc1 = Baseline::of(&pc1);
+    let ic1 = pc1.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    pc1.rows[ic1].on = true;
+    assert_eq!(mem.sync("Dawn", &c1, &bc1, &pc1, None, now).unwrap().scope, MemScope::Class);
+    let mut pc2 = plan(&pack, &c2, 0.1, None);
+    let bc2 = Baseline::of(&pc2);
+    assert!(mem.apply("Dawn", &c2, &bc2, &mut pc2, now).unwrap().applied);
+    let ic2 = pc2.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(pc2.rows[ic2].on);
+
+    // 4. TowerShield <-> Shield объединены при области Class.
+    assert_eq!(ChoiceMemory::class_key("TowerShield"), ChoiceMemory::class_key("Shield"));
+    assert_eq!(ChoiceMemory::class_key("Active Skill Gem"), ChoiceMemory::class_key("MetaSkillGem"));
+
+    // 5. Валюта без фильтров (Divine Orb) не создаёт память.
+    let div = parse(&pack, "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20\n").unwrap();
+    let p_div = plan(&pack, &div, 0.1, None);
+    let b_div = Baseline::of(&p_div);
+    assert!(mem.sync("Dawn", &div, &b_div, &p_div, None, now).is_none());
 }

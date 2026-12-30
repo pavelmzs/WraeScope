@@ -91,7 +91,7 @@ pub enum Reply {
     Copied { seq: u32, text: Result<String, String>, book: bool, at: POINT, from_game: bool },
     Update(super::upgrade::News),
     /// Результат локальной проверки лимитов `trade2` для помощника.
-    HelperReady { gen: u64, learned: bool, ready: bool },
+    HelperReady { gen: u64, learned: bool, ready: bool, ip_usage: Option<(usize, usize)> },
     /// Ответ сайта на `POST /api/uniques/task`: `Ok(Some(task))`, `Ok(None)` + `retry_after` (204), либо `Err`.
     HelperTask { gen: u64, res: Result<Option<TaskSpec>, String>, retry_after: u64 },
     /// Завершение одного шага `trade2` помощника (`Ok(StepReport)`, `Err(None)` = прерван игроком, `Err(Some(HelperErr))`).
@@ -682,8 +682,9 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
             for (gen, steps_left) in probes.drain(..) {
                 let now = Instant::now();
                 let learned = desk.client.helper_learned();
+                let ip_usage = desk.client.helper_long_usage(now);
                 let ready = !desk.held() && names.is_empty() && work.is_none() && desk.client.helper_ready_find(steps_left, now);
-                post(target, Reply::HelperReady { gen, learned, ready });
+                post(target, Reply::HelperReady { gen, learned, ready, ip_usage });
             }
             // Короткую паузу быстрого окна (5 за 10 с) пережидаем без блокировки очереди:
             // если игрок перешёл к следующей карте/предмету, прошлую сразу отменяем и не тратим запрос.

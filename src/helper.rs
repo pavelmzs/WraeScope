@@ -158,9 +158,21 @@ impl HelperState {
         }
     }
 
+    /// Адаптивная 6-часовая квота помощника: ~12% от реального длинного лимита GGG (`300 -> 36`, `600 -> 72`).
+    pub fn effective_cap_6h(ip_max_6h: Option<usize>) -> usize {
+        match ip_max_6h {
+            Some(m) if m > 0 => (m * 12 / 100).clamp(12, SELF_CAP_6H),
+            _ => SELF_CAP_6H,
+        }
+    }
+
     pub fn can_spend(&mut self, steps: usize, now: u64) -> bool {
+        self.can_spend_cap(steps, SELF_CAP_6H, now)
+    }
+
+    pub fn can_spend_cap(&mut self, steps: usize, cap: usize, now: u64) -> bool {
         self.prune(now);
-        now >= self.backoff_until_unix && self.helper_hits_unix.len() + steps.max(1) <= SELF_CAP_6H
+        now >= self.backoff_until_unix && self.helper_hits_unix.len() + steps.max(1) <= cap.min(SELF_CAP_6H)
     }
 
     pub fn hits_in_6h(&self, now: u64) -> usize {
