@@ -2160,7 +2160,10 @@ impl App {
                     }
                 }
             }
-            Reply::Named(league, name, r) => self.named(league, name, r),
+            Reply::Named(league, name, r) => {
+                self.named(league, name, r);
+                self.helper_sync_learned();
+            }
             Reply::Waiting(gen, wait) => {
                 if gen != self.panel.gen || !self.visible || !matches!(self.panel.state, State::Busy) {
                     return;
@@ -2191,6 +2194,7 @@ impl App {
                 }
             }
             Reply::Search(gen, r) => {
+                self.helper_sync_learned();
                 if gen != self.panel.gen || !self.visible {
                     log(&format!("ответ {gen} уже не нужен"));
                     return;
@@ -2577,10 +2581,17 @@ impl App {
         }
     }
 
+    fn helper_sync_learned(&self) {
+        if !self.helper_learned {
+            let _ = self.net.trade.send(TradeJob::HelpProbe { gen: 0, steps_left: 2 });
+        }
+    }
+
     fn helper_toggle(&mut self) {
         self.helper_state.enabled = !self.helper_state.enabled;
         if self.helper_state.enabled {
             self.helper_next_at = Instant::now();
+            self.helper_sync_learned();
             self.helper_arm(2_000);
             log("помощник базы: включён");
         } else {
@@ -2724,7 +2735,7 @@ impl App {
     fn on_helper_ready(&mut self, gen: u64, learned: bool, ready: bool) {
         self.helper_learned = learned;
         self.sync_tray_menu();
-        if gen != self.helper_gen || !matches!(self.helper_phase, HelpPhase::Probing) {
+        if gen == 0 || gen != self.helper_gen || !matches!(self.helper_phase, HelpPhase::Probing) {
             return;
         }
         if !ready || !self.helper_eligible(net::now(), Instant::now(), 2) {
