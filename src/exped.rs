@@ -206,12 +206,20 @@ impl Session {
 pub struct CrownSummary {
     /// `(code_hash, count)`, отсортировано: сначала дубли (`>= 2`), затем по убыванию и хэшу.
     pub known: Vec<(u64, u32)>,
+    /// Число слотов для проверки распознавания, включая повторы и пустые места.
     pub total_crowns: u32,
     pub dup_types: u32,
     /// Отдельный нейтральный счётчик нераспознанных корон (`? · N шт.`).
     pub unknown_crowns: u32,
     /// Короны на пустых слотах ещё не настроенного ремнанта.
     pub empty_crowns: u32,
+}
+
+impl CrownSummary {
+    /// В панели каждая распознанная руна с короной учитывается один раз.
+    pub fn unique_crowns(&self) -> usize {
+        self.known.len()
+    }
 }
 
 /// Готовый снимок состояния для отрисовки в `win/exped_ui.rs`.
@@ -243,6 +251,8 @@ pub enum ResolvedMine {
 pub struct ExpedState {
     pub mode: ExpedMode,
     current_zone: Option<ZoneKey>,
+    /// В HiddenByZone ждём следующую книгу, даже если предыдущая была пустой.
+    resume_logbook: bool,
     active: Option<Session>,
     /// LRU-кэш последних 5 сессий (по убыванию свежести в конце).
     lru: Vec<Session>,
@@ -261,6 +271,7 @@ impl ExpedState {
         Self {
             mode: ExpedMode::Idle,
             current_zone: None,
+            resume_logbook: false,
             active: None,
             lru: Vec::new(),
             clear_pending_flag: false,
@@ -418,6 +429,7 @@ impl ExpedState {
 
     /// Переключает режим по `Alt+X` / `✕` / меню трея.
     pub fn toggle(&mut self, now_sec: u64) {
+        self.resume_logbook = false;
         match self.mode {
             ExpedMode::Idle => match self.current_zone.clone() {
                 None => self.set_mode(ExpedMode::ReadOnlyPreview),
@@ -449,6 +461,7 @@ impl ExpedState {
             ZoneEvent::Disconnected => {
                 self.current_zone = None;
                 if matches!(self.mode, ExpedMode::Armed | ExpedMode::Placing | ExpedMode::Detonated) {
+                    self.resume_logbook = self.active.as_ref().is_some_and(|s| s.key.is_logbook());
                     self.save_active_to_lru(now_sec);
                     self.set_mode(ExpedMode::HiddenByZone);
                 }
@@ -466,9 +479,10 @@ impl ExpedState {
                         if same_active {
                             return;
                         }
+                        self.resume_logbook = self.active.as_ref().is_some_and(|s| s.key.is_logbook());
                         self.save_active_to_lru(now_sec);
                         self.clear_pending_flag = true;
-                        if key.is_hideout() {
+                        if key.is_hideout() || (self.resume_logbook && !key.is_logbook()) {
                             self.set_mode(ExpedMode::HiddenByZone);
                         } else if let Some(s) = self.take_from_lru(&key, now_sec) {
                             let next = if s.was_detonated { ExpedMode::Detonated } else { ExpedMode::Armed };
@@ -481,15 +495,17 @@ impl ExpedState {
                         }
                     }
                     ExpedMode::HiddenByZone => {
-                        if key.is_hideout() {
+                        if key.is_hideout() || (self.resume_logbook && !key.is_logbook()) {
                             return;
                         }
                         if let Some(s) = self.take_from_lru(&key, now_sec) {
                             let next = if s.was_detonated { ExpedMode::Detonated } else { ExpedMode::Armed };
                             self.active = Some(s);
                             self.set_mode(next);
+                        } else if self.resume_logbook && key.is_logbook() {
+                            self.active = Some(Session::new(key, now_sec));
+                            self.set_mode(ExpedMode::Armed);
                         }
-                        // Если зашли на чужую/другую карту — остаёмся в `HiddenByZone` (защита карты друга!).
                     }
                     ExpedMode::ReadOnlyPreview => {
                         if !key.is_hideout() {
@@ -1040,6 +1056,8 @@ mod tests {
         // 3-я мина: другой камень с той же короной -> сразу дубль (теперь 3 шт.)
         st.on_click_resolved(12, vec![ResolvedMine::Stones(vec![s_other_with_same_crown])], false, 14);
         assert_eq!(st.view().crowns.total_crowns, 3);
+        assert_eq!(st.view().crowns.known, vec![(10, 3)]);
+        assert_eq!(st.view().crowns.unique_crowns(), 1);
 
         // Две разные мины с Unknown слотом НИКОГДА не авто-склеиваются в серый дубль
         let u1 = stone(&[(SlotKind::Unknown, true), (SlotKind::Known(50), false)], false);
@@ -1048,6 +1066,7 @@ mod tests {
         st.on_click_resolved(10, vec![ResolvedMine::Stones(vec![u2])], false, 16);
         let v = st.view();
         assert_eq!(v.crowns.unknown_crowns, 2);
+        assert_eq!(v.crowns.unique_crowns(), 1);
         assert_eq!(v.crowns.dup_types, 1); // Unknown не создаёт красный дубль
         match &v.mines[4].kind {
             MineKind::Normal(stones) => assert!(!stones[0].is_grey_dup()),
@@ -1085,14 +1104,36 @@ mod tests {
         st.on_zone_event(ZoneEvent::Entered(hideout.clone()), 110);
         assert_eq!(st.mode, ExpedMode::HiddenByZone);
 
-        // Заход на карту ДРУГА (та же тундра, но другой seed!) -> остаёмся скрыты, свой кэш НЕ стёрт!
+        // Та же локация с другим seed открывается с отдельной пустой коллекцией.
         st.on_zone_event(ZoneEvent::Entered(friend_map), 120);
-        assert_eq!(st.mode, ExpedMode::HiddenByZone);
+        assert_eq!(st.mode, ExpedMode::Armed);
+        assert_eq!(st.mine_count(), 0);
 
         // Возврат в СВОЮ карту -> авто-восстановление в Detonated со всеми минами!
         st.on_zone_event(ZoneEvent::Entered(my_map), 130);
         assert_eq!(st.mode, ExpedMode::Detonated);
         assert_eq!(st.mine_count(), 1);
+    }
+
+    #[test]
+    fn next_logbook_reopens_only_after_leaving_with_panel_open() {
+        let mut st = ExpedState::new();
+        st.on_zone_event(ZoneEvent::Entered(z("ExpeditionLogBook_Tundra", 1)), 1);
+        assert_eq!(st.mode, ExpedMode::Idle);
+        st.toggle(2);
+        st.on_zone_event(ZoneEvent::Entered(z("HideoutBird", 2)), 3);
+        st.on_zone_event(ZoneEvent::Entered(z("MapWharf", 3)), 4);
+        assert_eq!(st.mode, ExpedMode::HiddenByZone);
+        st.on_zone_event(ZoneEvent::Entered(z("ExpeditionLogBook_Prairie", 4)), 5);
+        assert_eq!(st.mode, ExpedMode::Armed);
+        assert_eq!(st.mine_count(), 0);
+        st.on_zone_event(ZoneEvent::Disconnected, 6);
+        st.on_zone_event(ZoneEvent::Entered(z("ExpeditionLogBook_Wastes", 5)), 7);
+        assert_eq!(st.mode, ExpedMode::Armed);
+        st.toggle(8);
+        st.on_zone_event(ZoneEvent::Entered(z("HideoutBird", 2)), 9);
+        st.on_zone_event(ZoneEvent::Entered(z("ExpeditionLogBook_Tundra", 6)), 10);
+        assert_eq!(st.mode, ExpedMode::Idle);
     }
 
     #[test]

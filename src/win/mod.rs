@@ -2465,6 +2465,7 @@ impl App {
         self.sync_exped_game_rect();
         self.sync_exped_rects();
         if let Some(w) = &self.exped_worker {
+            let action = self.exped_ui.scan_action(action);
             self.exped_ui.scan_count += 1;
             let key = if middle { "СКМ" } else { &self.exped_ui.scan_label };
             log(&format!("Экспедиция · снимок #{} · {key}", self.exped_ui.scan_count));

@@ -127,6 +127,7 @@ enum BtnId {
     Undo,
     Reset,
     Monitor,
+    Rows,
     Collapse,
     Close,
     Add,
@@ -137,6 +138,7 @@ enum BtnId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HoverRune {
+    Tool(BtnId),
     Known(u64, bool /*powered*/),
     Unknown(bool /*has_crown*/),
     Empty(bool /*has_crown*/),
@@ -148,9 +150,9 @@ struct Strip {
 }
 
 impl Strip {
-    const START: f32 = 182.0;
-    const ACTIONS: f32 = 98.0;
-    const BADGE: f32 = 19.0;
+    const START: f32 = 140.0;
+    const ACTIONS: f32 = 6.0 + 7.0 * (28.0 + GAP);
+    const BADGE: f32 = 6.0;
 
     fn new(tiles: usize, duplicates: usize, limit: f32) -> Self {
         let fixed = Self::START + Self::ACTIONS;
@@ -158,6 +160,54 @@ impl Strip {
         let width = (fixed + content.max(90.0)).min(limit);
         let scale = ((width - fixed) / content.max(1.0)).clamp(0.0, 1.0);
         Self { width, scale }
+    }
+}
+
+fn draw_icon(c: &Canvas, id: BtnId, r: Rect, color: Color) {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let line = |a: f32, b: f32, d: f32, e: f32| c.line((x+a, y+b), (x+d, y+e), 1.6, color);
+    match id {
+        BtnId::Add => {
+            line(-6., 0., 6., 0.);
+            line(0., -6., 0., 6.);
+        }
+        BtnId::Rows => for dy in [-5., 0., 5.] {
+            line(-7., dy, -6., dy);
+            line(-3., dy, 7., dy);
+        },
+        BtnId::Undo => {
+            line(-7., -2., -2., -7.);
+            line(-7., -2., -2., 3.);
+            line(-7., -2., 4., -2.);
+            line(4., -2., 7., 1.);
+            line(7., 1., 7., 4.);
+            line(7., 4., 4., 7.);
+            line(4., 7., 0., 7.);
+        }
+        BtnId::Reset => {
+            line(-7., -5., 7., -5.);
+            line(-2., -7., 2., -7.);
+            line(-5., -3., -4., 7.);
+            line(5., -3., 4., 7.);
+            line(-4., 7., 4., 7.);
+            line(0., -2., 0., 4.);
+        }
+        BtnId::Monitor => {
+            c.stroke(Rect::new(x-8., y-6., 16., 11.), 2., 1.5, color);
+            line(0., 5., 0., 7.);
+            line(-4., 8., 4., 8.);
+        }
+        BtnId::Collapse => for sign in [-1., 1.] {
+            let a = sign * 7.;
+            line(a, a, a, sign * 1.);
+            line(a, a, sign * 1., a);
+            line(a, a, sign * 2., sign * 2.);
+        },
+        BtnId::Close => {
+            line(-5., -5., 5., 5.);
+            line(-5., 5., 5., -5.);
+        }
+        _ => {}
     }
 }
 
@@ -195,6 +245,8 @@ pub struct ExpedOverlay {
     display: DisplayCfg,
     dpi: f32,
     collapsed: bool,
+    quick_rows: bool,
+    force_new: bool,
     scroll: f32,
     max_scroll: f32,
     scroll_to_bottom: bool,
@@ -231,6 +283,8 @@ impl ExpedOverlay {
             display,
             dpi: 96.0,
             collapsed,
+            quick_rows: false,
+            force_new: false,
             scroll: 0.0,
             max_scroll: 0.0,
             scroll_to_bottom: false,
@@ -256,6 +310,15 @@ impl ExpedOverlay {
 
     pub fn editable(&self) -> bool {
         self.visible && self.view.as_ref().is_some_and(|v| v.mode == ExpedMode::Armed)
+    }
+
+    pub fn scan_action(&mut self, action: crate::exped::collection::Action) -> crate::exped::collection::Action {
+        use crate::exped::collection::Action;
+        if std::mem::take(&mut self.force_new) && action == Action::Scan {
+            Action::ForceNew
+        } else {
+            action
+        }
     }
 
     pub fn hide_for_capture(&self) {
@@ -384,6 +447,10 @@ impl ExpedOverlay {
         self.last_list_sig = new_sig;
 
         let should_show = view.mode.is_visible();
+        if view.mode != ExpedMode::Armed || view.manual.choosing || view.area_id.as_deref() != self.view.as_ref().and_then(|v| v.area_id.as_deref()) {
+            self.force_new = false;
+        }
+        if !should_show || view.mines.is_empty() { self.quick_rows = false; }
         self.view = Some(view);
         if should_show {
             if !self.ensure_windows() {
@@ -524,8 +591,7 @@ impl ExpedOverlay {
         let crown_tiles = view.crowns.known.len()
             + usize::from(view.crowns.unknown_crowns > 0)
             + usize::from(view.crowns.empty_crowns > 0);
-        // Keep every crowned rune in one row. Reserve separate space for duplicate
-        // counts so that even the bottom-right corner of a sprite stays visible.
+        // Кратность вынесена к нижнему углу, между соседними значками.
         let extras = view.crowns.known.iter().filter(|(_, n)| *n > 1).count();
         let strip = Strip::new(crown_tiles, extras, (self.layout.area.2 as f32 / k).floor());
         let w = if mini { strip.width } else { PANEL_W };
@@ -559,8 +625,9 @@ impl ExpedOverlay {
                 }
             }
         }
+        let crown_h = if mini { 0.0 } else { crown_h };
         let available = self.layout.area.3 as f32 / k - HEADER_H - crown_h - 40.0;
-        let limit = if self.layout.external { available } else { MAX_STONES_H };
+        let limit = if mini { 176.0 } else if self.layout.external { available } else { MAX_STONES_H };
         let list_h = stone_rows_h.min(limit).min(available).max(28.0);
         self.max_scroll = (stone_rows_h - list_h).max(0.0);
         if self.scroll_to_bottom {
@@ -570,7 +637,7 @@ impl ExpedOverlay {
             self.scroll = self.scroll.clamp(0.0, self.max_scroll);
         }
 
-        let total_h = if self.collapsed {
+        let total_h = if mini && !self.quick_rows {
             HEADER_H
         } else {
             HEADER_H + crown_h + 38.0 + list_h
@@ -600,12 +667,21 @@ impl ExpedOverlay {
             let hot = enabled && self.hover_btn == Some(id);
             c.fill(r, 5.0, if hot { Color(0x383F4E, 1.0) } else { Color(0x232934, 1.0) });
             c.stroke(r, 5.0, 1.0, if hot { accent } else { LINE });
-            c.text(label, F_BODY, r, Align::Center, false, if enabled { accent } else { FAINT });
+            if mini {
+                draw_icon(&c, id, r, if enabled { accent } else { FAINT });
+            } else {
+                c.text(label, F_BODY, r, Align::Center, false, if enabled { accent } else { FAINT });
+            }
             self.hits_btn.push(HitBtn { rect: r, id, enabled });
         };
         button(BtnId::Close, 28.0, "×", true, if self.hover_btn == Some(BtnId::Close) { DUP_RED } else { TEXT });
         if mini {
-            button(BtnId::Collapse, 54.0, if ru { "Список" } else { "List" }, true, RUNE_TEAL);
+            button(BtnId::Collapse, 28.0, "", true, RUNE_TEAL);
+            button(BtnId::Monitor, 28.0, "", self.layout.multiple, TEXT);
+            button(BtnId::Reset, 28.0, "", armed && view.mine_count > 0 && !choosing, DUP_RED);
+            button(BtnId::Undo, 28.0, "", armed && (view.manual.undo || choosing), TEXT);
+            button(BtnId::Rows, 28.0, "", !view.mines.is_empty(), if choosing || self.quick_rows { GOLD } else { RUNE_TEAL });
+            button(BtnId::Add, 28.0, "", armed, if choosing || self.force_new { GOLD } else { RUNE_TEAL });
         } else {
             button(BtnId::Collapse, 48.0, if ru { "Мини" } else { "Mini" }, true, RUNE_TEAL);
             if self.layout.multiple {
@@ -621,25 +697,27 @@ impl ExpedOverlay {
                 Rect::new(18.0, 0.0, edge - 19.0, HEADER_H), Align::Left, false, GOLD);
         }
 
-        let notice = if choosing {
-            Some(if ru { "Заменить → Список" } else { "Replace → List" })
+        let notice = if self.force_new {
+            Some(if ru { "+ Новый · снимок" } else { "+ New · scan" })
+        } else if choosing {
+            Some(if ru { "Выбор · + или ≡" } else { "Choose · + or ≡" })
         } else if view.desync_warn {
             Some(if ru { "Ошибка снимка" } else { "Capture failed" })
         } else if !armed {
             Some(if ru { "Только просмотр" } else { "Preview only" })
         } else { None };
         let labels = if mini {
-            if ru { ["Рел.", "Кор.", "Дуб."] } else { ["Rem.", "Cr.", "Dup."] }
+            if ru { ["Р", "К", "Д"] } else { ["R", "C", "D"] }
         } else if ru { ["Реликты", "Короны", "Дубли"] } else { ["Remnants", "Crowns", "Duplicates"] };
-        let counts = [view.mine_count, view.crowns.total_crowns as usize, view.crowns.dup_types as usize];
+        let counts = [view.mine_count, view.crowns.unique_crowns(), view.crowns.dup_types as usize];
         let colors = [TEXT, GOLD, if counts[2] > 0 { DUP_RED } else { DIM }];
-        let (start, step, top, height) = if mini { (14.0, 55.0, 0.0, HEADER_H) } else { (12.0, 148.0, HEADER_H, 26.0) };
+        let (start, step, top, height) = if mini { (14.0, 42.0, 0.0, HEADER_H) } else { (12.0, 148.0, HEADER_H, 26.0) };
         if let Some(msg) = notice.filter(|_| mini) {
-            c.text(msg, F_BODY, Rect::new(14.0, 0.0, 162.0, HEADER_H), Align::Center, false, WARN_AMBER);
+            c.text(msg, F_BODY, Rect::new(14.0, 0.0, 122.0, HEADER_H), Align::Center, false, WARN_AMBER);
         } else {
             for i in 0..3 {
                 let x = start + step * i as f32;
-                let label_w = if mini { 26.0 } else { 77.0 };
+                let label_w = if mini { 13.0 } else { 77.0 };
                 c.text(labels[i], if mini { F_SMALL } else { F_BODY },
                     Rect::new(x, top, label_w, height), Align::Left, false, DIM);
                 c.text(&counts[i].to_string(), F_TITLE,
@@ -679,14 +757,12 @@ impl ExpedOverlay {
                     }
                     c.fill(Rect::new(x + size / 2.0 - 5.0 * scale, y - 2.0 * scale, 10.0 * scale, 3.0 * scale), 1.5, border);
                     if n > 1 {
-                        let badge = if mini {
-                            next += Strip::BADGE * scale;
-                            Rect::new(x + size + scale, (HEADER_H - 14.0 * scale) / 2.0, 19.0 * scale, 14.0 * scale)
-                        } else {
-                            Rect::new(x + size - 17.0, y + size - 10.0, 19.0, 13.0)
-                        };
-                        c.fill(badge, 3.0, DUP_RED);
-                        c.text(&format!("×{n}"), Font { size: F_BADGE.size * scale, ..F_BADGE }, badge, Align::Center, false, TEXT);
+                        if mini { next += Strip::BADGE * scale; }
+                        let bw = if n < 10 { 12.0 } else { 17.0 } * scale;
+                        let badge = Rect::new(x + size - bw + (if mini { 8.0 } else { 3.0 }) * scale,
+                            y + size - 8.0 * scale, bw, 12.0 * scale);
+                        c.fill(badge, 4.0 * scale, DUP_RED);
+                        c.text(&n.to_string(), Font { size: 9.5 * scale, ..F_BADGE }, badge, Align::Center, false, Color(0xffffff, 1.0));
                     }
                     HoverRune::Known(hash, false)
                 } else {
@@ -703,7 +779,7 @@ impl ExpedOverlay {
             }
         }
 
-        if !mini {
+        if !mini || self.quick_rows {
             // ------------------- Блок 2: выбранные камни -------------------
             let b2_top = HEADER_H + crown_h;
             c.fill(Rect::new(10.0, b2_top, w - 20.0, 1.0), 0.0, LINE);
@@ -952,6 +1028,24 @@ impl ExpedOverlay {
         };
 
         let (title, badge, blocks): (String, Option<String>, Vec<(String, String, Color)>) = match hv {
+            HoverRune::Tool(id) => {
+                let choosing = self.view.as_ref().is_some_and(|v| v.manual.choosing);
+                let (r, e) = match id {
+                    BtnId::Add if choosing => ("Добавить снимок как новый реликт", "Add the scan as a new remnant"),
+                    BtnId::Add if self.force_new => ("Отменить добавление отдельной записи", "Cancel new remnant mode"),
+                    BtnId::Add => ("Следующий ручной снимок — новый реликт", "Next manual scan adds a new remnant"),
+                    BtnId::Rows => ("Реликты · замена, учёт и удаление", "Remnants · replace, toggle or remove"),
+                    BtnId::Undo if choosing => ("Отменить выбор", "Cancel choice"),
+                    BtnId::Undo => ("Отменить последнее изменение", "Undo last change"),
+                    BtnId::Reset => ("Очистить коллекцию этой карты", "Clear this map’s collection"),
+                    BtnId::Monitor if !self.layout.multiple => ("Нет второго монитора", "No other display connected"),
+                    BtnId::Monitor => ("Перенести на следующий монитор", "Move to next display"),
+                    BtnId::Collapse => ("Развернуть коллекцию", "Expand collection"),
+                    BtnId::Close => ("Закрыть коллекцию", "Close collection"),
+                    _ => return,
+                };
+                ((if ru { r } else { e }).into(), None, vec![])
+            }
             HoverRune::Known(h, powered) => {
                 if let Some(def) = self.db.get_by_hash(h) {
                     let mut b = vec![
@@ -1079,13 +1173,20 @@ impl ExpedOverlay {
             return;
         }
         let new_btn = self.button_at(lx, ly);
-        let new_rune = self.hits_rune.iter().find(|h| h.rect.has(lx, ly) && (h.from_summary || self.list_rect.has(lx, ly))).map(|h| {
+        let mut new_rune = self.hits_rune.iter().find(|h| h.rect.has(lx, ly) && (h.from_summary || self.list_rect.has(lx, ly))).map(|h| {
             let mut cur = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut cur);
             }
             (h.rune, h.has_crown, h.from_summary, cur)
         });
+        if self.collapsed && ly < HEADER_H {
+            if let Some(hit) = self.hits_btn.iter().find(|h| h.rect.has(lx, ly)) {
+                let mut cur = POINT::default();
+                unsafe { let _ = GetCursorPos(&mut cur); }
+                new_rune = Some((HoverRune::Tool(hit.id), false, false, cur));
+            }
+        }
         let btn_changed = new_btn != self.hover_btn;
         let rune_changed = new_rune.map(|(r, c, s, _)| (r, c, s)) != self.hover_rune.map(|(r, c, s, _)| (r, c, s));
         let prev_sum = self.hover_rune.is_some_and(|(_, _, s, _)| s);
@@ -1101,7 +1202,25 @@ impl ExpedOverlay {
 
     fn on_lbutton_down(&mut self, lx: f32, ly: f32) {
         if let Some(hit) = self.button_at(lx, ly) {
+            self.hover_rune = None;
+            self.hover_btn = None;
+            self.redraw_tip();
+            if hit != BtnId::Add { self.force_new = false; }
+            if self.quick_rows && !matches!(hit, BtnId::Rows | BtnId::Monitor) {
+                self.quick_rows = false;
+                self.redraw();
+                if let Some(cb) = &self.on_rects_changed { cb(); }
+            }
             match hit {
+                BtnId::Rows => {
+                    self.quick_rows = !self.quick_rows;
+                    self.redraw();
+                    if let Some(cb) = &self.on_rects_changed { cb(); }
+                }
+                BtnId::Add if !self.view.as_ref().is_some_and(|v| v.manual.choosing) => {
+                    self.force_new = !self.force_new;
+                    self.redraw();
+                }
                 BtnId::Add => (self.owner_send)(ExpedCmd::AddChoice),
                 BtnId::Undo => (self.owner_send)(ExpedCmd::ManualUndo),
                 BtnId::Reset => (self.owner_send)(ExpedCmd::ManualReset),
@@ -1114,20 +1233,18 @@ impl ExpedOverlay {
                     self.layout_changed();
                 }
                 BtnId::Close => (self.owner_send)(ExpedCmd::Toggle),
-                BtnId::CancelPending(id) if self.list_rect.has(lx, ly) => {
+                BtnId::CancelPending(id) => {
                     (self.owner_send)(ExpedCmd::CancelPending { id });
                 }
-                BtnId::Retarget(id) if self.list_rect.has(lx, ly) => {
+                BtnId::Retarget(id) => {
                     if self.view.as_ref().is_some_and(|v| v.manual.choosing) {
                         (self.owner_send)(ExpedCmd::Row { id, remove: false });
                     } else {
                         (self.owner_send)(ExpedCmd::Retarget { id });
                     }
                 }
-                BtnId::Stone(id) if self.list_rect.has(lx, ly) => {
+                BtnId::Stone(id) => {
                     (self.owner_send)(ExpedCmd::Row { id, remove:false });
-                }
-                BtnId::CancelPending(_) | BtnId::Retarget(_) | BtnId::Stone(_) => {
                 }
             }
             return;
@@ -1158,7 +1275,7 @@ impl ExpedOverlay {
     }
 
     fn on_wheel(&mut self, lx: f32, ly: f32, up: bool) {
-        if self.collapsed || self.max_scroll <= 0.0 || !self.list_rect.has(lx, ly) {
+        if (self.collapsed && !self.quick_rows) || self.max_scroll <= 0.0 || !self.list_rect.has(lx, ly) {
             return;
         }
         let step = ICON_SZ + 16.0;
@@ -1210,7 +1327,7 @@ unsafe extern "system" fn exped_wnd_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM
         }
         WM_RBUTTONDOWN => {
             let (x,y) = at(lp);
-            if !ov.collapsed && ov.list_rect.has(x,y) && !ov.view.as_ref().is_some_and(|v| v.manual.choosing) {
+            if (!ov.collapsed || ov.quick_rows) && ov.list_rect.has(x,y) && !ov.view.as_ref().is_some_and(|v| v.manual.choosing) {
                 match ov.hits_btn.iter().find(|b| b.enabled && b.rect.has(x,y)).map(|b| b.id) {
                     Some(BtnId::CancelPending(id)) => (ov.owner_send)(ExpedCmd::CancelPending { id }),
                     Some(BtnId::Retarget(_)) => {},
@@ -1264,7 +1381,12 @@ fn expedition_panel_modes() {
         view.mines.push(Mine { seq: i as u32 + 1, kind: MineKind::Normal(vec![StoneEntry::new(runes, false, false)]) });
     }
     let cfg = ExpedCfg { lang: ExpedLang::Ru, ..Default::default() };
-    let mut panel = ExpedOverlay::new(Arc::new(db), cfg, DisplayCfg::default(), Box::new(|_| {}));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut panel = ExpedOverlay::new(Arc::new(db), cfg, DisplayCfg::default(), Box::new(move |cmd| tx.send(cmd).unwrap()));
+    let click = |panel: &mut ExpedOverlay, id: BtnId| {
+        let r = panel.hits_btn.iter().find(|b| b.id == id && b.enabled).unwrap().rect;
+        panel.on_lbutton_down(r.x + r.w / 2.0, r.y + r.h / 2.0);
+    };
     panel.layout.area = (-1920, 0, 1920, 1040);
     panel.layout.multiple = true;
     panel.view = Some(view);
@@ -1280,9 +1402,21 @@ fn expedition_panel_modes() {
             edge = r.x;
         }
         assert_eq!(panel.size.1 == 60, mini);
+        assert!(panel.hits_btn.iter().any(|b| b.id == BtnId::Reset && b.enabled));
         assert_eq!(panel.hits_rune.iter().filter(|h| h.from_summary).count(), 10);
         assert!(panel.pos.0 + panel.size.0 <= 0);
     }
+    use crate::exped::collection::Action;
+    click(&mut panel, BtnId::Add);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(panel.scan_action(Action::Scan), Action::ForceNew);
+    assert_eq!(panel.scan_action(Action::Scan), Action::Scan);
+    click(&mut panel, BtnId::Rows);
+    panel.draw_panel();
+    assert!(panel.quick_rows && panel.collapsed);
+    click(&mut panel, BtnId::Retarget(1));
+    assert!(matches!(rx.try_recv(), Ok(ExpedCmd::Retarget { id: 1 })));
+    assert!(!panel.quick_rows);
     panel.layout.area.2 = 696;
     let v = panel.view.as_mut().unwrap();
     v.manual.choosing = true;
@@ -1297,4 +1431,18 @@ fn expedition_panel_modes() {
         assert!(r.x >= Strip::START && r.x + r.w <= end);
         assert!((r.y + r.h / 2.0 - HEADER_H / 2.0).abs() < 0.01);
     }
+    assert!(!panel.hits_btn.iter().any(|b| b.id == BtnId::Reset && b.enabled));
+    click(&mut panel, BtnId::Add);
+    assert!(matches!(rx.try_recv(), Ok(ExpedCmd::AddChoice)));
+    click(&mut panel, BtnId::Rows);
+    panel.draw_panel();
+    click(&mut panel, BtnId::Retarget(1));
+    assert!(matches!(rx.try_recv(), Ok(ExpedCmd::Row { id: 1, remove: false })));
+    let v = panel.view.as_mut().unwrap();
+    v.manual.choosing = false;
+    v.mine_count = 0;
+    v.mines.clear();
+    v.crowns = Default::default();
+    panel.draw_panel();
+    assert!(panel.hits_btn.iter().any(|b| b.id == BtnId::Undo && b.enabled));
 }
