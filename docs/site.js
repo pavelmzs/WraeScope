@@ -551,6 +551,18 @@ class AmbientScene {
       g.drawImage(GLOW, px(u) - bR, py(v) - bR, bR * 2, bR * 2);
     }
 
+    // Скользящий отсвет по краю сцены. Используем уже загруженные спрайты.
+    if (kind !== 'lots') {
+      const light = kind === 'ocean' ? GLOW_SEA : kind === 'unid' ? GLOW_JADE : GLOW;
+      const x = w * (0.5 + 0.36 * Math.sin(t * 0.28));
+      const y = h * (0.91 + 0.055 * Math.cos(t * 0.53));
+      const radius = Math.min(w * 0.36, h * 0.58);
+      g.globalAlpha = 0.36 + 0.10 * Math.sin(t * 0.86);
+      g.drawImage(light, x - radius, y - radius * 0.48, radius * 2, radius * 0.96);
+      g.globalAlpha = 0.24;
+      g.drawImage(light, w - x - radius, -radius * 0.5, radius * 2, radius * 1.2);
+    }
+
     // 4. Общие парящие частицы-пылинки для каждой сцены
     for (const m of this.motes) {
       m.x += (m.vx + Math.sin(t * 0.55 + m.p) * 8) * dt;
@@ -668,8 +680,9 @@ const expScan = $('.scan-line', expDemo), expCur = $('.demo-cur', expDemo);
 const expKeys = $$('.demo-keys kbd', expDemo);
 const EXP_SETS = {
   jackpot: {
+    reward: 'Совершенный расплав', price: '32,2 div',
     clean: 'img/demo/exp-jackpot-clean.webp', ov: 'img/demo/exp-jackpot-ov.webp', ovH: 260,
-    ovAlt: 'Окно WraeScope: Награды экспедиции — Совершенный расплав, Триумф Серли 1 div, Сидерий Утреда 229 ex',
+    ovAlt: 'Окно WraeScope: Награды экспедиции — Совершенный расплав 32,2 div, Триумф Серли 1 div, Сидерий Утреда 229 ex',
     pills: [
       { src: 'img/demo/pill-jackpot-0.webp', l: 89.542, t: 23.894, w: 9.641, h: 5.015, y: 26.4 },
       { src: 'img/demo/pill-jackpot-1.webp', l: 89.706, t: 36.726, w: 9.477, h: 4.425, y: 38.94 },
@@ -680,6 +693,7 @@ const EXP_SETS = {
     ]
   },
   chaos: {
+    reward: '2 × Сфера хаоса', price: '40,6 ex',
     clean: 'img/demo/exp-chaos-clean.webp', ov: 'img/demo/exp-chaos-ov.webp', ovH: 355,
     ovAlt: 'Окно WraeScope: Награды экспедиции — 2× Сфера хаоса 40,6 ex и расчёт цены за штуку',
     pills: [
@@ -696,6 +710,7 @@ const EXP_SETS = {
     ]
   },
   armor: {
+    reward: '6 × Деталь доспеха', price: '15,2 ex',
     clean: 'img/demo/exp-armor-clean.webp', ov: 'img/demo/exp-armor-ov.webp', ovH: 285,
     ovAlt: 'Окно WraeScope: Награды экспедиции — 6× Деталь доспеха 15,2 ex и резцы чародея',
     pills: [
@@ -708,6 +723,11 @@ const EXP_SETS = {
     ]
   }
 };
+function showReward(demo, set) {
+  const finding = $('.finding', demo.closest('section'));
+  $('strong', finding).textContent = set.reward;
+  $('.amount', finding).textContent = set.price;
+}
 function mountPills(set, showNow = false) {
   expPillLayer.innerHTML = '';
   return set.pills.map(p => {
@@ -723,10 +743,12 @@ async function playExp(key = 'jackpot', quick = false) {
   const id = ++expRun;
   const set = EXP_SETS[key] || EXP_SETS.jackpot;
   expBookImg.src = set.clean;
+  expBookImg.alt = 'Книга экспедиции с ценами наград. ' + set.reward + ' — ' + set.price;
   expOvImg.src = set.ov; expOvImg.height = set.ovH; expOvImg.alt = set.ovAlt;
+  showReward(expDemo, set);
   $$('[data-exp]').forEach(b => {
     const on = b.dataset.exp === key;
-    b.classList.toggle('is-on', on); b.setAttribute('aria-selected', on);
+    b.classList.toggle('is-on', on); b.setAttribute('aria-pressed', on);
   });
   expKeys.forEach(k => k.classList.remove('down'));
   if (!moving) { mountPills(set, true); expDemo.dataset.phase = 'ready'; expCur.style.opacity = 0; return; }
@@ -786,7 +808,7 @@ $$('[data-exp]').forEach(b => b.addEventListener('click', () => playExp(b.datase
 $('[data-exp-replay]').addEventListener('click', () => {
   playExp($('[data-exp].is-on')?.dataset.exp || 'jackpot', false);
 });
-seen(expDemo, () => playExp('jackpot'), 0.35);
+seen(expDemo, () => !expRun && playExp('jackpot'), 0.35);
 
 // ---------- Океан («Неизведанные воды»): живая разведка Атласа из Море1.mov ----------
 const seaWrap = $('.sea-wrap'), seaFrame = $('.sea-frame'), seaCur = $('.sea-cur'), seaBadge = $('.sea-badge span');
@@ -794,10 +816,10 @@ const seaCompare = $('.sea-compare'), seaRange = $('input', seaCompare);
 const seaPills = $$('[data-sea-step]');
 const SHIP_X = 0.4125, SHIP_Y = 0.6322;
 const SEA_TEXT = [
-  'Шаг 1 · Наводим на кораблик — видны только «Слухи об острове»',
-  'Шаг 2 · Alt+E — оверлей раскрыл босса Ворану (~37 div) и метку «Опыт не теряется»',
-  'Шаг 3 · Тратим журнал и открываем область кликом',
-  'Шаг 4 · Туман развеян — потяни ползунок «До / После»'
+  '«Последняя из павших…»',
+  'Скорбный утёс · Босс Ворана',
+  'Журнал потрачен · Область открыта',
+  'Потяни ползунок и сравни карты'
 ];
 let seaRun = 0;
 function placeSeaCur(nx, ny, show = true) {
@@ -811,7 +833,11 @@ function setSeaStep(step, fromUser = false) {
   seaWrap.dataset.step = String(step);
   if (step === 0 && fromUser) seaWrap.dataset.tt = 'on';
   if (step >= 1) seaWrap.dataset.tt = 'on';
-  seaPills.forEach(p => p.classList.toggle('is-on', +p.dataset.seaStep === step));
+  seaPills.forEach(p => {
+    const on = +p.dataset.seaStep === step;
+    p.classList.toggle('is-on', on);
+    p.setAttribute('aria-pressed', on);
+  });
   seaBadge.textContent = SEA_TEXT[step] || '';
   if (step === 3) {
     seaWrap.style.setProperty('--wipe', '50%');
@@ -848,9 +874,7 @@ async function playSea() {
   setSeaStep(2);
   await wait(1850); if (id !== seaRun) return;
   // Область открыта -> ставим разделитель «До / После» на 38%, чтобы сразу было наглядно сравнение!
-  seaWrap.dataset.step = '3';
-  seaPills.forEach(p => p.classList.toggle('is-on', +p.dataset.seaStep === 3));
-  seaBadge.textContent = SEA_TEXT[3];
+  setSeaStep(3);
   seaWrap.style.setProperty('--wipe', '38%');
   seaRange.value = '38';
   seaCompare.hidden = false;
@@ -867,9 +891,13 @@ seaRange.addEventListener('input', () => {
 });
 seaRange.addEventListener('pointerup', () => delete seaWrap.dataset.dragging);
 seaRange.addEventListener('pointercancel', () => delete seaWrap.dataset.dragging);
-seen(seaFrame, () => playSea(), 0.35);
+// Под картой на телефоне есть место для одной карточки. Автопереход
+// к сравнению убрал бы её и сдвинул следующие главы во время чтения.
+const narrowSea = matchMedia('(max-width: 640px)');
+setSeaStep(1);
+seen(seaFrame, () => !seaRun && !narrowSea.matches && playSea(), 0.35);
 
-// ---------- Ритуал («Дары»): вертикальный луч по сетке + вспышка каждой ячейки + подсветка топ-награды ----------
+// ---------- Ритуал («Дары»): плавное раскрытие цен вслед за лучом ----------
 const ritDemo = $('.rit-demo');
 const ritImg = $('.rit-img', ritDemo), ritOvImg = $('.rit-ov-img', ritDemo);
 const ritPanel = $('.rit-panel', ritDemo), ritPillLayer = $('.rit-pills', ritDemo);
@@ -878,6 +906,7 @@ const ritJackpot = $('.rit-jackpot', ritDemo);
 const ritKeys = $$('.demo-keys kbd', ritDemo);
 const RIT_SETS = {
   omen: {
+    reward: 'A1 · Предзнаменование', price: '158 ex',
     clean: 'img/demo/rit-omen-clean.webp', ov: 'img/demo/rit-omen-ov.webp', ovH: 296,
     bookAlt: 'Окно «Дары» ритуала со свечами, оменами и уникальными наградами',
     ovAlt: 'Окно WraeScope: Награды ритуала — A1 Предзнаменование кристаллизации правши 158 ex',
@@ -896,6 +925,7 @@ const RIT_SETS = {
     ]
   },
   uniq: {
+    reward: 'A9 · Полуночная тесьма', price: '14,8 ex',
     clean: 'img/demo/rit-uniq-clean.webp', ov: 'img/demo/rit-uniq-ov.webp', ovH: 280,
     bookAlt: 'Окно «Дары» ритуала с уникальными предметами и поясами',
     ovAlt: 'Окно WraeScope: Награды ритуала — A9 Полуночная тесьма 14,8 ex и диапазоны цен уников',
@@ -914,13 +944,6 @@ const RIT_SETS = {
     ]
   }
 };
-function spawnRitBurst(p) {
-  const b = document.createElement('i');
-  b.className = 'rit-burst';
-  Object.assign(b.style, { left: p.l + '%', top: p.t + '%', width: p.w + '%', height: p.h + '%' });
-  ritPillLayer.append(b);
-  setTimeout(() => b.remove(), 580);
-}
 function mountRitPills(set, showNow = false) {
   ritPillLayer.innerHTML = '';
   ritScan.style.setProperty('--scan-l', set.scanL || '7.5%');
@@ -933,7 +956,7 @@ function mountRitPills(set, showNow = false) {
     img.className = 'rit-pill' + (showNow ? ' is-pop' : '') + (idx === set.topIdx ? ' is-top' : '');
     Object.assign(img.style, { left: p.l + '%', top: p.t + '%', width: p.w + '%', height: p.h + '%' });
     ritPillLayer.append(img);
-    return { el: img, data: p, y: p.t + p.h * 0.5, popped: showNow };
+    return { el: img, y: p.t + p.h * 0.5, popped: showNow };
   });
 }
 let ritRun = 0;
@@ -942,16 +965,20 @@ async function playRit(key = 'omen', quick = false) {
   const set = RIT_SETS[key] || RIT_SETS.omen;
   ritImg.src = set.clean; ritImg.alt = set.bookAlt;
   ritOvImg.src = set.ov; ritOvImg.height = set.ovH; ritOvImg.alt = set.ovAlt;
+  showReward(ritDemo, set);
   $$('[data-rit]').forEach(b => {
     const on = b.dataset.rit === key;
-    b.classList.toggle('is-on', on); b.setAttribute('aria-selected', on);
+    b.classList.toggle('is-on', on); b.setAttribute('aria-pressed', on);
   });
   ritKeys.forEach(k => k.classList.remove('down'));
   if (!moving) { mountRitPills(set, true); ritDemo.dataset.phase = 'ready'; ritCur.style.opacity = 0; return; }
 
   const pills = mountRitPills(set, false);
   ritDemo.dataset.phase = 'idle';
-  ritScan.style.transform = 'translate3d(0,0,0)';
+  ritScan.style.opacity = 0;
+  // Начинаем проход, когда все цены уже можно отрисовать одним кадром.
+  await Promise.allSettled([ritImg.decode(), ...pills.map(item => item.el.decode())]);
+  if (id !== ritRun) return;
   if (!quick) {
     const stageR = $('.rit-stage', ritDemo).getBoundingClientRect();
     const panelR = ritPanel.getBoundingClientRect();
@@ -973,41 +1000,39 @@ async function playRit(key = 'omen', quick = false) {
   }
   ritDemo.dataset.phase = 'scan';
 
-  // Вертикальный 60fps скан точно по столбцам наград — плашки и вспышки привязаны к реальной высоте ячейки
-  const h = ritPanel.clientHeight || 560;
-  const startY = h * 0.16, endY = h * 0.90;
-  const t0 = performance.now(), dur = quick ? 620 : 860;
+  // Нижняя кромка луча и центр каждой цены в процентах высоты сетки.
+  // Равномерная скорость сохраняет интервалы даже в плотной середине списка.
+  const start = 22, end = 90;
+  const duration = quick ? 900 : 1250;
+  const t0 = performance.now();
   await new Promise(resolve => {
     const step = now => {
       if (id !== ritRun) return resolve();
-      const p = clamp((now - t0) / dur, 0, 1);
-      const eased = p < 0.5 ? 2 * p * p : 1 - (-2 * p + 2) ** 2 / 2;
-      const beamY = startY + (endY - startY) * eased;
-      const beamPct = (beamY / h) * 100;
-      ritScan.style.transform = `translate3d(0,${(beamY - 2).toFixed(1)}px,0)`;
+      const progress = clamp((now - t0) / duration, 0, 1);
+      const y = start + (end - start) * progress;
+      ritScan.style.transform = `translateY(${y}%)`;
+      ritScan.style.opacity = Math.min(1, progress * 12, (1 - progress) * 10);
       for (const item of pills) {
-        if (!item.popped && beamPct >= item.y - 1.5) {
+        if (!item.popped && y >= item.y) {
           item.popped = true;
-          item.el.classList.add('is-pop', 'is-flash');
-          spawnRitBurst(item.data);
-          setTimeout(() => item.el.classList.remove('is-flash'), 420);
+          item.el.classList.add('is-pop');
         }
       }
-      if (p < 1) requestAnimationFrame(step); else resolve();
+      if (progress < 1) requestAnimationFrame(step); else resolve();
     };
     requestAnimationFrame(step);
   });
   if (id !== ritRun) return;
-  for (const item of pills) if (!item.popped) item.el.classList.add('is-pop');
   ritDemo.dataset.phase = 'ready';
   ritCur.style.opacity = 0;
 }
-mountRitPills(RIT_SETS.omen, true);
+// Не показываем готовые цены на мгновение перед первым проходом.
+if (moving) ritDemo.dataset.phase = 'idle';
 $$('[data-rit]').forEach(b => b.addEventListener('click', () => playRit(b.dataset.rit, true)));
 $('[data-rit-replay]').addEventListener('click', () => {
   playRit($('[data-rit].is-on')?.dataset.rit || 'omen', false);
 });
-seen(ritDemo, () => playRit('omen', false), 0.35);
+seen(ritDemo, () => !ritRun && playRit('omen', false), 0.35);
 
 // ---------- Автоопределение неопознанных уников («Алмаз» -> «Сердце Колодца» по иконке) ----------
 const uidStage = $('.uid-stage'), uidBag = $('.uid-bag', uidStage), uidCards = $('.uid-cards', uidStage);
@@ -1027,12 +1052,19 @@ function placeUidCardCur(nx, ny, show = true) {
   uidCardCur.style.opacity = show ? 1 : 0;
 }
 function setUidStep(step, fromUser = false) {
+  uidCardCur.classList.remove('is-click');
   uidStage.dataset.step = String(step);
+  $('.uid-price').inert = step !== 1;
+  $('.uid-picker').inert = step !== 2;
   delete uidStage.dataset.scan;
   delete uidStage.dataset.keys;
   delete uidStage.dataset.spotGlow;
   uidKeys.forEach(k => k.classList.remove('down'));
-  uidPills.forEach(p => p.classList.toggle('is-on', +p.dataset.uidStep === step));
+  uidPills.forEach(p => {
+    const on = +p.dataset.uidStep === step;
+    p.classList.toggle('is-on', on);
+    p.setAttribute('aria-pressed', on);
+  });
   if (fromUser) {
     uidCardCur.style.opacity = 0;
     if (step === 0 || step === 1) placeUidCur(0.499, 0.653, true);
@@ -1084,7 +1116,8 @@ uidPills.forEach(p => p.addEventListener('click', () => {
 $('[data-uid-pick]').addEventListener('click', () => { uidRun++; setUidStep(2, true); });
 $('[data-uid-back]').addEventListener('click', () => { uidRun++; setUidStep(1, true); });
 $('[data-uid-replay]').addEventListener('click', playUid);
-seen(uidStage, () => playUid(), 0.35);
+setUidStep(1);
+seen(uidStage, () => !uidRun && playUid(), 0.35);
 
 // ---------- Лот: раскрывается, подсветка по пунктам ----------
 const lot = $('.lot'), SPOTS = { uvs: [322, 501, 412, 42], tier: [18, 672, 780, 226], rune: [18, 545, 880, 72], req: [245, 236, 566, 72] };
@@ -1138,9 +1171,9 @@ function motion(on) {
   still.textContent = on ? 'Остановить анимацию' : 'Включить анимацию';
   if (on) { wake(0.5); show(); }
   else {
-    run++; expRun++; seaRun++; ritRun++; uidRun++; calm(); lot.classList.remove('shut');
-    expDemo.dataset.phase = 'ready'; expCur.style.opacity = 0;
-    ritDemo.dataset.phase = 'ready'; ritCur.style.opacity = 0;
+    run++; seaRun++; uidRun++; calm(); lot.classList.remove('shut');
+    playExp($('[data-exp].is-on').dataset.exp);
+    playRit($('[data-rit].is-on').dataset.rit);
     setSeaStep(1, true);
     setUidStep(1, true);
     scenes.forEach(s => s.draw(0));

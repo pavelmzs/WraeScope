@@ -58,20 +58,26 @@
   <button class="still" type="button" hidden>Остановить анимацию</button>
 </div>
 
-<section class="exp" id="expedition">
+<section class="exp showcase" id="expedition">
   <div class="bg-plate" aria-hidden="true"></div>
   <canvas class="amb-fx" data-amb="expedition" aria-hidden="true"></canvas>
   <div class="in-wide">
-    <div class="sec-head exp-head">
-      <div>
-        <h2>Какую награду экспедиции взять</h2>
-        <p>Открой у останца книгу «Рунотворческие комбинации», наведи на неё курсор и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа прочитает названия, проставит цены прямо у строк и соберёт сводку рядом.</p>
+    <div class="story exp-head">
+      <div class="chapter">
+        <svg viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M8 14l16 5 16-5v21l-16 5-16-5zM24 19v21M12 10l12 4 12-4M13 21l6 2m-6 4 6 2m10-6 6-2m-6 8 6-2"/></svg>
+        Экспедиция
       </div>
-      <div class="demo-bar exp-tabs" role="tablist" aria-label="Примеры книги экспедиции">
-        <button class="chip is-on" type="button" role="tab" aria-selected="true" data-exp="jackpot">Джекпот · 1 div</button>
-        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="chaos">Сфера хаоса · 41 ex</button>
-        <button class="chip" type="button" role="tab" aria-selected="false" data-exp="armor">Детали доспеха</button>
-        <button class="chip replay" type="button" data-exp-replay aria-label="Повторить анимацию экспедиции">↻ Повторить</button>
+      <h2>Сколько стоят<br> <em>награды?</em></h2>
+      <p>Наведи курсор на «Рунотворческие комбинации» и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. У каждой награды появится цена, а у стопки — ещё и стоимость за штуку.</p>
+      <div class="finding" aria-live="polite">
+        <span>В этом примере<strong>Совершенный расплав</strong></span>
+        <span class="amount">32,2 div</span>
+      </div>
+      <div class="demo-bar exp-tabs" role="group" aria-label="Примеры книги экспедиции">
+        <button class="chip is-on" type="button" aria-pressed="true" data-exp="jackpot">Расплав</button>
+        <button class="chip" type="button" aria-pressed="false" data-exp="chaos">Хаос</button>
+        <button class="chip" type="button" aria-pressed="false" data-exp="armor">Доспех</button>
+        <button class="chip replay" type="button" data-exp-replay aria-label="Повторить анимацию экспедиции">↻</button>
       </div>
     </div>
     <div class="exp-demo" data-phase="ready">
@@ -86,37 +92,37 @@
           <div class="exp-ov">
             <img class="ov-img" src="img/demo/exp-jackpot-ov.webp" width="324" height="260" loading="lazy" alt="Окно WraeScope: список наград экспедиции с ценами и выделенной дорогой строкой">
           </div>
-          <ul class="rit-facts exp-facts">
-            <li><b>Цены прямо у строк</b> — самые выгодные комбинации сразу подсвечены золотом и вынесены наверх</li>
-            <li><b>Счёт стеков целиком</b> — у 2× или 3× наград видны и общая сумма, и цена за штуку</li>
-            <li><b>Дочитывание при прокрутке</b> — прокрути длинную книгу и нажми <kbd>Alt</kbd>+<kbd>E</kbd> ещё раз: новые строки допишутся</li>
-          </ul>
         </div>
         <svg class="demo-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
       </div>
     </div>
-    <p class="demo-note sec-caption">Настоящие кадры из Path of Exile 2 и живого оверлея WraeScope — с полным скроллом и иконками сфер.</p>
   </div>
 </section>
 
-<section class="ocean" id="ocean">
+<section class="ocean showcase" id="ocean">
   <div class="bg-plate" aria-hidden="true"></div>
   <canvas class="amb-fx" data-amb="ocean" aria-hidden="true"></canvas>
   <div class="in-wide">
-    <div class="ocean-head">
-      <div>
-        <h2>Неизведанные воды — ещё до&nbsp;клика</h2>
-        <p>Наведи курсор на кораблик на Атласе и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа расшифрует «Слухи об острове», оценит кластер (S&nbsp;/&nbsp;A&nbsp;/&nbsp;B), назовёт скрытого босса и цену его дропа — ещё до того, как ты потратишь журнал.</p>
+    <div class="story ocean-head">
+      <div class="chapter">
+        <svg viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M24 3l4 17 17 4-17 4-4 17-4-17-17-4 17-4zM24 3v42M3 24h42M11 11l6 6m14 14 6 6M11 37l6-6m14-14 6-6"/></svg>
+        Океан · Неизведанные воды
       </div>
-      <div class="ocean-steps" role="tablist" aria-label="Шаги разведки океана">
-        <button class="step-pill is-on" type="button" data-sea-step="0"><b>1</b>Слухи</button>
-        <button class="step-pill" type="button" data-sea-step="1"><b>2</b>Alt + E</button>
-        <button class="step-pill" type="button" data-sea-step="2"><b>3</b>Клик</button>
-        <button class="step-pill" type="button" data-sea-step="3"><b>4</b>Открыто</button>
+      <h2>Кто скрыт<br> <em>в тумане?</em></h2>
+      <p>Наведи курсор на корабль и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. По слухам об острове WraeScope подскажет босса и цену его добычи до того, как ты потратишь журнал.</p>
+      <div class="finding" aria-live="polite">
+        <span>В этом примере<strong>Осада Вораны</strong></span>
+        <span class="amount">≈ 37 div</span>
+      </div>
+      <div class="ocean-steps" role="group" aria-label="Шаги разведки океана">
+        <button class="step-pill" type="button" data-sea-step="0">Слухи</button>
+        <button class="step-pill is-on" type="button" data-sea-step="1">Alt + E</button>
+        <button class="step-pill" type="button" data-sea-step="2">Открыть</button>
+        <button class="step-pill" type="button" data-sea-step="3">Сравнить</button>
         <button class="step-pill replay" type="button" data-sea-replay aria-label="Повторить анимацию океана">↻</button>
       </div>
     </div>
-    <div class="sea-wrap" data-step="0">
+    <div class="sea-wrap" data-step="1">
       <div class="sea-frame">
         <img class="sea-layer sea-revealed" src="img/demo/sea-revealed.webp" width="1280" height="600" loading="lazy" alt="Открытая область океана: Скорбный утёс с боссом Вораной, Выбеленная отмель и новые маршруты Атласа">
         <div class="sea-fog-wrap" aria-hidden="true">
@@ -142,23 +148,28 @@
       </div>
       <div class="sea-badge" aria-hidden="true"><span></span></div>
     </div>
-    <p class="demo-note sea-caption">Реальная запись Атласа: за фразой «Последняя из павших…» скрывался <b>босс Ворана</b> (Осада Вораны ≈&nbsp;37&nbsp;div, метка «Опыт не теряется») при цене журнала ~16,4&nbsp;ex — а клик по кораблику открыл всю область.</p>
   </div>
 </section>
 
-<section class="ritual" id="ritual">
+<section class="ritual showcase" id="ritual">
   <div class="bg-plate" aria-hidden="true"></div>
   <canvas class="amb-fx" data-amb="ritual" aria-hidden="true"></canvas>
   <div class="in-wide">
-    <div class="rit-head">
-      <div>
-        <h2>Весь алтарь ритуала — одним нажатием</h2>
-        <p>Открой «Дары» и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Программа узнает предзнаменования, уникальные вещи, руны и валюту прямо по картинкам в сетке, подпишет цену на каждой ячейке и выведет отсортированный список с координатами (<b>A1</b>, <b>C4</b>).</p>
+    <div class="story rit-head">
+      <div class="chapter">
+        <svg viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M24 4l8 17-8 10-8-10zM24 13v10M5 11q2 21 19 25 17-4 19-25M12 39l12-3 12 3M24 36v9"/></svg>
+        Ритуал
       </div>
-      <div class="demo-bar rit-tabs" role="tablist" aria-label="Примеры алтаря ритуала">
-        <button class="chip is-on" type="button" role="tab" aria-selected="true" data-rit="omen">Омен · 158 ex</button>
-        <button class="chip" type="button" role="tab" aria-selected="false" data-rit="uniq">Уники и диапазоны</button>
-        <button class="chip replay" type="button" data-rit-replay aria-label="Повторить анимацию ритуала">↻ Повторить</button>
+      <h2>Что забрать<br> <em>с алтаря?</em></h2>
+      <p>Открой «Дары» и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. Цены появятся прямо на ячейках. В сводке самые дорогие награды идут первыми, с координатами в сетке.</p>
+      <div class="finding" aria-live="polite">
+        <span>В этом примере<strong>A1 · Предзнаменование</strong></span>
+        <span class="amount">158 ex</span>
+      </div>
+      <div class="demo-bar rit-tabs" role="group" aria-label="Примеры алтаря ритуала">
+        <button class="chip is-on" type="button" aria-pressed="true" data-rit="omen">Омен</button>
+        <button class="chip" type="button" aria-pressed="false" data-rit="uniq">Уники</button>
+        <button class="chip replay" type="button" data-rit-replay aria-label="Повторить анимацию ритуала">↻</button>
       </div>
     </div>
     <div class="rit-demo" data-phase="ready">
@@ -176,34 +187,35 @@
             <img class="rit-ov-img" src="img/demo/rit-omen-ov.webp" width="316" height="296" loading="lazy" alt="Окно WraeScope: Награды ритуала — A1 Предзнаменование кристаллизации правши 158 ex">
             <i class="rit-ov-glint" aria-hidden="true"></i>
           </div>
-          <ul class="rit-facts">
-            <li><b>Координаты A1 · C4</b> — сразу видно столбец и строку дорогого предмета в сетке даров</li>
-            <li><b>Честный коридор роллов</b> — для уников показывается вилка «от обычного до удачного»</li>
-            <li><b>Отложенные и конец шкалы</b> — серебряная рамка и полная полоса дани снизу не мешают чтению</li>
-          </ul>
         </div>
         <svg class="demo-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
       </div>
     </div>
-    <p class="demo-note rit-caption">Самая дорогая награда сразу подсвечена золотом — не нужно наводить курсор на каждую вещь по очереди.</p>
   </div>
 </section>
 
-<section class="unid" id="unid">
+<section class="unid showcase" id="unid">
   <div class="bg-plate" aria-hidden="true"></div>
   <canvas class="amb-fx" data-amb="unid" aria-hidden="true"></canvas>
   <div class="in-wide">
-    <div class="uid-head">
-      <div>
-        <h2>Неопознанный уник? Узнает сам по&nbsp;иконке</h2>
-        <p>В тексте предмета написано только «Алмаз · Неопознано», а на этой базе в игре 8 разных уникальных самоцветов от 1&nbsp;ex до 37&nbsp;div. Нажми <kbd>Alt</kbd> + <kbd>E</kbd> — WraeScope за пару миллисекунд сличит рисунок под курсором и сразу откроет цену именно твоего предмета.</p>
+    <div class="story uid-head">
+      <div class="chapter">
+        <svg viewBox="0 0 48 48" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M5 19l10-10h18l10 10-19 24zM5 19h38M15 9l-1 10 10 24 10-24-1-10M14 19 24 9l10 10"/></svg>
+        Неопознанные уники
       </div>
-      <div class="uid-steps" role="tablist" aria-label="Шаги распознавания неопознанного уника">
-        <button class="step-pill is-on" type="button" data-uid-step="0"><b>1</b>Наведение</button>
-        <button class="step-pill" type="button" data-uid-step="1"><b>2</b>По иконке</button>
-        <button class="step-pill" type="button" data-uid-step="2"><b>3</b>Все 8 на базе</button>
+      <h2>Один Алмаз.<br> <em>Восемь имён.</em></h2>
+      <p>Наведи курсор на неопознанный самоцвет и нажми <kbd>Alt</kbd> + <kbd>E</kbd>. WraeScope сравнит иконки и покажет похожие лоты. Сомневаешься? Открой все восемь вариантов.</p>
+      <div class="finding" aria-live="polite">
+        <span>В этом примере<strong>Сердце Колодца</strong></span>
+        <span class="amount">≈ 1,73 div</span>
+      </div>
+      <div class="uid-steps" role="group" aria-label="Шаги распознавания неопознанного уника">
+        <button class="step-pill" type="button" data-uid-step="0">Алмаз</button>
+        <button class="step-pill is-on" type="button" data-uid-step="1">По иконке</button>
+        <button class="step-pill" type="button" data-uid-step="2">Все 8</button>
         <button class="step-pill replay" type="button" data-uid-replay aria-label="Повторить анимацию распознавания уника">↻</button>
       </div>
+      <a class="install-link" href="https://github.com/pavelmzs/WraeScope/releases/latest/download/WraeScope.exe">Скачать WraeScope <span aria-hidden="true">↓</span></a>
     </div>
     <div class="uid-stage" data-step="1">
       <div class="uid-bag">
@@ -224,7 +236,6 @@
         <svg class="uid-card-cur" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 3l22 12-10 2.5L10.5 27z" fill="#f7dfa0" stroke="#2a150a" stroke-width="2.2" stroke-linejoin="round"/><path d="M4 3l12 14.5L10.5 27z" fill="#c98d3f"/></svg>
       </div>
     </div>
-    <p class="demo-note uid-caption">Если база спорная или предмет проверяется из чата — кнопка <b>«Не тот? Выбрать (8)»</b> прямо на карточке покажет всю сетку с подсказками цен без лишних запросов к trade2.</p>
   </div>
 </section>
 
