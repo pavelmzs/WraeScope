@@ -15,6 +15,10 @@ pub struct Atlas {
     mini: Option<Arc<[u8]>>,
     wall: Option<Arc<WallMask>>,
     cwall: Option<Arc<CrossWall>>,
+    tab_ink: usize,
+    raw_blue: usize,
+    raw_gold: usize,
+    dropped_by_cap: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1169,7 +1173,10 @@ impl Atlas {
                 }
             }
         }
-        if marks.len() > 160 {
+        let raw_blue = marks.iter().filter(|m| m.blue).count();
+        let raw_gold = marks.len() - raw_blue;
+        let dropped_by_cap = marks.len() > 160;
+        if dropped_by_cap {
             marks.clear();
         }
         let wall = WallMask::build(f, tab, excludes).map(Arc::new);
@@ -1180,7 +1187,16 @@ impl Atlas {
             mini,
             wall,
             cwall,
+            tab_ink: ink,
+            raw_blue,
+            raw_gold,
+            dropped_by_cap,
         }
+    }
+
+    /// `(tab_ink, raw_blue_before_cap, raw_gold_before_cap, dropped_by_cap)`
+    pub fn diag(&self) -> (usize, usize, usize, bool) {
+        (self.tab_ink, self.raw_blue, self.raw_gold, self.dropped_by_cap)
     }
 
     pub fn has_wall(&self) -> bool {
@@ -1582,6 +1598,10 @@ impl Anchor {
                 mini: None,
                 wall: None,
                 cwall: None,
+                tab_ink: 0,
+                raw_blue: 0,
+                raw_gold: 0,
+                dropped_by_cap: false,
                 marks: (0..8)
                     .map(|i| Mark {
                         x: i * 20,

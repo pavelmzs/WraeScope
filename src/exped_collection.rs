@@ -103,8 +103,13 @@ struct LocateRes {
 #[derive(Clone, Debug, Default)]
 pub struct ScanDiag {
     pub tab: bool,
+    pub tab_ink: usize,
     pub blue_marks: usize,
     pub gold_marks: usize,
+    pub raw_blue: usize,
+    pub raw_gold: usize,
+    pub dropped_by_cap: bool,
+    pub master_marks: usize,
     pub target: Option<(usize, usize, usize)>, // (cx, top, slots)
     pub plaques: usize,
     pub tier: &'static str,
@@ -118,8 +123,13 @@ pub struct ScanDiag {
 #[derive(Clone, Debug, Default)]
 pub struct BookDiag {
     pub tab: bool,
+    pub tab_ink: usize,
     pub blue_marks: usize,
     pub gold_marks: usize,
+    pub raw_blue: usize,
+    pub raw_gold: usize,
+    pub dropped_by_cap: bool,
+    pub master_marks: usize,
     pub matched: Option<u32>,
     pub rows: usize,
     pub reason: &'static str,
@@ -1040,7 +1050,7 @@ impl ExpedState {
         } else {
             s.collection.manual_target = Some((id, now));
             s.collection.set_dyn_msg(if ru {
-                format!("Цель #{id} · наведите и нажмите СКМ/F7")
+                format!("Цель #{id} · наведите и отсканируйте реликт")
             } else {
                 format!("Target #{id} · scan remnant to replace")
             });
@@ -1137,6 +1147,12 @@ impl ExpedState {
         let (b_m, g_m) = atlas.mark_counts();
         diag.blue_marks = b_m;
         diag.gold_marks = g_m;
+        let (ink, rb, rg, cap) = atlas.diag();
+        diag.tab_ink = ink;
+        diag.raw_blue = rb;
+        diag.raw_gold = rg;
+        diag.dropped_by_cap = cap;
+        diag.master_marks = s.collection.master.len();
         let grad = crate::exped_atlas::GradientField::build(f, &shapes, ex, atlas.is_tab())
             .map(std::sync::Arc::new);
 
@@ -1431,6 +1447,12 @@ impl ExpedState {
         let (b_m, g_m) = atlas.mark_counts();
         diag.blue_marks = b_m;
         diag.gold_marks = g_m;
+        let (ink, rb, rg, cap) = atlas.diag();
+        diag.tab_ink = ink;
+        diag.raw_blue = rb;
+        diag.raw_gold = rg;
+        diag.dropped_by_cap = cap;
+        diag.master_marks = s.collection.master.len();
         let book_shapes = vision::find_plaques_geom(f, ex);
         let book_grad = crate::exped_atlas::GradientField::build(f, &book_shapes, ex, atlas.is_tab());
         let master_loc = s.collection.master.localize(&atlas);

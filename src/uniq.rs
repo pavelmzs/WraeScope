@@ -680,7 +680,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         ex = base_p;
         disp_lo = base_p;
         disp_hi = high.max(base_p);
-        prefix = "≥ ";
+        prefix = "≈ ";
         is_range = false;
         disp_hi_plus = false;
         trust = 1;
@@ -710,7 +710,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         ex = low;
         disp_lo = low;
         disp_hi = high;
-        prefix = if ceiling_cut { "≥ " } else { "≈ " };
+        prefix = "≈ ";
         is_range = false;
         disp_hi_plus = false;
         trust = if ceiling_cut {
@@ -730,7 +730,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             ex = low;
             disp_lo = low;
             disp_hi = high;
-            prefix = "≥ ";
+            prefix = "≈ ";
             is_range = false;
             disp_hi_plus = false;
         } else {
@@ -742,7 +742,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
             disp_hi = high;
             prefix = "";
             is_range = true;
-            disp_hi_plus = ceiling_cut;
+            disp_hi_plus = false;
         }
         trust = 1;
         est_snap = high_snap;
@@ -778,7 +778,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
                 disp_hi = high;
                 prefix = "";
                 is_range = true;
-                disp_hi_plus = ceiling_cut;
+                disp_hi_plus = false;
                 trust = if ceiling_cut || high >= exp_thresh || high > low * 2.5 || vaal_only { 1 } else { 2 };
             } else if u_k >= 0.85 {
                 // 5b
@@ -787,19 +787,14 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
                 disp_hi = high;
                 is_range = false;
                 disp_hi_plus = false;
-                if ceiling_cut || high >= exp_thresh {
-                    prefix = "≥ ";
-                    trust = 1;
-                } else {
-                    prefix = "≈ ";
-                    trust = if high > low * 2.5 || vaal_only { 1 } else { 2 };
-                }
+                prefix = "≈ ";
+                trust = if ceiling_cut || high >= exp_thresh || high > low * 2.5 || vaal_only { 1 } else { 2 };
             } else if u_k >= 0.65 {
                 // 5c (плавное снижение доверия на верхнем сегменте, без скачка 0.749 -> 0.750)
                 ex = p_uk;
                 disp_lo = p_uk;
                 disp_hi = high;
-                prefix = if ceiling_cut { "≥ " } else { "≈ " };
+                prefix = "≈ ";
                 is_range = false;
                 disp_hi_plus = false;
                 trust = if ceiling_cut || high >= exp_thresh || vaal_only { 1 } else if has_mid && total >= 15 { 2 } else { 1 };
@@ -808,7 +803,7 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
                 ex = p_uk;
                 disp_lo = low;
                 disp_hi = high;
-                prefix = if ceiling_cut && u_k >= 0.50 { "≥ " } else { "≈ " };
+                prefix = "≈ ";
                 is_range = false;
                 disp_hi_plus = false;
                 trust = if !ceiling_cut && (has_mid || high <= low * 3.0) && total >= 15 && !vaal_only { 2 } else { 1 };

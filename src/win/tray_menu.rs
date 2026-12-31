@@ -1,6 +1,9 @@
 //! Собственное лёгкое всплывающее меню трея и кнопки настроек оверлея.
 //! Работает на `paint::Canvas` без Direct3D и без модальной петли `TrackPopupMenu`.
 
+use super::hotkeys::{Bindings, LABELS};
+#[path = "key_editor.rs"]
+mod key_editor;
 use super::paint::{Align, Canvas, Color, Font, Rect};
 use super::ui::{self, Fresh, Switch};
 use crate::settings::{self, Channel, DisplayCfg};
@@ -55,6 +58,7 @@ pub enum MenuView {
     Main,
     Leagues,
     Display,
+    Keys,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +165,8 @@ pub enum CheckTone {
 
 #[derive(Clone, Debug)]
 pub enum MenuEvent {
+    KeysChanged(Bindings),
+    KeysFocus,
     Act(MenuAct),
     Closed,
 }
@@ -174,6 +180,17 @@ enum ItemId {
     ToggleExpedition,
     OpenLeagues,
     OpenDisplay,
+    OpenKeys,
+    DismissKeys,
+    Bind(usize),
+    ResetKey(usize),
+    ResetOnlyGame,
+    ResetMiddle,
+    ScanMouse,
+    OnlyGame,
+    Middle,
+    DefaultKeys,
+    SaveKeys,
     ResetLimit,
     ToggleHelper,
     ToggleSettings,
@@ -194,6 +211,7 @@ enum ItemId {
 
 #[derive(Clone, Debug)]
 pub struct MenuSnap {
+    pub bindings: Bindings,
     pub channel: Channel,
     pub version_text: String,
     pub source_enabled: bool,
@@ -219,6 +237,7 @@ pub struct MenuSnap {
 impl Default for MenuSnap {
     fn default() -> Self {
         Self {
+            bindings: Bindings::default(),
             channel: Channel::Stable,
             version_text: String::new(),
             source_enabled: false,
@@ -253,6 +272,7 @@ struct Hit {
 }
 
 struct MenuInner {
+    editor: key_editor::Editor,
     owner: HWND,
     is_open: bool,
     canvas: Option<Canvas>,
@@ -305,6 +325,7 @@ impl MenuInner {
             dpi: 96.0,
             mon_dpi: 96,
             mon_h: 1080,
+            editor: key_editor::Editor::default(),
             snap: MenuSnap::default(),
             view: MenuView::Main,
             started_in_leagues: false,
@@ -344,7 +365,11 @@ impl MenuInner {
     }
 
     fn desired_dpi(&self) -> f32 {
-        settings::effective_dpi(self.mon_dpi, self.mon_h, self.snap.display.auto_scale, self.snap.display.menu_scale)
+        let dpi = settings::effective_dpi(self.mon_dpi, self.mon_h, self.snap.display.auto_scale, self.snap.display.menu_scale);
+        if self.view == MenuView::Keys {
+            dpi.min(96.0 * self.work.2 as f32 / (key_editor::WIDTH + 2.0 * MARGIN))
+               .min(96.0 * self.work.3 as f32 / (key_editor::HEIGHT + 2.0 * MARGIN)).max(48.0)
+        } else { dpi }
     }
 
     fn scale(&self) -> f32 {
@@ -520,9 +545,10 @@ impl MenuInner {
         self.hits.clear();
         self.slider_tracks.clear();
         let x0 = MARGIN;
-        let w = if self.view == MenuView::Display { DISPLAY_W } else { CARD_W };
+        let w = if self.view == MenuView::Keys { key_editor::WIDTH } else if self.view == MenuView::Display { DISPLAY_W } else { CARD_W };
         let k = self.scale();
         let card_h = match self.view {
+            MenuView::Keys => key_editor::HEIGHT,
             MenuView::Main => {
                 let (_, _, status_h, _) = self.status_info(&mut c);
                 let status_block = status_h.max(18.0);
@@ -533,6 +559,7 @@ impl MenuInner {
                 h += 29.0; // Проверить предмет
                 h += 29.0; // Режим экспедиции (Beta)
                 h += 29.0; // Лига
+                h += 29.0; // Горячие клавиши
                 h += 29.0; // Размер и вид
                 h += 29.0; // Помогать базе
                 if self.show_limit_row() {
@@ -583,7 +610,11 @@ impl MenuInner {
         let m_px = (MARGIN * k).ceil() as i32;
         let win_w = card_px.0 + 2 * m_px;
         let win_h = card_px.1 + 2 * m_px;
-        let card_pos = stay::popup_fit(self.anchor, card_px, self.work, EDGE_GAP, self.grow_up, self.grow_left);
+        let card_pos = if self.view == MenuView::Keys {
+            (self.work.0 + (self.work.2 - card_px.0) / 2, self.work.1 + (self.work.3 - card_px.1) / 2)
+        } else {
+            stay::popup_fit(self.anchor, card_px, self.work, EDGE_GAP, self.grow_up, self.grow_left)
+        };
         let win_pos = (card_pos.0 - m_px, card_pos.1 - m_px);
         self.win_pos = win_pos;
         self.win_size = (win_w, win_h);
@@ -597,6 +628,7 @@ impl MenuInner {
         });
 
         match self.view {
+            MenuView::Keys => self.draw_keys(&mut c, x0, MARGIN),
             MenuView::Main => self.draw_main(&mut c, x0, MARGIN, w),
             MenuView::Leagues => self.draw_leagues(&mut c, x0, MARGIN, w),
             MenuView::Display => self.draw_display(&mut c, x0, MARGIN, w),
@@ -720,11 +752,12 @@ impl MenuInner {
             c.text("буфер", F_SMALL, Rect::new(r.x + r.w - 60.0, r.y, 50.0, r.h), Align::Right, false, DIM);
         });
 
+        let toggle_key = self.snap.bindings.keys[1].clone();
         y = self.draw_row(c, x0, y, w, 29.0, ItemId::ToggleExpedition, true, |c, r, hot| {
             let ink = if hot { TEXT } else { RUNE };
             c.text("✦", F_SMALL, Rect::new(r.x + 8.0, r.y, 16.0, r.h), Align::Center, false, ink);
             c.text("Большая экспедиция", F_ROW, Rect::new(r.x + 28.0, r.y, 175.0, r.h), Align::Left, false, TEXT);
-            c.text("Alt+X", F_SMALL, Rect::new(r.x + r.w - 52.0, r.y, 42.0, r.h), Align::Right, false, DIM);
+            c.text(&toggle_key, F_SMALL, Rect::new(r.x + 160.0, r.y, r.w - 168.0, r.h), Align::Right, false, DIM);
         });
 
         let league_name = self.snap.league_cur.clone();
@@ -750,6 +783,14 @@ impl MenuInner {
             draw_resize_icon(c, r.x + 15.0, r.y + r.h / 2.0, ink);
             c.text("Размер и вид", F_ROW, Rect::new(r.x + 28.0, r.y, 110.0, r.h), Align::Left, false, TEXT);
             c.text(&size_summary, F_SMALL, Rect::new(r.x + 130.0, r.y, r.w - 152.0, r.h), Align::Right, false, if custom_disp { GOLD } else { DIM });
+            draw_chevron(c, r.x + r.w - 14.0, r.y + r.h / 2.0, false, if hot { TEXT } else { FAINT });
+        });
+
+        let check = self.snap.bindings.keys[0].clone();
+        y = self.draw_row(c, x0, y, w, 29.0, ItemId::OpenKeys, true, |c, r, hot| {
+            key_editor::keyboard(c, r.x + 15.0, r.y + r.h / 2.0, 0.65, if hot { GOLD } else { DIM });
+            c.text("Горячие клавиши", F_ROW, Rect::new(r.x + 28.0, r.y, 119.0, r.h), Align::Left, false, TEXT);
+            c.text(&check, F_SMALL, Rect::new(r.x + 147.0, r.y, r.w - 169.0, r.h), Align::Right, false, DIM);
             draw_chevron(c, r.x + r.w - 14.0, r.y + r.h / 2.0, false, if hot { TEXT } else { FAINT });
         });
 
@@ -1093,6 +1134,17 @@ impl MenuInner {
         let Some(hit) = self.hits.iter().find(|h| h.id == id && h.enabled) else { return MenuCmd::None };
         let _ = hit;
         match id {
+            ItemId::DismissKeys => MenuCmd::Close { reason: CloseReason::Esc },
+            ItemId::OpenKeys => {
+                self.view = MenuView::Keys;
+                self.editor = key_editor::Editor::new(self.snap.bindings.clone());
+                self.focus = None;
+                self.hover = None;
+                self.push_event(MenuEvent::KeysFocus);
+                MenuCmd::Redraw
+            }
+            ItemId::ResetKey(_) | ItemId::ResetOnlyGame | ItemId::ResetMiddle | ItemId::ScanMouse |
+            ItemId::Bind(_) | ItemId::OnlyGame | ItemId::Middle | ItemId::SaveKeys | ItemId::DefaultKeys => self.key_action(id),
             ItemId::ToggleSettings => {
                 self.settings_open = !self.settings_open;
                 MenuCmd::Redraw
@@ -1112,7 +1164,7 @@ impl MenuInner {
                 MenuCmd::Redraw
             }
             ItemId::Back => {
-                let back_to = if self.view == MenuView::Display { ItemId::OpenDisplay } else { ItemId::OpenLeagues };
+                let back_to = if self.view == MenuView::Keys { self.push_event(MenuEvent::KeysFocus); ItemId::OpenKeys } else if self.view == MenuView::Display { ItemId::OpenDisplay } else { ItemId::OpenLeagues };
                 self.view = MenuView::Main;
                 self.scroll = 0.0;
                 self.hover = None;
@@ -1218,6 +1270,7 @@ impl MenuInner {
             x if x == VK_END.0 as u32 => if self.focus_edge(true) { MenuCmd::Redraw } else { MenuCmd::None },
             x if x == VK_RIGHT.0 as u32 => match self.focus {
                 Some(ItemId::OpenLeagues) => self.activate(ItemId::OpenLeagues, shift),
+                Some(ItemId::OpenKeys) => self.activate(ItemId::OpenKeys, shift),
                 Some(ItemId::OpenDisplay) => self.activate(ItemId::OpenDisplay, shift),
                 Some(ItemId::ToggleSettings) if !self.settings_open => self.activate(ItemId::ToggleSettings, shift),
                 Some(ItemId::SliderTrack(k)) => if self.step_slider(k, 1, shift) { MenuCmd::Redraw } else { MenuCmd::None },
@@ -1228,6 +1281,7 @@ impl MenuInner {
                 (MenuView::Display, Some(ItemId::SliderTrack(k))) if vk == VK_LEFT.0 as u32 => {
                     if self.step_slider(k, -1, shift) { MenuCmd::Redraw } else { MenuCmd::None }
                 }
+                (MenuView::Keys, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
                 (MenuView::Display, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
                 (MenuView::Leagues, _) if !self.started_in_leagues => self.activate(ItemId::Back, shift),
                 (_, Some(ItemId::ToggleSettings)) if self.settings_open => self.activate(ItemId::ToggleSettings, shift),
@@ -1261,6 +1315,10 @@ pub struct TrayMenu {
 impl TrayMenu {
     pub fn new(owner: HWND) -> Self {
         Self { hwnd: HWND::default(), inner: Rc::new(RefCell::new(MenuInner::new(owner))) }
+    }
+
+    pub fn editing_keys(&self) -> bool {
+        self.inner.try_borrow().is_ok_and(|i| i.is_open && i.view == MenuView::Keys)
     }
 
     pub fn is_open(&self) -> bool {
@@ -1615,6 +1673,7 @@ fn close_inner(cell: &RefCell<MenuInner>, reason: CloseReason, return_focus_over
         _ => false,
     };
     let game = if want_return { i.return_game } else { HWND::default() };
+    if i.view == MenuView::Keys { i.push_event(MenuEvent::KeysFocus); }
     i.push_event(MenuEvent::Closed);
     (true, timers, game, closed_on_tray)
 }
@@ -1946,14 +2005,26 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return LRESULT(0);
         }
-        WM_KEYDOWN => {
+        WM_SYSCHAR if cell.try_borrow().is_ok_and(|i| i.view == MenuView::Keys) => LRESULT(0),
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let cmd = {
                 let Ok(mut i) = cell.try_borrow_mut() else { return LRESULT(0) };
                 if !i.is_open {
                     return LRESULT(0);
                 }
-                i.on_key(wp.0 as u32, shift)
+                if i.view == MenuView::Keys && (lp.0 & (1 << 30)) != 0 {
+                    return LRESULT(0);
+                }
+                if i.view == MenuView::Keys && i.editor.recording.is_some() {
+                    i.record_key(wp.0 as u32, GetKeyState(VK_CONTROL.0 as i32) < 0,
+                        GetKeyState(VK_MENU.0 as i32) < 0, shift)
+                } else if m == WM_SYSKEYDOWN {
+                    drop(i);
+                    return DefWindowProcW(h, m, wp, lp);
+                } else {
+                    i.on_key(wp.0 as u32, shift)
+                }
             };
             apply_cmd(h, cell, cmd);
             return LRESULT(0);

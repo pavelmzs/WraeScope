@@ -67,6 +67,7 @@ pub enum ExpedCmd {
     OverlayRects([Option<ExcludeRect>; 5]),
     SetLang(ExpedLang),
     SetDebug(bool),
+    SetDebugUpload { on: bool, site: String },
     Shutdown,
 }
 
@@ -76,6 +77,43 @@ struct DebugDump {
     h: usize,
     bgra: Arc<Vec<u8>>,
     meta: String,
+    save_local: bool,
+    upload_reason: Option<String>,
+    upload_site: Option<String>,
+    upload_json_meta: Option<serde_json::Value>,
+}
+
+/// Optional ground-truth UI action event recorded inside `exped_debug` when local debug is on.
+fn dispute_reason_scan(d: &crate::exped::collection::ScanDiag) -> Option<&'static str> {
+    if d.outcome == "choosing" {
+        Some("choosing")
+    } else if d.dropped_by_cap {
+        Some("marks_cap")
+    } else if d.tab && d.blue_marks == 0 && d.gold_marks == 0 {
+        Some("tab_zero_marks")
+    } else if d.outcome == "incomplete" {
+        Some("incomplete")
+    } else if d.outcome == "miss" && d.plaques > 0 {
+        Some("miss_with_plaques")
+    } else {
+        None
+    }
+}
+
+fn dispute_reason_book(d: &crate::exped::collection::BookDiag) -> Option<&'static str> {
+    if d.dropped_by_cap {
+        Some("book_marks_cap")
+    } else if d.tab && d.blue_marks == 0 && d.gold_marks == 0 {
+        Some("book_tab_zero_marks")
+    } else if matches!(d.reason, "proj_fail" | "pan_risk" | "ambiguous") {
+        match d.reason {
+            "proj_fail" => Some("book_proj_fail"),
+            "pan_risk" => Some("book_pan_risk"),
+            _ => Some("book_ambiguous"),
+        }
+    } else {
+        None
+    }
 }
 
 pub struct ExpedWorker {
@@ -293,21 +331,145 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
     }
 }
 
+fn downscale_bgra(w: usize, h: usize, bgra: &[u8], max_w: usize, max_h: usize) -> (usize, usize, Vec<u8>) {
+    if w <= max_w && h <= max_h {
+        return (w, h, bgra.to_vec());
+    }
+    let scale = (max_w as f32 / w as f32).min(max_h as f32 / h as f32);
+    let nw = ((w as f32 * scale).round() as usize).max(1);
+    let nh = ((h as f32 * scale).round() as usize).max(1);
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        let sy = (y * h / nh).min(h - 1);
+        for x in 0..nw {
+            let sx = (x * w / nw).min(w - 1);
+            let si = (sy * w + sx) * 4;
+            let di = (y * nw + x) * 4;
+            out[di..di + 4].copy_from_slice(&bgra[si..si + 4]);
+        }
+    }
+    (nw, nh, out)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn encode_jpeg_winrt(w: usize, h: usize, bgra: &[u8], quality: f64) -> Option<Vec<u8>> {
+    use windows::Foundation::{PropertyType, PropertyValue};
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat, BitmapPropertySet, BitmapTypedValue,
+    };
+    use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+    let _ = unsafe { CoIncrementMTAUsage() };
+    let stream = InMemoryRandomAccessStream::new().ok()?;
+    let props = BitmapPropertySet::new().ok()?;
+    let pv = PropertyValue::CreateSingle(quality as f32).ok()?;
+    let qv = BitmapTypedValue::Create(&pv, PropertyType::Single).ok()?;
+    let _ = props.Insert(&windows::core::HSTRING::from("ImageQuality"), &qv);
+    let enc = BitmapEncoder::CreateWithEncodingOptionsAsync(
+        BitmapEncoder::JpegEncoderId().ok()?,
+        &stream,
+        &props,
+    )
+    .ok()?
+    .get()
+    .ok()?;
+    enc.SetPixelData(
+        BitmapPixelFormat::Bgra8,
+        BitmapAlphaMode::Ignore,
+        w as u32,
+        h as u32,
+        96.0,
+        96.0,
+        bgra,
+    )
+    .ok()?;
+    enc.FlushAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()? as usize;
+    if size == 0 || size > 1_400_000 {
+        return None;
+    }
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    reader.LoadAsync(size as u32).ok()?.get().ok()?;
+    let mut out = vec![0u8; size];
+    reader.ReadBytes(&mut out).ok()?;
+    Some(out)
+}
+
+fn upload_disputed_case(site: &str, reason: &str, meta: serde_json::Value, w: usize, h: usize, bgra: &[u8]) {
+    let trimmed = site.trim().trim_end_matches('/');
+    let (tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return;
+    };
+    let host = rest.split('/').next().unwrap_or("").trim();
+    if host.is_empty() {
+        return;
+    }
+    let (dw, dh, small) = downscale_bgra(w, h, bgra, 1280, 720);
+    let img_bytes = encode_jpeg_winrt(dw, dh, &small, 0.75).unwrap_or_else(|| {
+        let (pw, ph, psmall) = downscale_bgra(w, h, bgra, 800, 450);
+        encode_bgra_png(pw, ph, &psmall)
+    });
+    if img_bytes.len() > 1_450_000 {
+        log(&format!("exped3 debug skip upload reason={reason} bytes={}", img_bytes.len()));
+        return;
+    }
+    let payload = serde_json::json!({
+        "client_ver": env!("CARGO_PKG_VERSION"),
+        "reason": reason,
+        "meta": meta,
+        "image_b64": encode_base64(&img_bytes),
+    });
+    let body = payload.to_string();
+    let http = super::net::WinHttp::new();
+    match http.request("POST", host, "/api/exped-debug", Some(&body), tls, Duration::from_secs(12)) {
+        Ok(resp) => log(&format!("exped3 debug upload reason={reason} bytes={} status={}", img_bytes.len(), resp.status)),
+        Err(e) => log(&format!("exped3 debug upload err reason={reason}: {e}")),
+    }
+}
+
 fn spawn_debug_writer() -> mpsc::SyncSender<DebugDump> {
     let (tx, rx) = mpsc::sync_channel::<DebugDump>(2);
     let _ = std::thread::Builder::new()
         .name("exped_debug".into())
         .spawn(move || {
             let dir = config::dir().join("exped_debug");
+            let mut last_upload = Instant::now() - Duration::from_secs(10);
             while let Ok(job) = rx.recv() {
-                if std::fs::create_dir_all(&dir).is_err() {
-                    continue;
+                if job.save_local && std::fs::create_dir_all(&dir).is_ok() {
+                    let stem = format!("{}_{}", now_ms(), job.seq);
+                    let png = encode_bgra_png(job.w, job.h, &job.bgra);
+                    write_atomic(&dir.join(format!("{stem}.png")), &png);
+                    write_atomic(&dir.join(format!("{stem}.txt")), job.meta.as_bytes());
+                    prune_debug_dir(&dir);
                 }
-                let stem = format!("{}_{}", now_ms(), job.seq);
-                let png = encode_bgra_png(job.w, job.h, &job.bgra);
-                write_atomic(&dir.join(format!("{stem}.png")), &png);
-                write_atomic(&dir.join(format!("{stem}.txt")), job.meta.as_bytes());
-                prune_debug_dir(&dir);
+                if let (Some(reason), Some(site), Some(meta)) =
+                    (job.upload_reason, job.upload_site, job.upload_json_meta)
+                {
+                    if last_upload.elapsed() >= Duration::from_secs(2) {
+                        last_upload = Instant::now();
+                        upload_disputed_case(&site, &reason, meta, job.w, job.h, &job.bgra);
+                    }
+                }
             }
         });
     tx
@@ -403,6 +565,8 @@ fn worker_loop(
     let mut last_log_poll = Instant::now() - Duration::from_secs(1);
     let mut scan_seq: u64 = 0;
     let mut debug_on = false;
+    let mut debug_upload = false;
+    let mut debug_site = String::new();
     let mut debug_tx: Option<mpsc::SyncSender<DebugDump>> = None;
 
     let publish = |st: &ExpedState, extra_warn: bool| {
@@ -588,6 +752,13 @@ fn worker_loop(
                     debug_tx = Some(spawn_debug_writer());
                 }
             }
+            Some(ExpedCmd::SetDebugUpload { on, site }) => {
+                debug_upload = on && !site.trim().is_empty();
+                debug_site = site;
+                if debug_upload && debug_tx.is_none() {
+                    debug_tx = Some(spawn_debug_writer());
+                }
+            }
             Some(ExpedCmd::Cancel) => pending.cancel(),
             Some(ExpedCmd::Scroll) => pending.scroll(),
             Some(ExpedCmd::AddChoice) if !changed => {
@@ -634,14 +805,55 @@ fn worker_loop(
                     ru,
                 );
                 log(&format!(
-                    "exped3 book tab={} marks={}/{} matched={:?} rows={} reason={}",
+                    "exped3 book tab={} ink={} marks={}/{} raw={}/{} cap={} master={} matched={:?} rows={} reason={}",
                     diag.tab,
+                    diag.tab_ink,
                     diag.blue_marks,
                     diag.gold_marks,
+                    diag.raw_blue,
+                    diag.raw_gold,
+                    diag.dropped_by_cap,
+                    diag.master_marks,
                     diag.matched,
                     diag.rows,
                     diag.reason
                 ));
+                let up_reason = if debug_upload { dispute_reason_book(&diag) } else { None };
+                if debug_on || up_reason.is_some() {
+                    if let Some(dtx) = &debug_tx {
+                        let _ = dtx.try_send(DebugDump {
+                            seq: scan_seq,
+                            w: shot.w,
+                            h: shot.h,
+                            bgra: shot.px.clone(),
+                            meta: format!(
+                                "book tab={} ink={} marks={}/{} raw={}/{} cap={} master={} matched={:?} rows={} reason={}\n",
+                                diag.tab, diag.tab_ink, diag.blue_marks, diag.gold_marks,
+                                diag.raw_blue, diag.raw_gold, diag.dropped_by_cap, diag.master_marks,
+                                diag.matched, diag.rows, diag.reason
+                            ),
+                            save_local: debug_on,
+                            upload_reason: up_reason.map(str::to_string),
+                            upload_site: up_reason.map(|_| debug_site.clone()),
+                            upload_json_meta: up_reason.map(|_| serde_json::json!({
+                                "kind": "book",
+                                "tab": diag.tab,
+                                "tab_ink": diag.tab_ink,
+                                "blue_marks": diag.blue_marks,
+                                "gold_marks": diag.gold_marks,
+                                "raw_blue": diag.raw_blue,
+                                "raw_gold": diag.raw_gold,
+                                "dropped_by_cap": diag.dropped_by_cap,
+                                "master_marks": diag.master_marks,
+                                "matched": diag.matched,
+                                "rows": diag.rows,
+                                "reason": diag.reason,
+                                "w": shot.w,
+                                "h": shot.h,
+                            })),
+                        });
+                    }
+                }
                 if ui_chg {
                     changed = true;
                 }
@@ -700,12 +912,17 @@ fn worker_loop(
                         ru,
                     );
                     let line = format!(
-                        "exped3 scan #{scan_seq} action={action:?} target={:?} plaques={} tab={} marks={}/{} tier={} shift={:?} matched={:?} pending={:?} outcome={} runes=[{}]",
+                        "exped3 scan #{scan_seq} action={action:?} target={:?} plaques={} tab={} ink={} marks={}/{} raw={}/{} cap={} master={} tier={} shift={:?} matched={:?} pending={:?} outcome={} runes=[{}]",
                         diag.target,
                         diag.plaques,
                         diag.tab,
+                        diag.tab_ink,
                         diag.blue_marks,
                         diag.gold_marks,
+                        diag.raw_blue,
+                        diag.raw_gold,
+                        diag.dropped_by_cap,
+                        diag.master_marks,
                         diag.tier,
                         diag.shift,
                         diag.matched,
@@ -714,7 +931,8 @@ fn worker_loop(
                         diag.runes.join(",")
                     );
                     log(&line);
-                    if debug_on {
+                    let up_reason = if debug_upload { dispute_reason_scan(&diag) } else { None };
+                    if debug_on || up_reason.is_some() {
                         if let Some(dtx) = &debug_tx {
                             let _ = dtx.try_send(DebugDump {
                                 seq: scan_seq,
@@ -722,6 +940,33 @@ fn worker_loop(
                                 h: shot.h,
                                 bgra: shot.px,
                                 meta: format!("{line}\ncursor=({},{})\nex={ex:?}\n", x - game_rect.left, y - game_rect.top),
+                                save_local: debug_on,
+                                upload_reason: up_reason.map(str::to_string),
+                                upload_site: up_reason.map(|_| debug_site.clone()),
+                                upload_json_meta: up_reason.map(|_| serde_json::json!({
+                                    "kind": "scan",
+                                    "seq": scan_seq,
+                                    "action": format!("{action:?}"),
+                                    "target": diag.target,
+                                    "plaques": diag.plaques,
+                                    "tab": diag.tab,
+                                    "tab_ink": diag.tab_ink,
+                                    "blue_marks": diag.blue_marks,
+                                    "gold_marks": diag.gold_marks,
+                                    "raw_blue": diag.raw_blue,
+                                    "raw_gold": diag.raw_gold,
+                                    "dropped_by_cap": diag.dropped_by_cap,
+                                    "master_marks": diag.master_marks,
+                                    "tier": diag.tier,
+                                    "shift": diag.shift,
+                                    "matched": diag.matched,
+                                    "pending": diag.pending,
+                                    "outcome": diag.outcome,
+                                    "runes": diag.runes,
+                                    "cursor": [x - game_rect.left, y - game_rect.top],
+                                    "w": shot.w,
+                                    "h": shot.h,
+                                })),
                             });
                         }
                     }

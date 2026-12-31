@@ -5297,19 +5297,19 @@ fn uniq_v2_estimate_matrix_guards() {
     // high_missing NEVER gets trust 3 (forces trust 1 + chip)
     let qs_miss = make_q(5.0, 5.0, true, 30, true);
     let e_miss = estimate_unique(&pack, &qs_miss, "L", &pl, &det, 300.0, 10100).unwrap();
-    assert_eq!((e_miss.trust, e_miss.prefix), (1, "≥ "));
+    assert_eq!((e_miss.trust, e_miss.prefix), (1, "≈ "));
     assert!(!e_miss.chips.is_empty());
     // Double corrupted forces trust 1 + chip
     let mut dc = det.clone();
     dc.corrupted = true;
     dc.double_corrupted = true;
     let e_dc = estimate_unique(&pack, &qs, "L", &pl, &dc, 300.0, 10100).unwrap();
-    assert_eq!((e_dc.trust, e_dc.prefix), (1, "≥ "));
+    assert_eq!((e_dc.trust, e_dc.prefix), (1, "≈ "));
     // Extra socket forces trust 1 + chip
     let mut sock = det.clone();
     sock.sockets = 1;
     let e_sock = estimate_unique(&pack, &qs, "L", &pl, &sock, 300.0, 10100).unwrap();
-    assert_eq!((e_sock.trust, e_sock.prefix), (1, "≥ "));
+    assert_eq!((e_sock.trust, e_sock.prefix), (1, "≈ "));
     // Wide unique without detailed shows range with trust 1
     let qs_wide = make_q(20.0, 400.0, false, 40, true);
     let e_wide = estimate_unique(&pack, &qs_wide, "L", &pl, &base_it, 300.0, 10100).unwrap();
@@ -5780,10 +5780,10 @@ fn unique_1div_wall_effective_ceiling_ritual_and_learn() {
         assert!(e.market_ceiling_cut, "ceiling_cut must survive divine drift live_div={live_div}");
         assert!(e.roll_pct.is_some(), "roll bar must stay visible when ceiling_cut with mid");
         assert!(e.market_high < 12.0 && e.ex <= 12.0, "price must stay capped near mid, got ex={} mhi={}", e.ex, e.market_high);
-        assert_eq!((e.prefix, e.is_range, e.trust), ("≥ ", false, 1));
+        assert_eq!((e.prefix, e.is_range, e.trust), ("≈ ", false, 1));
     }
 
-    // Branch 5a (has_spike: u_max=0.75, u_k=0.50) -> open range without "≥ " prefix, disp_hi_plus = true.
+    // Branch 5a (has_spike: u_max=0.75, u_k=0.50) -> clean range without "≥ " or "+".
     let aur_spike = parse(
         &pack,
         "Item Class: Gloves\nRarity: Unique\nAurseize\nLayered Gauntlets\n--------\nItem Level: 80\n--------\n{ Unique Modifier }\n55(40-60)% increased Armour and Evasion\n45(40-50)% increased Rarity of Items found\n",
@@ -5791,13 +5791,13 @@ fn unique_1div_wall_effective_ceiling_ritual_and_learn() {
     .unwrap();
     let aur_spike_plan = plan(&pack, &aur_spike, 0.1, None);
     let e_spike = estimate_unique(&pack, &qs, "L", &aur_spike_plan, &aur_spike, 379.0, 10_100).unwrap();
-    assert_eq!((e_spike.prefix, e_spike.is_range, e_spike.disp_hi_plus, e_spike.trust), ("", true, true, 1));
+    assert_eq!((e_spike.prefix, e_spike.is_range, e_spike.disp_hi_plus, e_spike.trust), ("", true, false, 1));
 
-    // Ctrl+C (!detailed) on Aurseize -> Branch 4 open range `1 – 7,5+ ex` (disp_hi_plus = true).
+    // Ctrl+C (!detailed) on Aurseize -> Branch 4 clean range `1 – 7,5 ex` (disp_hi_plus = false).
     let mut aur_brief = aur_det.clone();
     aur_brief.detailed = false;
     let e_brief = estimate_unique(&pack, &qs, "L", &aur_plan, &aur_brief, 379.0, 10_100).unwrap();
-    assert!(e_brief.is_range && e_brief.disp_hi_plus && e_brief.market_ceiling_cut && e_brief.high < 8.0);
+    assert!(e_brief.is_range && !e_brief.disp_hi_plus && e_brief.market_ceiling_cut && e_brief.high < 8.0);
 
     // Unidentified with ceiling_cut (both Path 2 raw and Path 1 server-suppressed) -> None.
     let mut aur_unid = aur_det.clone();
@@ -5820,11 +5820,11 @@ fn unique_1div_wall_effective_ceiling_ritual_and_learn() {
     let mut ako_det = ako_it.clone();
     ako_det.detailed = true;
     let e_ako = estimate_unique(&pack, &qs, "L", &ako_plan, &ako_det, 378.4, 10_100).unwrap();
-    assert_eq!((e_ako.prefix, e_ako.trust, e_ako.is_range, e_ako.market_ceiling_cut), ("≥ ", 1, false, true));
+    assert_eq!((e_ako.prefix, e_ako.trust, e_ako.is_range, e_ako.market_ceiling_cut), ("≈ ", 1, false, true));
     let mut ako_cor = ako_det.clone();
     ako_cor.corrupted = true;
     let e_ako_cor = estimate_unique(&pack, &qs, "L", &ako_plan, &ako_cor, 378.4, 10_100).unwrap();
-    assert_eq!((e_ako_cor.prefix, e_ako_cor.trust), ("≥ ", 1));
+    assert_eq!((e_ako_cor.prefix, e_ako_cor.trust), ("≈ ", 1));
     assert!(e_ako_cor.chips.iter().any(|c| c.contains("Corrupted") || c.contains("Осквернено")));
 
     // 4. Ritual rewards(): worth() ranking & tags::ritual() formatting.
@@ -5846,8 +5846,8 @@ fn unique_1div_wall_effective_ceiling_ritual_and_learn() {
     let tags = ritual_tags(&r, &[], &mkt, (0.0, 0.0, 64.0));
     let t_aur = tags.iter().find(|t| t.on.0 == 0.0).unwrap();
     let t_ako = tags.iter().find(|t| t.on.0 == 64.0).unwrap();
-    assert_eq!(t_aur.lines, vec![("1–7,5+".into(), "ex")]);
-    assert_eq!(t_ako.lines, vec![("1+".into(), "ex")]);
+    assert_eq!(t_aur.lines, vec![("1–7,5".into(), "ex")]);
+    assert_eq!(t_ako.lines, vec![("1".into(), "ex")]);
 
     // 5. Quotes::learn() guard against high_stale quotes (never resurrect 1 ex – 1 div!).
     let mut ql = Quotes::default();

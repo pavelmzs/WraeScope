@@ -1693,7 +1693,7 @@ impl Panel {
                 if e.is_range {
                     let ((lo, lu), (hi, hu)) = pretty_pair(e.low, e.high, e.divine);
                     if (&lo, lu) == (&hi, hu) {
-                        self.big(c, r, e.low, e.divine, if e.disp_hi_plus { "≥ " } else { "≈ " });
+                        self.big(c, r, e.low, e.divine, "≈ ");
                     } else {
                         let hi_s = if e.disp_hi_plus { format!("{hi}+") } else { hi };
                         let mut f = if !wide && lu != hu { st.font(22.0, true) } else { st.font(25.0, true) };
@@ -1779,9 +1779,7 @@ impl Panel {
                 let ((mlo, mlu), (mhi, mhu)) = pretty_pair(e.market_low, e.market_high, e.divine);
                 let same_mkt = (&mlo, mlu) == (&mhi, mhu) || (e.market_ceiling_cut && e.market_high <= e.market_low * 1.05);
                 let mhi_disp = if same_mkt && e.market_ceiling_cut {
-                    format!("{mlo}+")
-                } else if e.market_ceiling_cut {
-                    format!("{mhi}+")
+                    mlo.clone()
                 } else {
                     mhi
                 };
@@ -2489,7 +2487,7 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
             .iter()
             .map(|g| {
                 let wide_p = g.price.is_some_and(|p| is_wide(g, p));
-                let extra = if g.draft && wide_p { 20.0 } else if g.ceiling_cut { 8.0 } else { 0.0 };
+                let extra = if g.draft && wide_p { 20.0 } else { 0.0 };
                 let pad = (if wide_p { 150.0 + extra } else { 84.0 + extra }) * st.fs().max(1.0);
                 let room = (right - left_in - pad).max(90.0);
                 (room, c.measure(&g.name, font, room, true).1.max((18.0 * hk).round()) + 8.0)
@@ -2506,7 +2504,7 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
             match g.price {
                 Some((low, high)) if is_wide(g, (low, high)) => {
                     let ((va, ua), (vb, ub)) = pretty_pair(low, high, m.divine);
-                    let vb_s = if g.ceiling_cut { format!("{vb}+") } else { vb.clone() };
+                    let vb_s = vb.clone();
                     let lx = if (&va, ua) == (&vb, ub) {
                         coins_val(c, st, &vb_s, ub, right, line, line_h, tint)
                     } else {
@@ -2527,8 +2525,7 @@ fn ritual_rows(c: &mut Canvas, st: UiStyle, list: &[crate::uniq::Reward], strang
                     }
                 }
                 Some((p, _)) if g.ceiling_cut => {
-                    let (v, u) = pretty(p, m.divine);
-                    let x = coins_val(c, st, &format!("{v}+"), u, right, line, line_h, tint);
+                    let x = coins(c, st, p, m.divine, right, line, line_h, tint);
                     if g.draft {
                         let dw = (20.0 * st.fs().max(1.0)).round();
                         c.text("от", f_small, Rect::new(x - dw - 4.0, line, dw, line_h), Align::Right, false, DIM);

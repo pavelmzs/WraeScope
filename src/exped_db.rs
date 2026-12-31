@@ -172,6 +172,30 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// В базе обе иконки синие. На табличках в игре у них свои цвета,
+/// независимо от короны и усиления. Меняем только RGBA для отрисовки.
+fn display_sprite(code: &str, src: &[u8]) -> Img {
+    let mut px = src.to_vec();
+    if matches!(code, "RemnantRuneOpulent" | "RemnantRuneWisdom") {
+        for c in px.chunks_exact_mut(4) {
+            let (r, g, b) = (c[0], c[1], c[2]);
+            if c[3] == 0 || b <= r || b <= g {
+                continue;
+            }
+            // Сохраняем градации яркости, блики и прозрачность контура.
+            let mix = |a: u8, b: u8| ((3 * a as u16 + b as u16) / 4) as u8;
+            let rgb = if code == "RemnantRuneOpulent" {
+                [b, mix(g, b), mix(r, g)]
+            } else {
+                let light = mix(b, r);
+                [light, light, mix(b, g)]
+            };
+            c[..3].copy_from_slice(&rgb);
+        }
+    }
+    Img { w: SPRITE_SIZE, h: SPRITE_SIZE, px }
+}
+
 fn make_greyscale(src: &[u8]) -> Img {
     let mut px = Vec::with_capacity(src.len());
     for c in src.chunks_exact(4) {
@@ -254,7 +278,7 @@ pub fn parse_bytes(data: &[u8]) -> Result<ExpedDb, String> {
         }
 
         let sprite_bytes = r.take(SPRITE_RGBA_LEN)?;
-        let sprite = Img { w: SPRITE_SIZE, h: SPRITE_SIZE, px: sprite_bytes.to_vec() };
+        let sprite = display_sprite(&code, sprite_bytes);
         let sprite_grey = make_greyscale(sprite_bytes);
 
         by_hash.insert(code_hash, i);
@@ -304,6 +328,30 @@ pub fn load_bytes(override_bytes: Option<&[u8]>) -> (ExpedDb, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_colors_match_expedition_plaques() {
+        let (db, _) = load_bytes(None);
+        let color = |code: &str| {
+            let mut rgb = [0u32; 3];
+            let mut count = 0;
+            for p in db.get_by_code(code).unwrap().sprite.px.chunks_exact(4) {
+                if p[3] > 160 {
+                    for i in 0..3 { rgb[i] += p[i] as u32; }
+                    count += 1;
+                }
+            }
+            rgb.map(|v| v / count)
+        };
+        let [r, g, b] = color("RemnantRuneOpulent");
+        assert!(r > g + 25 && g > b + 30);
+        let [r, g, b] = color("RemnantRuneWisdom");
+        assert!(r > 160 && r.abs_diff(g) < 8 && r.abs_diff(b) < 25);
+        let [r, g, b] = color("RemnantRuneFire");
+        assert!(b > g && g > r);
+        let [r, g, b] = color("RemnantRareRuneTime");
+        assert!(b > r && r > g);
+    }
 
     #[test]
     fn embedded_loads_and_has_valid_runes() {

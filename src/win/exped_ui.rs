@@ -62,14 +62,18 @@ const GAP: f32 = 5.0;
 pub struct ExpedCfg {
     pub hotkey: String,
     pub scan: String,
+    pub add: String,
+    pub pick: String,
     pub middle: bool,
     pub lang: ExpedLang,
     pub debug: bool,
+    /// Opt-in upload of disputed Expedition screenshots (may include game chat/nickname).
+    pub debug_upload: bool,
 }
 
 impl Default for ExpedCfg {
     fn default() -> Self {
-        Self { hotkey: "Alt+X".into(), scan: "F7".into(), middle: true, lang: ExpedLang::Auto, debug: false }
+        Self { hotkey: "Alt+X".into(), scan: "F7".into(), add: "Shift+F7".into(), pick: "Ctrl+F7".into(), middle: true, lang: ExpedLang::Auto, debug: false, debug_upload: false }
     }
 }
 
@@ -79,46 +83,64 @@ impl ExpedCfg {
     }
 
     pub fn load() -> Self {
+        Self::parse(&std::fs::read(Self::path()).map(|b| settings::decode(&b)).unwrap_or_default())
+    }
+
+    pub(super) fn parse(text: &str) -> Self {
         let mut cfg = Self::default();
-        if let Ok(text) = std::fs::read_to_string(Self::path()) {
-            for line in text.lines() {
-                let l = line.trim();
-                if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
-                    continue;
-                }
-                if let Some((k, v)) = l.split_once('=') {
-                    match k.trim().to_ascii_lowercase().as_str() {
-                        "expedition_hotkey" | "hotkey" => {
-                            let val = v.trim();
-                            if !val.is_empty() {
-                                cfg.hotkey = val.to_string();
-                            }
+        let (mut add, mut pick) = (None, None);
+        for line in text.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = l.split_once('=') {
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "expedition_hotkey" | "hotkey" => {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            cfg.hotkey = val.to_string();
                         }
-                        "expedition_middle" => cfg.middle = !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0"),
-                        "expedition_debug" => cfg.debug = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "on" | "1"),
-                        "expedition_scan" if !v.trim().is_empty() => cfg.scan = v.trim().to_string(),
-                        "expedition_lang" | "lang" => cfg.lang = ExpedLang::parse(v),
-                        _ => {}
                     }
+                    "expedition_middle" => cfg.middle = !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0"),
+                    "expedition_debug" => cfg.debug = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "on" | "1"),
+                    "expedition_debug_upload" => cfg.debug_upload = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "on" | "1"),
+                    "expedition_scan" if !v.trim().is_empty() => cfg.scan = v.trim().to_string(),
+                    "expedition_add" if !v.trim().is_empty() => add = Some(v.trim().to_owned()),
+                    "expedition_pick" if !v.trim().is_empty() => pick = Some(v.trim().to_owned()),
+                    "expedition_lang" | "lang" => cfg.lang = ExpedLang::parse(v),
+                    _ => {}
                 }
             }
         }
+        // Старые настройки задавали только основную клавишу сканирования.
+        cfg.add = add.unwrap_or_else(|| format!("Shift+{}", cfg.scan));
+        cfg.pick = pick.unwrap_or_else(|| format!("Ctrl+{}", cfg.scan));
         cfg
     }
-
-    pub fn save(&self) {
-        let body = format!(
-            "# Настройки режима большой экспедиции (Beta)\n# Внимание: expedition_debug = true сохраняет полные ручные снимки окна игры на диск (могут содержать чат и имена игроков).\nexpedition_hotkey = {}\nexpedition_scan = {}\nexpedition_middle = {}\nexpedition_lang = {}\nexpedition_debug = {}\n",
-            self.hotkey, self.scan, self.middle,
-            self.lang.code(),
-            self.debug
-        );
-        let p = Self::path();
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &p).is_err() {
-            let _ = std::fs::write(&p, &body);
-            let _ = std::fs::remove_file(&tmp);
+    pub fn set_debug_upload(on: bool) {
+        let path = Self::path();
+        let existing = std::fs::read(&path).map(|b| settings::decode(&b)).unwrap_or_default();
+        let mut out = String::new();
+        let mut found = false;
+        for line in existing.lines() {
+            if let Some((k, _)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("expedition_debug_upload") {
+                    out.push_str(&format!("expedition_debug_upload = {}\r\n", if on { "true" } else { "false" }));
+                    found = true;
+                    continue;
+                }
+            }
+            out.push_str(line);
+            out.push_str("\r\n");
         }
+        if !found {
+            out.push_str(&format!("expedition_debug_upload = {}\r\n", if on { "true" } else { "false" }));
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, out.as_bytes());
     }
 }
 
@@ -126,6 +148,7 @@ impl ExpedCfg {
 enum BtnId {
     Undo,
     Reset,
+    Upload,
     Monitor,
     Rows,
     Collapse,
@@ -151,7 +174,7 @@ struct Strip {
 
 impl Strip {
     const START: f32 = 140.0;
-    const ACTIONS: f32 = 6.0 + 7.0 * (28.0 + GAP);
+    const ACTIONS: f32 = 6.0 + 8.0 * (28.0 + GAP);
     const BADGE: f32 = 6.0;
 
     fn new(tiles: usize, duplicates: usize, limit: f32) -> Self {
@@ -203,6 +226,12 @@ fn draw_icon(c: &Canvas, id: BtnId, r: Rect, color: Color) {
             line(a, a, sign * 1., a);
             line(a, a, sign * 2., sign * 2.);
         },
+        BtnId::Upload => {
+            line(0., 6., 0., -5.);
+            line(0., -5., -4., -1.);
+            line(0., -5., 4., -1.);
+            line(-5., 7., 5., 7.);
+        }
         BtnId::Close => {
             line(-5., -5., 5., 5.);
             line(-5., 5., 5., -5.);
@@ -677,6 +706,7 @@ impl ExpedOverlay {
         button(BtnId::Close, 28.0, "×", true, if self.hover_btn == Some(BtnId::Close) { DUP_RED } else { TEXT });
         if mini {
             button(BtnId::Collapse, 28.0, "", true, RUNE_TEAL);
+            button(BtnId::Upload, 28.0, "", true, if self.cfg.debug_upload { GOLD } else { DIM });
             button(BtnId::Monitor, 28.0, "", self.layout.multiple, TEXT);
             button(BtnId::Reset, 28.0, "", armed && view.mine_count > 0 && !choosing, DUP_RED);
             button(BtnId::Undo, 28.0, "", armed && (view.manual.undo || choosing), TEXT);
@@ -684,6 +714,7 @@ impl ExpedOverlay {
             button(BtnId::Add, 28.0, "", armed, if choosing || self.force_new { GOLD } else { RUNE_TEAL });
         } else {
             button(BtnId::Collapse, 48.0, if ru { "Мини" } else { "Mini" }, true, RUNE_TEAL);
+            button(BtnId::Upload, 28.0, "↑", true, if self.cfg.debug_upload { GOLD } else { DIM });
             if self.layout.multiple {
                 button(BtnId::Monitor, 66.0, if ru { "Экран →" } else { "Screen →" }, true, TEXT);
             }
@@ -1038,6 +1069,14 @@ impl ExpedOverlay {
                     BtnId::Undo if choosing => ("Отменить выбор", "Cancel choice"),
                     BtnId::Undo => ("Отменить последнее изменение", "Undo last change"),
                     BtnId::Reset => ("Очистить коллекцию этой карты", "Clear this map’s collection"),
+                    BtnId::Upload if self.cfg.debug_upload => (
+                        "Сбор спорных снимков ВКЛ (может включать чат/ник) · нажмите, чтобы выключить",
+                        "Disputed screenshot upload ON (may include chat/name) · click to disable",
+                    ),
+                    BtnId::Upload => (
+                        "Отправлять спорные снимки для отладки (может включать чат/ник)",
+                        "Upload disputed screenshots for debugging (may include chat/name)",
+                    ),
                     BtnId::Monitor if !self.layout.multiple => ("Нет второго монитора", "No other display connected"),
                     BtnId::Monitor => ("Перенести на следующий монитор", "Move to next display"),
                     BtnId::Collapse => ("Развернуть коллекцию", "Expand collection"),
@@ -1224,6 +1263,15 @@ impl ExpedOverlay {
                 BtnId::Add => (self.owner_send)(ExpedCmd::AddChoice),
                 BtnId::Undo => (self.owner_send)(ExpedCmd::ManualUndo),
                 BtnId::Reset => (self.owner_send)(ExpedCmd::ManualReset),
+                BtnId::Upload => {
+                    self.cfg.debug_upload = !self.cfg.debug_upload;
+                    ExpedCfg::set_debug_upload(self.cfg.debug_upload);
+                    (self.owner_send)(ExpedCmd::SetDebugUpload {
+                        on: self.cfg.debug_upload,
+                        site: config::Config::load().site,
+                    });
+                    self.redraw_tip();
+                }
                 BtnId::Monitor => {
                     self.layout.cycle(self.last_game_hwnd);
                     self.layout_changed();

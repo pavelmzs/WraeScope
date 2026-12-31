@@ -10,6 +10,7 @@ mod demo;
 mod exped_ui;
 #[path = "exped_manual.rs"]
 mod exped_worker;
+mod hotkeys;
 mod input;
 mod marks;
 mod net;
@@ -1413,7 +1414,7 @@ impl App {
     }
 
     fn take_esc(&mut self) {
-        if !self.esc {
+        if !self.esc && !self.tray_menu.editing_keys() {
             self.esc = unsafe { RegisterHotKey(Some(self.hwnd), HOT_ESC, MOD_NOREPEAT, VK_ESCAPE.0 as u32) }.is_ok();
         }
     }
@@ -2342,8 +2343,9 @@ impl App {
             self.game = f;
             self.sync_exped_game_rect();
         }
-        self.relic_keys(is_game(f) && self.exped_ui.editable());
-        let want = !self.cfg.only_in_game || is_game(f) || (mine && self.hot);
+        let editing = self.tray_menu.editing_keys();
+        self.relic_keys(!editing && is_game(f) && self.exped_ui.editable());
+        let want = !editing && (!self.cfg.only_in_game || is_game(f) || (mine && self.hot));
         if want != self.hot {
             unsafe {
                 if want {
@@ -2360,7 +2362,7 @@ impl App {
                 }
             }
         }
-        let want_exped = !self.cfg.only_in_game || is_game(f) || (mine && self.exped_hot);
+        let want_exped = !editing && (!self.cfg.only_in_game || is_game(f) || (mine && self.exped_hot));
         if want_exped != self.exped_hot {
             unsafe {
                 if want_exped {
@@ -2368,7 +2370,7 @@ impl App {
                         self.exped_hot = RegisterHotKey(Some(self.hwnd), HOT_EXPED, m, k).is_ok();
                         if !self.exped_hot && !self.exped_warned {
                             self.exped_warned = true;
-                            self.balloon("Клавиша экспедиции занята", &format!("{} уже используется другой программой. Смени её в expedition.ini.", self.exped_ui.cfg.hotkey));
+                            self.balloon("Клавиша экспедиции занята", &format!("{} уже используется другой программой. Открой «Горячие клавиши» в трее.", self.exped_ui.cfg.hotkey));
                         }
                     }
                 } else {
@@ -2440,18 +2442,21 @@ impl App {
         self.exped_ui.scan_label.clear();
         for candidate in [key.as_str(), "F7", "F6"] {
             let Some((mods, code)) = input::parse_hotkey(candidate) else { continue };
+            // Резервная клавиша не должна занимать назначение другого действия.
+            if candidate != key && [&self.exped_ui.cfg.add, &self.exped_ui.cfg.pick, &self.cfg.hotkey, &self.exped_ui.cfg.hotkey]
+                .iter().any(|v| input::parse_hotkey(v) == Some((mods, code))) { continue; }
             if let Err(err) = unsafe { RegisterHotKey(Some(self.hwnd), HOT_RELIC, mods, code) } {
                 log(&format!("Экспедиция · {candidate} недоступна ({err})"));
                 continue;
             }
             self.exped_ui.scan_label = candidate.to_owned();
-            for (id, extra, name) in [(1, MOD_SHIFT, "Shift"), (2, MOD_CONTROL, "Ctrl")] {
-                if mods.contains(extra) { continue; }
-                if unsafe { RegisterHotKey(Some(self.hwnd), HOT_RELIC + id, mods | extra, code) }.is_err() {
-                    self.balloon("Экспедиция", &format!("{name}+{candidate} занято"));
-                }
-            }
             break;
+        }
+        for (id, name) in [(1, self.exped_ui.cfg.add.clone()), (2, self.exped_ui.cfg.pick.clone())] {
+            let Some((mods, code)) = input::parse_hotkey(&name) else { continue };
+            if unsafe { RegisterHotKey(Some(self.hwnd), HOT_RELIC + id, mods, code) }.is_err() {
+                self.balloon("Экспедиция", &format!("{name} занято. Открой «Горячие клавиши» в трее."));
+            }
         }
         self.exped_ui.redraw();
     }
@@ -2480,6 +2485,22 @@ impl App {
         }
     }
 
+    fn release_bindings(&mut self) {
+        unsafe {
+            if self.hot {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOT_CHECK);
+            }
+            if self.exped_hot {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOT_EXPED);
+            }
+        }
+        self.hot = false;
+        self.warned = false;
+        self.exped_hot = false;
+        self.exped_warned = false;
+        self.relic_keys(false);
+    }
+
     fn reload(&mut self) {
         let mut wanted_channel = None;
         self.cfg = match Config::load() {
@@ -2497,23 +2518,15 @@ impl App {
             }
         };
         self.refresh_channel_state();
-        unsafe {
-            if self.hot {
-                let _ = UnregisterHotKey(Some(self.hwnd), HOT_CHECK);
-            }
-            if self.exped_hot {
-                let _ = UnregisterHotKey(Some(self.hwnd), HOT_EXPED);
-            }
-        }
-        self.hot = false;
-        self.warned = false;
-        self.exped_hot = false;
-        self.exped_warned = false;
-        self.relic_keys(false);
+        self.release_bindings();
         self.exped_ui.cfg = exped_ui::ExpedCfg::load();
         if let Some(w) = &self.exped_worker {
             w.send(exped_worker::ExpedCmd::SetLang(self.exped_ui.cfg.lang));
             w.send(exped_worker::ExpedCmd::SetDebug(self.exped_ui.cfg.debug));
+            w.send(exped_worker::ExpedCmd::SetDebugUpload {
+                on: self.exped_ui.cfg.debug_upload,
+                site: self.cfg.site.clone(),
+            });
         }
         if input::parse_hotkey(&self.cfg.hotkey).is_none() {
             self.balloon("Не понял горячую клавишу", "Включил Alt+E. Примеры: Alt+E, Ctrl+D, F4.");
@@ -2587,6 +2600,7 @@ impl App {
             self.area()
         };
         MenuSnap {
+            bindings: hotkeys::Bindings::from_config(&self.cfg, &self.exped_ui.cfg),
             channel: self.channel,
             version_text: crate::update::VERSION.to_string(),
             source_enabled: crate::update::source().is_some(),
@@ -2642,6 +2656,24 @@ impl App {
 
     fn handle_menu_event(&mut self, ev: MenuEvent) {
         match ev {
+            MenuEvent::KeysChanged(keys) => {
+                // Возврат фокуса игре мог успеть зарегистрировать старые сочетания.
+                self.release_bindings();
+                keys.apply(&mut self.cfg, &mut self.exped_ui.cfg);
+                self.panel.hotkey = self.cfg.hotkey.clone();
+                self.exped_ui.scan_label = self.exped_ui.cfg.scan.clone();
+                self.tray(NIM_MODIFY, None);
+                self.exped_ui.redraw();
+                self.redraw();
+            }
+            MenuEvent::KeysFocus => {
+                if self.tray_menu.editing_keys() {
+                    self.free_esc();
+                } else if self.visible && !self.behind {
+                    self.take_esc();
+                }
+                self.foreground();
+            }
             MenuEvent::Closed => {
                 // Снимаем старые биты 0x0001 клавиш, чтобы закрытие меню не спрятало оверлей.
                 unsafe {
@@ -3279,6 +3311,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
     let k = app.scale();
     let at = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as f32 / k, (lp.0 >> 16 & 0xFFFF) as i16 as f32 / k);
     match m {
+        WM_HOTKEY if app.tray_menu.editing_keys() => return LRESULT(0),
         WM_HOTKEY if wp.0 as i32 == HOT_CHECK => {
             if app.tray_menu.is_open() {
                 app.tray_menu.close(CloseReason::OutsideClick, false);
@@ -3320,7 +3353,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         m if m == exped_worker::WM_EXPED_STATE => {
             if let Some(view) = app.exped_worker.as_ref().and_then(|w| w.take_view()) {
                 app.exped_ui.set_view(view, app.game, app.front);
-                app.relic_keys(app.exped_ui.editable() && is_game(GetForegroundWindow()));
+                app.relic_keys(!app.tray_menu.editing_keys() && app.exped_ui.editable() && is_game(GetForegroundWindow()));
                 app.sync_exped_rects();
             }
         }
@@ -3609,6 +3642,10 @@ pub fn run() {
         let exped_cfg = exped_ui::ExpedCfg::load();
         let exped_worker_inst = exped_worker::ExpedWorker::start(hwnd, exped_cfg.lang);
         exped_worker_inst.send(exped_worker::ExpedCmd::SetDebug(exped_cfg.debug));
+        exped_worker_inst.send(exped_worker::ExpedCmd::SetDebugUpload {
+            on: exped_cfg.debug_upload,
+            site: cfg.site.clone(),
+        });
         let exped_db = exped_worker_inst.db.clone();
         let exped_tx_clone = {
             // Безопасная отправка команд из UI-коллбэка `ExpedOverlay` через hwnd->App
