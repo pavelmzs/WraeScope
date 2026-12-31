@@ -3,6 +3,12 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod eval;
+mod exped;
+mod exped_atlas;
+mod exped_book;
+mod exped_db;
+mod exped_log;
+mod exped_vision;
 mod field;
 mod helper;
 mod icons;

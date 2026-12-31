@@ -99,7 +99,8 @@ pub struct Canvas {
     /// Буквы и размеры уже встречавшихся надписей. DirectWrite — самая медленная часть кадра,
     /// а при движении мыши меняются только цвета.
     texts: HashMap<TextKey, Rc<Vec<Mask>>>,
-    sizes: HashMap<(String, u32, bool, bool, u32), (f32, f32)>,
+    sizes: HashMap<(String, u32, bool, bool, u32, u32), (f32, f32)>,
+    clips: Vec<[i32; 4]>,
     dw: IDWriteFactory,
     dc: HDC,
     bmp: HBITMAP,
@@ -121,6 +122,7 @@ impl Canvas {
                 back: None,
                 texts: HashMap::new(),
                 sizes: HashMap::new(),
+                clips: Vec::new(),
                 dw: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 dc: CreateCompatibleDC(None),
                 bmp: HBITMAP::default(),
@@ -313,7 +315,23 @@ impl Canvas {
         let i = |v: f32, max: i32| ((v * k).round() as i32).clamp(0, max);
         self.px.clip = [i(r.x, w), i(r.y, h), i(r.x + r.w, w), i(r.y + r.h, h)];
     }
+    /// Вложенный клип: пересекает `r` с текущим `self.px.clip` и сохраняет прежний на стеке.
+    pub fn push_clip(&mut self, r: Rect) {
+        self.clips.push(self.px.clip);
+        let k = self.k;
+        let (w, h) = (self.px.w, self.px.h);
+        let i = |v: f32, max: i32| ((v * k).round() as i32).clamp(0, max);
+        let next = [i(r.x, w), i(r.y, h), i(r.x + r.w, w), i(r.y + r.h, h)];
+        let cur = self.px.clip;
+        self.px.clip = [cur[0].max(next[0]), cur[1].max(next[1]), cur[2].min(next[2]), cur[3].min(next[3])];
+    }
+    pub fn pop_clip(&mut self) {
+        if let Some(prev) = self.clips.pop() {
+            self.px.clip = prev;
+        }
+    }
     pub fn unclip(&mut self) {
+        self.clips.clear();
         self.px.clip = [0, 0, self.px.w, self.px.h];
     }
 
@@ -329,11 +347,11 @@ impl Canvas {
         Some(t)
     }
 
-    fn layout(&mut self, s: &str, f: Font, w: f32, wrap: bool) -> Option<IDWriteTextLayout> {
+    fn layout_h(&mut self, s: &str, f: Font, w: f32, wrap: bool, max_h: f32) -> Option<IDWriteTextLayout> {
         let u: Vec<u16> = s.encode_utf16().collect();
         let fmt = self.format(f)?;
         unsafe {
-            let l = self.dw.CreateTextLayout(&u, &fmt, w.max(1.0), 400.0).ok()?;
+            let l = self.dw.CreateTextLayout(&u, &fmt, w.max(1.0), max_h.max(1.0)).ok()?;
             let _ = l.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
             if !wrap {
                 if let Ok(sign) = self.dw.CreateEllipsisTrimmingSign(&fmt) {
@@ -344,13 +362,17 @@ impl Canvas {
         }
     }
 
-    /// Размер текста при данной ширине.
-    pub fn measure(&mut self, s: &str, f: Font, w: f32, wrap: bool) -> (f32, f32) {
-        let key = (s.to_string(), f.size.to_bits(), f.bold, wrap, w.to_bits());
+    fn layout(&mut self, s: &str, f: Font, w: f32, wrap: bool) -> Option<IDWriteTextLayout> {
+        self.layout_h(s, f, w, wrap, 16384.0)
+    }
+
+    /// Размер текста при данной ширине и максимальной высоте.
+    pub fn measure_max_h(&mut self, s: &str, f: Font, w: f32, wrap: bool, max_h: f32) -> (f32, f32) {
+        let key = (s.to_string(), f.size.to_bits(), f.bold, wrap, w.to_bits(), max_h.to_bits());
         if let Some(m) = self.sizes.get(&key) {
             return *m;
         }
-        let Some(l) = self.layout(s, f, w, wrap) else { return (0.0, f.size * 1.3) };
+        let Some(l) = self.layout_h(s, f, w, wrap, max_h) else { return (0.0, f.size * 1.3) };
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
             let _ = l.GetMetrics(&mut m);
@@ -361,6 +383,11 @@ impl Canvas {
         }
         self.sizes.insert(key, size);
         size
+    }
+
+    /// Размер текста при данной ширине.
+    pub fn measure(&mut self, s: &str, f: Font, w: f32, wrap: bool) -> (f32, f32) {
+        self.measure_max_h(s, f, w, wrap, 16384.0)
     }
 
     /// Текст по центру высоты прямоугольника. Одна строка обрезается многоточием.

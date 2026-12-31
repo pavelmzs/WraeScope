@@ -6,6 +6,10 @@ mod config;
 mod crash;
 #[cfg(feature = "demo")]
 mod demo;
+// Original exped_worker, exped_hook and exped_cap remain archived outside the module tree.
+mod exped_ui;
+#[path = "exped_manual.rs"]
+mod exped_worker;
 mod input;
 mod marks;
 mod net;
@@ -49,6 +53,8 @@ const WM_FOREGROUND: u32 = WM_APP + 3;
 const WM_MENU: u32 = WM_APP + 4;
 const HOT_CHECK: i32 = 1;
 const HOT_ESC: i32 = 2;
+const HOT_EXPED: i32 = 3;
+const HOT_RELIC: i32 = 4;
 const HOT_EDIT: i32 = 100;
 const PLAIN: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0);
 /// Клавиши ввода числа: верхний ряд, цифровой блок, точка, запятая, минус, правка, выделение и буфер.
@@ -185,6 +191,12 @@ struct App {
     helper_ip_usage: Option<(usize, usize)>,
     /// Момент последнего действия игрока (для окна тишины 90 с).
     last_user_activity: Instant,
+    /// Фоновый актор и оверлей режима «Большая экспедиция».
+    exped_worker: Option<exped_worker::ExpedWorker>,
+    exped_ui: exped_ui::ExpedOverlay,
+    relic_keys: bool,
+    exped_hot: bool,
+    exped_warned: bool,
 }
 
 enum HelpPhase {
@@ -383,6 +395,11 @@ impl App {
         }
         let from_game = is_game(fg);
         let book = self.over_book();
+        // In collection mode the book uses one screen read. Do not send Ctrl+Alt+C first.
+        if book && from_game && self.relic_keys {
+            self.sync_exped_game_rect();
+            return self.list(true, at, "В этой области не видно книги экспедиции.".into());
+        }
         let trigger = input::parse_hotkey(&self.cfg.hotkey)
             .map(|(m, vk)| input::Trigger { vk, shift: m.contains(MOD_SHIFT) })
             .unwrap_or_default();
@@ -660,15 +677,26 @@ impl App {
         // свои окна не должны попасть на снимок и закрыть награды
         let ours = self.visible || !self.marks.is_empty();
         self.unmark();
-        let source = if ours {
+        let share_book = book && self.relic_keys && self.from_game;
+        let book_at = Instant::now();
+        let source = if ours || share_book {
             let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            if share_book { self.exped_ui.hide_for_capture(); }
             marks::settle();
             let shot = ocr::capture(a);
+            if share_book { self.exped_ui.seat(self.game, self.front, self.hwnd); }
             if self.visible {
                 let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
             }
             match shot {
-                Some(s) => ocr::Source::Ready(s),
+                Some(s) => {
+                    if share_book {
+                        if let Some(w) = &self.exped_worker {
+                            w.send(exped_worker::ExpedCmd::Book { shot:s.clone(), from_game: self.from_game, at: book_at });
+                        }
+                    }
+                    ocr::Source::Ready(s)
+                },
                 None => return self.listed(Err("Не удалось сделать снимок экрана.".into()), false, None),
             }
         } else {
@@ -1524,6 +1552,9 @@ impl App {
 
     /// `why` — для журнала: жалобы на закрытие без причины видно по нему.
     fn hide(&mut self, why: &str) {
+        if self.relic_keys && why != "щелчок по игре" {
+            if let Some(w) = &self.exped_worker { w.send(exped_worker::ExpedCmd::Cancel); }
+        }
         if !self.visible {
             return;
         }
@@ -2309,7 +2340,9 @@ impl App {
         let mine = pid == unsafe { GetCurrentProcessId() };
         if is_game(f) {
             self.game = f;
+            self.sync_exped_game_rect();
         }
+        self.relic_keys(is_game(f) && self.exped_ui.editable());
         let want = !self.cfg.only_in_game || is_game(f) || (mine && self.hot);
         if want != self.hot {
             unsafe {
@@ -2327,6 +2360,23 @@ impl App {
                 }
             }
         }
+        let want_exped = !self.cfg.only_in_game || is_game(f) || (mine && self.exped_hot);
+        if want_exped != self.exped_hot {
+            unsafe {
+                if want_exped {
+                    if let Some((m, k)) = input::parse_hotkey(&self.exped_ui.cfg.hotkey) {
+                        self.exped_hot = RegisterHotKey(Some(self.hwnd), HOT_EXPED, m, k).is_ok();
+                        if !self.exped_hot && !self.exped_warned {
+                            self.exped_warned = true;
+                            self.balloon("Клавиша экспедиции занята", &format!("{} уже используется другой программой. Смени её в expedition.ini.", self.exped_ui.cfg.hotkey));
+                        }
+                    }
+                } else {
+                    let _ = UnregisterHotKey(Some(self.hwnd), HOT_EXPED);
+                    self.exped_hot = false;
+                }
+            }
+        }
         if is_game(f) {
             self.from_game = true; // окно на экране вместе с игрой: дальше оно живёт только с ней
             if !self.front {
@@ -2339,6 +2389,94 @@ impl App {
             self.front = false;
         }
         self.seat();
+        self.exped_ui.seat(self.game, self.front, self.hwnd);
+        self.sync_exped_rects();
+    }
+
+    fn sync_exped_game_rect(&self) {
+        if self.game.is_invalid() {
+            return;
+        }
+        let Some(w) = &self.exped_worker else { return };
+        unsafe {
+            let mut r = RECT::default();
+            let mut pt = POINT::default();
+            if GetClientRect(self.game, &mut r).is_ok() && ClientToScreen(self.game, &mut pt).as_bool() {
+                let gr = RECT { left: pt.x, top: pt.y, right: pt.x + (r.right - r.left), bottom: pt.y + (r.bottom - r.top) };
+                w.send(exped_worker::ExpedCmd::DisplayChanged { game_hwnd: self.game.0 as isize, game_rect: gr });
+            }
+        }
+    }
+
+    fn sync_exped_rects(&self) {
+        let Some(w) = &self.exped_worker else { return };
+        let panel_rect = self.visible.then_some(crate::exped_vision::ExcludeRect {
+            x0: self.pos.0,
+            y0: self.pos.1,
+            x1: self.pos.0 + self.size.0,
+            y1: self.pos.1 + self.size.1,
+        });
+        w.send(exped_worker::ExpedCmd::OverlayRects([
+            self.exped_ui.screen_rect(),
+            panel_rect,
+            self.marks.screen_rect(),
+            self.exped_ui.tip_screen_rect(),
+            None,
+        ]));
+    }
+
+    fn relic_keys(&mut self, on: bool) {
+        if on == self.relic_keys { return; }
+        self.relic_keys = on;
+        self.marks.expedition(on);
+        if !on {
+            if let Some(w) = &self.exped_worker { w.send(exped_worker::ExpedCmd::Cancel); }
+            for id in HOT_RELIC..=HOT_RELIC + 2 {
+                let _ = unsafe { UnregisterHotKey(Some(self.hwnd), id) };
+            }
+            return;
+        }
+        let key = self.exped_ui.cfg.scan.clone();
+        self.exped_ui.scan_label.clear();
+        for candidate in [key.as_str(), "F7", "F6"] {
+            let Some((mods, code)) = input::parse_hotkey(candidate) else { continue };
+            if let Err(err) = unsafe { RegisterHotKey(Some(self.hwnd), HOT_RELIC, mods, code) } {
+                log(&format!("Экспедиция · {candidate} недоступна ({err})"));
+                continue;
+            }
+            self.exped_ui.scan_label = candidate.to_owned();
+            for (id, extra, name) in [(1, MOD_SHIFT, "Shift"), (2, MOD_CONTROL, "Ctrl")] {
+                if mods.contains(extra) { continue; }
+                if unsafe { RegisterHotKey(Some(self.hwnd), HOT_RELIC + id, mods | extra, code) }.is_err() {
+                    self.balloon("Экспедиция", &format!("{name}+{candidate} занято"));
+                }
+            }
+            break;
+        }
+        self.exped_ui.redraw();
+    }
+
+    fn scan_relic(&mut self, action: crate::exped::collection::Action, middle: bool) {
+        let mut pt = POINT::default();
+        if !self.relic_keys || !self.exped_ui.editable() || self.tray_menu.is_open()
+            || unsafe { GetForegroundWindow() != self.game || GetCursorPos(&mut pt).is_err() } {
+            return;
+        }
+        self.sync_exped_game_rect();
+        self.sync_exped_rects();
+        if let Some(w) = &self.exped_worker {
+            self.exped_ui.scan_count += 1;
+            let key = if middle { "СКМ" } else { &self.exped_ui.scan_label };
+            log(&format!("Экспедиция · снимок #{} · {key}", self.exped_ui.scan_count));
+            w.send(exped_worker::ExpedCmd::Scan { action, x: pt.x, y: pt.y, at: Instant::now() });
+        }
+    }
+
+    fn toggle_expedition(&mut self) {
+        self.sync_exped_game_rect();
+        if let Some(w) = &self.exped_worker {
+            w.send(exped_worker::ExpedCmd::Toggle);
+        }
     }
 
     fn reload(&mut self) {
@@ -2362,9 +2500,20 @@ impl App {
             if self.hot {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOT_CHECK);
             }
+            if self.exped_hot {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOT_EXPED);
+            }
         }
         self.hot = false;
         self.warned = false;
+        self.exped_hot = false;
+        self.exped_warned = false;
+        self.relic_keys(false);
+        self.exped_ui.cfg = exped_ui::ExpedCfg::load();
+        if let Some(w) = &self.exped_worker {
+            w.send(exped_worker::ExpedCmd::SetLang(self.exped_ui.cfg.lang));
+            w.send(exped_worker::ExpedCmd::SetDebug(self.exped_ui.cfg.debug));
+        }
         if input::parse_hotkey(&self.cfg.hotkey).is_none() {
             self.balloon("Не понял горячую клавишу", "Включил Alt+E. Примеры: Alt+E, Ctrl+D, F4.");
             self.cfg.hotkey = "Alt+E".into();
@@ -2516,6 +2665,7 @@ impl App {
         unsafe {
             match act {
                 MenuAct::CheckClipboard => self.check(true),
+                MenuAct::ToggleExpedition => self.toggle_expedition(),
                 MenuAct::OpenSettings => open(&config::path().to_string_lossy()),
                 MenuAct::Reload => self.reload(),
                 MenuAct::ToggleAutostart => {
@@ -3135,6 +3285,19 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             app.check(false);
         }
+        WM_HOTKEY if (HOT_RELIC..=HOT_RELIC + 2).contains(&(wp.0 as i32)) => {
+            use crate::exped::collection::Action;
+            let action = match wp.0 as i32 - HOT_RELIC {
+                1 => Action::ForceNew, 2 => Action::Pick, _ => Action::Scan,
+            };
+            app.scan_relic(action, false);
+        }
+        WM_HOTKEY if wp.0 as i32 == HOT_EXPED => {
+            if app.tray_menu.is_open() {
+                app.tray_menu.close(CloseReason::OutsideClick, false);
+            }
+            app.toggle_expedition();
+        }
         WM_HOTKEY if wp.0 as i32 == HOT_ESC => {
             if app.tray_menu.is_open() {
                 app.tray_menu.close(CloseReason::Esc, true);
@@ -3153,6 +3316,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
+        m if m == exped_worker::WM_EXPED_STATE => {
+            if let Some(view) = app.exped_worker.as_ref().and_then(|w| w.take_view()) {
+                app.exped_ui.set_view(view, app.game, app.front);
+                app.relic_keys(app.exped_ui.editable() && is_game(GetForegroundWindow()));
+                app.sync_exped_rects();
+            }
+        }
         WM_FOREGROUND => app.foreground(),
         WM_MENU => menu(ptr, wp.0),
         WM_MENU_EVENT => {
@@ -3162,7 +3332,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         // книгу прокрутили: строки уехали от своих плашек
         WM_INPUT => {
-            if marks::wheel(lp) && app.over_book() {
+            let flags = marks::mouse_flags(lp);
+            if flags & RI_MOUSE_MIDDLE_BUTTON_DOWN != 0 && app.exped_ui.cfg.middle {
+                app.scan_relic(crate::exped::collection::Action::Scan, true);
+            }
+            if app.relic_keys && flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_WHEEL | RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
+                let mut p = POINT::default();
+                if let Some(w) = &app.exped_worker {
+                    if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 && !app.tray_menu.is_open() && GetForegroundWindow() == app.game
+                        && GetCursorPos(&mut p).is_ok() && GetAncestor(WindowFromPoint(p), GA_ROOT) == app.game {
+                        w.send(exped_worker::ExpedCmd::Click { x:p.x, y:p.y, at:Instant::now() });
+                    } else if flags & RI_MOUSE_WHEEL != 0 && app.over_book() {
+                        w.send(exped_worker::ExpedCmd::Scroll);
+                    } else {
+                        w.send(exped_worker::ExpedCmd::Cancel);
+                    }
+                }
+            }
+            if flags & RI_MOUSE_WHEEL != 0 && app.over_book() {
                 app.unmark();
             }
             return DefWindowProcW(h, m, wp, lp);
@@ -3310,6 +3497,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         WM_TIMER if wp.0 == T_WATCH => app.watch(),
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            app.sync_exped_game_rect();
+            app.exped_ui.set_display(app.cfg.display());
+            app.sync_exped_rects();
             if app.visible {
                 let (area, _) = app.area();
                 app.frame = area_of(area);
@@ -3329,6 +3519,15 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if app.hot {
                 let _ = UnregisterHotKey(Some(h), HOT_CHECK);
                 app.hot = false;
+            }
+            if app.exped_hot {
+                let _ = UnregisterHotKey(Some(h), HOT_EXPED);
+                app.exped_hot = false;
+            }
+            app.relic_keys(false);
+            app.exped_ui.destroy();
+            if let Some(w) = app.exped_worker.take() {
+                w.stop();
             }
             app.free_esc();
             app.digits(false);
@@ -3406,6 +3605,32 @@ pub fn run() {
             cfg.save();
         }
         let (site_league, market) = league::load(&std::fs::read(config::dir().join("prices.cache")).unwrap_or_default());
+        let exped_cfg = exped_ui::ExpedCfg::load();
+        let exped_worker_inst = exped_worker::ExpedWorker::start(hwnd, exped_cfg.lang);
+        exped_worker_inst.send(exped_worker::ExpedCmd::SetDebug(exped_cfg.debug));
+        let exped_db = exped_worker_inst.db.clone();
+        let exped_tx_clone = {
+            // Безопасная отправка команд из UI-коллбэка `ExpedOverlay` через hwnd->App
+            let raw_hwnd = hwnd.0 as isize;
+            Box::new(move |cmd: exped_worker::ExpedCmd| {
+                let h = HWND(raw_hwnd as *mut _);
+                let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut App;
+                if !ptr.is_null() {
+                    if let Some(w) = &(*ptr).exped_worker {
+                        w.send(cmd);
+                    }
+                }
+            })
+        };
+        let mut exped_overlay = exped_ui::ExpedOverlay::new(exped_db, exped_cfg, cfg.display(), exped_tx_clone);
+        let raw_hwnd_sync = hwnd.0 as isize;
+        exped_overlay.set_on_rects_changed(Box::new(move || {
+            let h = HWND(raw_hwnd_sync as *mut _);
+            let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut App;
+            if !ptr.is_null() {
+                (*ptr).sync_exped_rects();
+            }
+        }));
         let app = Box::into_raw(Box::new(App {
             hwnd,
             pack,
@@ -3482,6 +3707,11 @@ pub fn run() {
             helper_learned: false,
             helper_ip_usage: None,
             last_user_activity: Instant::now(),
+            exped_worker: Some(exped_worker_inst),
+            exped_ui: exped_overlay,
+            relic_keys: false,
+            exped_hot: false,
+            exped_warned: false,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         let a = &mut *app;

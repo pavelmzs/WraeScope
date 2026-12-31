@@ -19,10 +19,11 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
 
+#[derive(Clone)]
 pub struct Shot {
-    w: usize,
-    h: usize,
-    px: Vec<u8>,
+    pub(super) w: usize,
+    pub(super) h: usize,
+    pub(super) px: std::sync::Arc<Vec<u8>>,
 }
 
 /// Источник снимка для фонового разбора: готовый кадр (когда окно оверлея прятали) или захват прямо в фоновом потоке.
@@ -99,13 +100,22 @@ fn capture_min(r: RECT, min_side: i32) -> Option<Shot> {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(dc);
         ReleaseDC(None, screen);
-        (got == h).then_some(Shot { w: w as usize, h: h as usize, px })
+        (got == h).then_some(Shot { w: w as usize, h: h as usize, px: std::sync::Arc::new(px) })
     }
 }
 
 /// Язык, который подошёл в прошлый раз: второй раз оба языка не читаем.
 static LAST: AtomicUsize = AtomicUsize::new(usize::MAX);
 const LANGS: [&str; 2] = ["ru", "en-US"];
+
+/// Последний распознанный язык OCR (`Some(true)` = RU, `Some(false)` = EN, `None` = ещё не запускался).
+pub fn last_ru() -> Option<bool> {
+    match LAST.load(Ordering::Relaxed) {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
 
 fn recognize(engine: &OcrEngine, g: &Gray) -> Result<Vec<Vec<Word>>> {
     if g.w == 0 || g.h == 0 || g.px.len() < g.w * g.h {
@@ -142,7 +152,7 @@ impl Shot {
             return None;
         }
         let px = (y0..y1).flat_map(|y| &self.px[(y * self.w + x0) * 4..(y * self.w + x1) * 4]).copied().collect();
-        Some((Shot { w: x1 - x0, h: y1 - y0, px }, x0))
+        Some((Shot { w: x1 - x0, h: y1 - y0, px: std::sync::Arc::new(px) }, x0))
     }
 
     /// Безопасная под-вырезка без жёсткого порога `>= 200` (для fallback `ocr::book` внутри `part`).
@@ -153,7 +163,7 @@ impl Shot {
             return None;
         }
         let px = (y0..y1).flat_map(|y| &self.px[(y * self.w + x0) * 4..(y * self.w + x1) * 4]).copied().collect();
-        Some(Shot { w: x1 - x0, h: y1 - y0, px })
+        Some(Shot { w: x1 - x0, h: y1 - y0, px: std::sync::Arc::new(px) })
     }
 }
 

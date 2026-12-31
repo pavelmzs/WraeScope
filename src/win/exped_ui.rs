@@ -1,0 +1,1300 @@
+//! Закреплённое оверлей-окно режима «Большая экспедиция» (`WraeScopeExped`)
+//! и отдельное прозрачное окно тултипа (`WraeScopeExpedTip`).
+//!
+//! Особенности:
+//! - `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` — не крадёт фокус.
+//! - Не закрывается от `VK_ESCAPE` и кликов мимо окна (только `✕`, `Alt+X` или смена зоны).
+//! - Перетаскивание шапки — вручную через `SetCapture` + `GetCursorPos` (не `HTCAPTION`).
+//! - Позиция хранится в `%LOCALAPPDATA%\WraeScope\exped_window.txt` (`stay::Place`).
+//! - Настройки (`expedition_hotkey`, `expedition_lang`) хранятся в `expedition.ini`
+//!   (не трогают `settings.ini`, полная совместимость со `Stable`).
+
+use super::config;
+use super::exped_worker::{detect_game_lang_ru, ExpedCmd};
+use super::paint::{Align, Canvas, Color, Font, Rect};
+use crate::exped::{ExpedMode, ExpedView, MineKind, SlotKind};
+use crate::exped_db::{ExpedDb, ExpedLang};
+use crate::exped_vision::ExcludeRect;
+use crate::settings::{self, DisplayCfg};
+use crate::stay::{self, Area, Place};
+#[path = "exped_layout.rs"]
+mod layout;
+use std::sync::Arc;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const EXPED_CLASS: PCWSTR = w!("WraeScopeExped");
+const TIP_CLASS: PCWSTR = w!("WraeScopeExpedTip");
+const WM_MOUSELEAVE_: u32 = 0x02A3;
+
+// Палитра в едином стиле WraeScope
+const BG: Color = Color(0x14161A, 0.96);
+const CARD: Color = Color(0x1C1F26, 0.98);
+const CARD_HOT: Color = Color(0x272B35, 1.0);
+const LINE: Color = Color(0x343A46, 1.0);
+const TEXT: Color = Color(0xEDE9DF, 1.0);
+const DIM: Color = Color(0x989DA9, 1.0);
+const FAINT: Color = Color(0x656B78, 1.0);
+const GOLD: Color = Color(0xE0AE4F, 1.0);
+const DUP_RED: Color = Color(0xE05A47, 1.0);
+const PURPLE: Color = Color(0x9D6CE0, 1.0);
+const RUNE_TEAL: Color = Color(0x93C8C0, 1.0);
+const WARN_AMBER: Color = Color(0xE8B954, 1.0);
+
+const F_TITLE: Font = Font { size: 12.5, bold: true };
+const F_BODY: Font = Font { size: 11.5, bold: false };
+const F_SMALL: Font = Font { size: 10.5, bold: false };
+const F_BADGE: Font = Font { size: 10.0, bold: true };
+
+const PANEL_W: f32 = 464.0;
+const HEADER_H: f32 = 40.0;
+const MAX_STONES_H: f32 = 310.0;
+const ICON_SZ: f32 = 28.0;
+const GAP: f32 = 5.0;
+
+/// Настройки beta-модуля экспедиции (`%LOCALAPPDATA%\WraeScope\expedition.ini`).
+#[derive(Clone, Debug)]
+pub struct ExpedCfg {
+    pub hotkey: String,
+    pub scan: String,
+    pub middle: bool,
+    pub lang: ExpedLang,
+    pub debug: bool,
+}
+
+impl Default for ExpedCfg {
+    fn default() -> Self {
+        Self { hotkey: "Alt+X".into(), scan: "F7".into(), middle: true, lang: ExpedLang::Auto, debug: false }
+    }
+}
+
+impl ExpedCfg {
+    fn path() -> std::path::PathBuf {
+        config::dir().join("expedition.ini")
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(text) = std::fs::read_to_string(Self::path()) {
+            for line in text.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') || l.starts_with(';') {
+                    continue;
+                }
+                if let Some((k, v)) = l.split_once('=') {
+                    match k.trim().to_ascii_lowercase().as_str() {
+                        "expedition_hotkey" | "hotkey" => {
+                            let val = v.trim();
+                            if !val.is_empty() {
+                                cfg.hotkey = val.to_string();
+                            }
+                        }
+                        "expedition_middle" => cfg.middle = !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "off" | "0"),
+                        "expedition_debug" => cfg.debug = matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "on" | "1"),
+                        "expedition_scan" if !v.trim().is_empty() => cfg.scan = v.trim().to_string(),
+                        "expedition_lang" | "lang" => cfg.lang = ExpedLang::parse(v),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        cfg
+    }
+
+    pub fn save(&self) {
+        let body = format!(
+            "# Настройки режима большой экспедиции (Beta)\n# Внимание: expedition_debug = true сохраняет полные ручные снимки окна игры на диск (могут содержать чат и имена игроков).\nexpedition_hotkey = {}\nexpedition_scan = {}\nexpedition_middle = {}\nexpedition_lang = {}\nexpedition_debug = {}\n",
+            self.hotkey, self.scan, self.middle,
+            self.lang.code(),
+            self.debug
+        );
+        let p = Self::path();
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, &p).is_err() {
+            let _ = std::fs::write(&p, &body);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtnId {
+    Undo,
+    Reset,
+    Monitor,
+    Collapse,
+    Close,
+    Add,
+    CancelPending(u32),
+    Retarget(u32),
+    Stone(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoverRune {
+    Known(u64, bool /*powered*/),
+    Unknown(bool /*has_crown*/),
+    Empty(bool /*has_crown*/),
+}
+
+struct Strip {
+    width: f32,
+    scale: f32,
+}
+
+impl Strip {
+    const START: f32 = 182.0;
+    const ACTIONS: f32 = 98.0;
+    const BADGE: f32 = 19.0;
+
+    fn new(tiles: usize, duplicates: usize, limit: f32) -> Self {
+        let fixed = Self::START + Self::ACTIONS;
+        let content = tiles as f32 * (26.0 + GAP) + duplicates as f32 * Self::BADGE;
+        let width = (fixed + content.max(90.0)).min(limit);
+        let scale = ((width - fixed) / content.max(1.0)).clamp(0.0, 1.0);
+        Self { width, scale }
+    }
+}
+
+fn header_button(edge: &mut f32, width: f32) -> Rect {
+    let rect = Rect::new(*edge - width, 6.0, width, HEADER_H - 12.0);
+    *edge = rect.x - 5.0;
+    rect
+}
+
+struct HitBtn {
+    rect: Rect,
+    id: BtnId,
+    enabled: bool,
+}
+
+struct HitRune {
+    rect: Rect,
+    rune: HoverRune,
+    has_crown: bool,
+    from_summary: bool,
+}
+
+pub struct ExpedOverlay {
+    pub hwnd: HWND,
+    pub tip_hwnd: HWND,
+    db: Arc<ExpedDb>,
+    owner_send: Box<dyn Fn(ExpedCmd)>,
+    on_rects_changed: Option<Box<dyn Fn()>>,
+    canvas: Option<Canvas>,
+    tip_canvas: Option<Canvas>,
+    view: Option<ExpedView>,
+    pub cfg: ExpedCfg,
+    pub scan_label: String,
+    pub scan_count: u64,
+    display: DisplayCfg,
+    dpi: f32,
+    collapsed: bool,
+    scroll: f32,
+    max_scroll: f32,
+    scroll_to_bottom: bool,
+    last_list_sig: (usize, usize),
+    list_rect: Rect,
+    pos: (i32, i32),
+    size: (i32, i32),
+    layout: layout::Layout,
+    dragging: Option<(POINT, (i32, i32))>,
+    tracking: bool,
+    hover_btn: Option<BtnId>,
+    hover_rune: Option<(HoverRune, bool, bool /*from_summary*/, POINT)>,
+    hits_btn: Vec<HitBtn>,
+    hits_rune: Vec<HitRune>,
+    visible: bool,
+    last_game_hwnd: HWND,
+}
+
+impl ExpedOverlay {
+    pub fn new(db: Arc<ExpedDb>, cfg: ExpedCfg, display: DisplayCfg, owner_send: Box<dyn Fn(ExpedCmd)>) -> Self {
+        let (layout, collapsed) = layout::Layout::load();
+        Self {
+            hwnd: HWND::default(),
+            tip_hwnd: HWND::default(),
+            db,
+            owner_send,
+            on_rects_changed: None,
+            canvas: None,
+            tip_canvas: None,
+            view: None,
+            scan_label: cfg.scan.clone(),
+            scan_count: 0,
+            cfg,
+            display,
+            dpi: 96.0,
+            collapsed,
+            scroll: 0.0,
+            max_scroll: 0.0,
+            scroll_to_bottom: false,
+            last_list_sig: (0, 0),
+            list_rect: Rect::default(),
+            pos: (40, 120),
+            size: (396, 120),
+            layout,
+            dragging: None,
+            tracking: false,
+            hover_btn: None,
+            hover_rune: None,
+            hits_btn: Vec::new(),
+            hits_rune: Vec::new(),
+            visible: false,
+            last_game_hwnd: HWND::default(),
+        }
+    }
+
+    pub fn set_on_rects_changed(&mut self, cb: Box<dyn Fn()>) {
+        self.on_rects_changed = Some(cb);
+    }
+
+    pub fn editable(&self) -> bool {
+        self.visible && self.view.as_ref().is_some_and(|v| v.mode == ExpedMode::Armed)
+    }
+
+    pub fn hide_for_capture(&self) {
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.tip_hwnd, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn screen_rect(&self) -> Option<ExcludeRect> {
+        if !self.visible || self.hwnd.is_invalid() {
+            return None;
+        }
+        Some(ExcludeRect {
+            x0: self.pos.0,
+            y0: self.pos.1,
+            x1: self.pos.0 + self.size.0,
+            y1: self.pos.1 + self.size.1,
+        })
+    }
+
+    pub fn tip_screen_rect(&self) -> Option<ExcludeRect> {
+        if self.tip_hwnd.is_invalid() || self.hover_rune.is_none() {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            if !IsWindowVisible(self.tip_hwnd).as_bool() || GetWindowRect(self.tip_hwnd, &mut r).is_err() {
+                return None;
+            }
+        }
+        Some(ExcludeRect { x0: r.left, y0: r.top, x1: r.right, y1: r.bottom })
+    }
+
+    fn is_ru(&self) -> bool {
+        match self.cfg.lang {
+            ExpedLang::Ru => true,
+            ExpedLang::En => false,
+            ExpedLang::Auto => detect_game_lang_ru(),
+        }
+    }
+
+    fn ensure_windows(&mut self) -> bool {
+        if !self.hwnd.is_invalid() && !self.tip_hwnd.is_invalid() {
+            return true;
+        }
+        unsafe {
+            let inst = GetModuleHandleW(None).unwrap_or_default();
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(exped_wnd_proc),
+                hInstance: inst.into(),
+                lpszClassName: EXPED_CLASS,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                ..Default::default()
+            });
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(tip_wnd_proc),
+                hInstance: inst.into(),
+                lpszClassName: TIP_CLASS,
+                ..Default::default()
+            });
+            let style_main = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let style_tip = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            if self.hwnd.is_invalid() {
+                self.hwnd = CreateWindowExW(
+                    style_main,
+                    EXPED_CLASS,
+                    w!("WraeScopeExped"),
+                    WS_POPUP,
+                    0, 0, 10, 10,
+                    None, None, Some(inst.into()), None,
+                )
+                .unwrap_or_default();
+                if !self.hwnd.is_invalid() {
+                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self as *mut Self as isize);
+                }
+            }
+            if self.tip_hwnd.is_invalid() {
+                self.tip_hwnd = CreateWindowExW(
+                    style_tip,
+                    TIP_CLASS,
+                    w!("WraeScopeExpedTip"),
+                    WS_POPUP,
+                    0, 0, 10, 10,
+                    None, None, Some(inst.into()), None,
+                )
+                .unwrap_or_default();
+            }
+        }
+        !self.hwnd.is_invalid() && !self.tip_hwnd.is_invalid()
+    }
+
+    pub fn set_display(&mut self, d: DisplayCfg) {
+        self.display = d;
+        self.hover_rune = None;
+        self.update_dpi_and_pos(self.last_game_hwnd);
+        self.canvas = None;
+        self.tip_canvas = None;
+        if self.visible {
+            self.redraw();
+        }
+    }
+
+    pub fn set_view(&mut self, view: ExpedView, game_hwnd: HWND, front: bool) {
+        if !game_hwnd.is_invalid() {
+            self.last_game_hwnd = game_hwnd;
+        }
+        let stone_cnt: usize = view
+            .mines
+            .iter()
+            .map(|m| match &m.kind {
+                MineKind::Normal(s) => s.len(),
+                MineKind::Placeholder => 1,
+            })
+            .sum();
+        let new_sig = (view.mines.len(), stone_cnt);
+        let grew = new_sig.0 > self.last_list_sig.0 || new_sig.1 > self.last_list_sig.1;
+        let at_bottom = self.max_scroll <= 1.0 || self.scroll >= self.max_scroll - 6.0;
+        if grew || at_bottom {
+            self.scroll_to_bottom = true;
+        }
+        self.last_list_sig = new_sig;
+
+        let should_show = view.mode.is_visible();
+        self.view = Some(view);
+        if should_show {
+            if !self.ensure_windows() {
+                return;
+            }
+            self.hover_rune = None;
+            self.update_dpi_and_pos(self.last_game_hwnd);
+            self.visible = true;
+            self.redraw();
+            self.seat(game_hwnd, front, HWND::default());
+        } else {
+            self.hide();
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+        self.hover_rune = None;
+        self.dragging = None;
+        unsafe {
+            if !self.tip_hwnd.is_invalid() {
+                let _ = ShowWindow(self.tip_hwnd, SW_HIDE);
+            }
+            if !self.hwnd.is_invalid() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn destroy(&mut self) {
+        self.hide();
+        unsafe {
+            if !self.tip_hwnd.is_invalid() {
+                let _ = DestroyWindow(self.tip_hwnd);
+                self.tip_hwnd = HWND::default();
+            }
+            if !self.hwnd.is_invalid() {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+        self.canvas = None;
+        self.tip_canvas = None;
+    }
+
+    fn update_dpi_and_pos(&mut self, game: HWND) {
+        if self.dragging.is_some() { return; }
+        self.layout.refresh(game, self.display);
+        if self.layout.dpi != self.dpi {
+            self.dpi = self.layout.dpi;
+            self.canvas = None;
+            self.tip_canvas = None;
+        }
+    }
+
+    fn layout_changed(&mut self) {
+        self.hover_btn = None;
+        self.hover_rune = None;
+        self.update_dpi_and_pos(self.last_game_hwnd);
+        self.layout.save(self.collapsed);
+        self.redraw();
+        if let Some(cb) = &self.on_rects_changed { cb(); }
+    }
+
+    /// Скоординированный Z-order: при фокусе игры — `TOPMOST`, при Alt+Tab — явно `HWND_NOTOPMOST`
+    /// и вставка над `game_hwnd` (минуя `skip_hwnd` главной панели).
+    pub fn seat(&mut self, game_hwnd: HWND, front: bool, skip_hwnd: HWND) {
+        if !game_hwnd.is_invalid() {
+            self.last_game_hwnd = game_hwnd;
+        }
+        if !self.visible || self.hwnd.is_invalid() {
+            return;
+        }
+        unsafe {
+            if !front {
+                let _ = ShowWindow(self.tip_hwnd, SW_HIDE);
+                if self.layout.external {
+                    // Keep the separate collection available while the game is minimized.
+                    let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    return;
+                }
+                if game_hwnd.is_invalid() || !IsWindow(Some(game_hwnd)).as_bool() {
+                    return;
+                }
+                if IsIconic(game_hwnd).as_bool() || !IsWindowVisible(game_hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    return;
+                }
+                // Явно снимаем TOPMOST перед вставкой над игрой
+                let mut above = GetWindow(game_hwnd, GW_HWNDPREV).unwrap_or(HWND_TOP);
+                while !above.is_invalid() && above != HWND_TOP && (above == self.hwnd || above == self.tip_hwnd || above == skip_hwnd) {
+                    above = GetWindow(above, GW_HWNDPREV).unwrap_or(HWND_TOP);
+                }
+                let _ = SetWindowPos(self.hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                if above != self.hwnd {
+                    let _ = SetWindowPos(self.hwnd, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            } else {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if self.hover_rune.is_some() && !self.tip_hwnd.is_invalid() {
+                    let _ = SetWindowPos(self.tip_hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            }
+        }
+    }
+
+    pub fn redraw(&mut self) {
+        if !self.visible || self.hwnd.is_invalid() {
+            return;
+        }
+        self.draw_panel();
+        if let Some(c) = &self.canvas {
+            let _ = c.present(self.hwnd, self.pos.0, self.pos.1, 255);
+        }
+        self.redraw_tip();
+    }
+
+    fn draw_panel(&mut self) {
+        let Some(view) = self.view.as_ref() else { return };
+        let ru = self.is_ru();
+        let dpi = self.dpi;
+        let k = dpi / 96.0;
+        let mut c = match self.canvas.take() {
+            Some(c) => c,
+            None => match Canvas::new(dpi) {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+        };
+
+        self.hits_btn.clear();
+        self.hits_rune.clear();
+
+        let mini = self.collapsed;
+        let crown_cols = 11usize;
+        let crown_tiles = view.crowns.known.len()
+            + usize::from(view.crowns.unknown_crowns > 0)
+            + usize::from(view.crowns.empty_crowns > 0);
+        // Keep every crowned rune in one row. Reserve separate space for duplicate
+        // counts so that even the bottom-right corner of a sprite stays visible.
+        let extras = view.crowns.known.iter().filter(|(_, n)| *n > 1).count();
+        let strip = Strip::new(crown_tiles, extras, (self.layout.area.2 as f32 / k).floor());
+        let w = if mini { strip.width } else { PANEL_W };
+        let crown_rows = crown_tiles.max(1).div_ceil(crown_cols);
+        let crown_h = 28.0 + crown_rows as f32 * 41.0;
+
+        // Подсчитываем высоту списка камней (Блок 2), группируя подряд идущие пустые мины в одну строку
+        let mut stone_rows_h = 0.0f32;
+        if view.mines.is_empty() {
+            stone_rows_h = 28.0;
+        } else {
+            let mut mi = 0usize;
+            while mi < view.mines.len() {
+                match &view.mines[mi].kind {
+                    MineKind::Placeholder => {
+                        stone_rows_h += 28.0;
+                        mi += 1;
+                    }
+                    MineKind::Normal(stones) if stones.is_empty() => {
+                        while mi < view.mines.len()
+                            && matches!(&view.mines[mi].kind, MineKind::Normal(s) if s.is_empty())
+                        {
+                            mi += 1;
+                        }
+                        stone_rows_h += 24.0;
+                    }
+                    MineKind::Normal(stones) => {
+                        stone_rows_h += stones.len() as f32 * (ICON_SZ + 16.0);
+                        mi += 1;
+                    }
+                }
+            }
+        }
+        let available = self.layout.area.3 as f32 / k - HEADER_H - crown_h - 40.0;
+        let limit = if self.layout.external { available } else { MAX_STONES_H };
+        let list_h = stone_rows_h.min(limit).min(available).max(28.0);
+        self.max_scroll = (stone_rows_h - list_h).max(0.0);
+        if self.scroll_to_bottom {
+            self.scroll = self.max_scroll;
+            self.scroll_to_bottom = false;
+        } else {
+            self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+        }
+
+        let total_h = if self.collapsed {
+            HEADER_H
+        } else {
+            HEADER_H + crown_h + 38.0 + list_h
+        };
+
+        let w_px = (w * k).ceil() as i32;
+        let h_px = (total_h * k).ceil() as i32;
+        self.size = (w_px, h_px);
+        if self.dragging.is_none() {
+            self.pos = self.layout.position(self.size);
+        }
+        if c.begin(w_px, h_px).is_err() { return; }
+
+        let full = Rect::new(0.0, 0.0, w, total_h);
+        c.fill(full, 8.0, BG);
+        c.stroke(full, 8.0, 1.0, LINE);
+
+        c.fill(Rect::new(1.0, 1.0, w - 2.0, HEADER_H - 2.0), 7.0, Color(0x1B2029, 1.0));
+        for dy in [15.0, 20.0, 25.0] {
+            c.fill(Rect::new(7.0, dy - 1.0, 3.0, 2.0), 1.0, DIM);
+        }
+        let armed = view.mode == ExpedMode::Armed;
+        let choosing = view.manual.choosing;
+        let mut edge = w - 6.0;
+        let mut button = |id: BtnId, width: f32, label: &str, enabled: bool, accent: Color| {
+            let r = header_button(&mut edge, width);
+            let hot = enabled && self.hover_btn == Some(id);
+            c.fill(r, 5.0, if hot { Color(0x383F4E, 1.0) } else { Color(0x232934, 1.0) });
+            c.stroke(r, 5.0, 1.0, if hot { accent } else { LINE });
+            c.text(label, F_BODY, r, Align::Center, false, if enabled { accent } else { FAINT });
+            self.hits_btn.push(HitBtn { rect: r, id, enabled });
+        };
+        button(BtnId::Close, 28.0, "×", true, if self.hover_btn == Some(BtnId::Close) { DUP_RED } else { TEXT });
+        if mini {
+            button(BtnId::Collapse, 54.0, if ru { "Список" } else { "List" }, true, RUNE_TEAL);
+        } else {
+            button(BtnId::Collapse, 48.0, if ru { "Мини" } else { "Mini" }, true, RUNE_TEAL);
+            if self.layout.multiple {
+                button(BtnId::Monitor, 66.0, if ru { "Экран →" } else { "Screen →" }, true, TEXT);
+            }
+            if choosing {
+                button(BtnId::Add, 64.0, if ru { "+ Новый" } else { "+ New" }, armed, GOLD);
+            } else {
+                button(BtnId::Reset, 54.0, if ru { "Сброс" } else { "Reset" }, armed && view.mine_count > 0, TEXT);
+            }
+            button(BtnId::Undo, 70.0, if ru { "↩ Отмена" } else { "↩ Undo" }, armed && (view.manual.undo || choosing), TEXT);
+            c.text(if ru { "Экспедиция" } else { "Expedition" }, F_TITLE,
+                Rect::new(18.0, 0.0, edge - 19.0, HEADER_H), Align::Left, false, GOLD);
+        }
+
+        let notice = if choosing {
+            Some(if ru { "Заменить → Список" } else { "Replace → List" })
+        } else if view.desync_warn {
+            Some(if ru { "Ошибка снимка" } else { "Capture failed" })
+        } else if !armed {
+            Some(if ru { "Только просмотр" } else { "Preview only" })
+        } else { None };
+        let labels = if mini {
+            if ru { ["Рел.", "Кор.", "Дуб."] } else { ["Rem.", "Cr.", "Dup."] }
+        } else if ru { ["Реликты", "Короны", "Дубли"] } else { ["Remnants", "Crowns", "Duplicates"] };
+        let counts = [view.mine_count, view.crowns.total_crowns as usize, view.crowns.dup_types as usize];
+        let colors = [TEXT, GOLD, if counts[2] > 0 { DUP_RED } else { DIM }];
+        let (start, step, top, height) = if mini { (14.0, 55.0, 0.0, HEADER_H) } else { (12.0, 148.0, HEADER_H, 26.0) };
+        if let Some(msg) = notice.filter(|_| mini) {
+            c.text(msg, F_BODY, Rect::new(14.0, 0.0, 162.0, HEADER_H), Align::Center, false, WARN_AMBER);
+        } else {
+            for i in 0..3 {
+                let x = start + step * i as f32;
+                let label_w = if mini { 26.0 } else { 77.0 };
+                c.text(labels[i], if mini { F_SMALL } else { F_BODY },
+                    Rect::new(x, top, label_w, height), Align::Left, false, DIM);
+                c.text(&counts[i].to_string(), F_TITLE,
+                    Rect::new(x + label_w, top, step - label_w, height), Align::Left, false, colors[i]);
+                if !mini && i < 2 {
+                    c.fill(Rect::new(x + step - 16.0, top + 7.0, 1.0, 12.0), 0.0, LINE);
+                }
+            }
+        }
+
+        if crown_tiles == 0 {
+            let empty = if mini {
+                if ru { "Нет корон" } else { "No crowns" }
+            } else if ru { "Пока нет рун с короной" } else { "No crowned runes yet" };
+            let rect = if mini { Rect::new(Strip::START, 0.0, 90.0, HEADER_H) } else { Rect::new(12.0, HEADER_H + 27.0, w - 24.0, 34.0) };
+            c.text(empty, F_BODY, rect, Align::Center, false, DIM);
+        } else {
+            let scale = if mini { strip.scale } else { 1.0 };
+            let size = if mini { 26.0 * scale } else { 34.0 };
+            let mut next = Strip::START;
+            for i in 0..crown_tiles {
+                let (x, y) = if mini {
+                    let x = next;
+                    next += size + GAP * scale;
+                    (x, (HEADER_H - size) / 2.0)
+                } else {
+                    (12.0 + (i % crown_cols) as f32 * (size + GAP),
+                        HEADER_H + 28.0 + (i / crown_cols) as f32 * 41.0)
+                };
+                let tile = Rect::new(x, y, size, size);
+                let rune = if let Some(&(hash, n)) = view.crowns.known.get(i) {
+                    let border = if n > 1 && !mini { DUP_RED } else { GOLD };
+                    c.fill(tile, 4.0, if n > 1 { Color(0x362127, 1.0) } else { BG });
+                    c.stroke(tile, 4.0 * scale, if n > 1 && !mini { 1.8 } else { scale }, border);
+                    if let Some(def) = self.db.get_by_hash(hash) {
+                        c.image(&def.sprite, x + 2.0 * scale, y + 2.0 * scale, size - 4.0 * scale, 1.0);
+                    }
+                    c.fill(Rect::new(x + size / 2.0 - 5.0 * scale, y - 2.0 * scale, 10.0 * scale, 3.0 * scale), 1.5, border);
+                    if n > 1 {
+                        let badge = if mini {
+                            next += Strip::BADGE * scale;
+                            Rect::new(x + size + scale, (HEADER_H - 14.0 * scale) / 2.0, 19.0 * scale, 14.0 * scale)
+                        } else {
+                            Rect::new(x + size - 17.0, y + size - 10.0, 19.0, 13.0)
+                        };
+                        c.fill(badge, 3.0, DUP_RED);
+                        c.text(&format!("×{n}"), Font { size: F_BADGE.size * scale, ..F_BADGE }, badge, Align::Center, false, TEXT);
+                    }
+                    HoverRune::Known(hash, false)
+                } else {
+                    let (rune, label) = if i == view.crowns.known.len() && view.crowns.unknown_crowns > 0 {
+                        (HoverRune::Unknown(true), format!("? {}", view.crowns.unknown_crowns))
+                    } else {
+                        (HoverRune::Empty(true), format!("○ {}", view.crowns.empty_crowns))
+                    };
+                    c.stroke(tile, 4.0, 1.0, DIM);
+                    c.text(&label, F_BADGE, tile, Align::Center, false, TEXT);
+                    rune
+                };
+                self.hits_rune.push(HitRune { rect: tile, rune, has_crown: true, from_summary: true });
+            }
+        }
+
+        if !mini {
+            // ------------------- Блок 2: выбранные камни -------------------
+            let b2_top = HEADER_H + crown_h;
+            c.fill(Rect::new(10.0, b2_top, w - 20.0, 1.0), 0.0, LINE);
+            let label = if choosing {
+                if ru { "Выберите строку для замены или «+ Новый»" } else { "Choose a row to replace or use + New" }
+            } else if matches!(self.hover_btn, Some(BtnId::Retarget(_))) {
+                if ru { "Цель для следующего снимка · повторный клик снимает выбор" } else { "Target next scan · click again to clear" }
+            } else if matches!(self.hover_btn, Some(BtnId::Stone(_))) {
+                if ru { "ЛКМ · вкл/выкл   ПКМ · удалить" } else { "Click · include/exclude   Right click · remove" }
+            } else if view.desync_warn {
+                if ru { "Не удалось сделать снимок" } else { "Capture failed" }
+            } else if view.mode == ExpedMode::ReadOnlyPreview {
+                if ru { "Только просмотр · нужна активная карта в Client.txt" } else { "Preview only · no active map in Client.txt" }
+            } else if let Some(msg) = view.manual.dynamic_msg.as_deref() {
+                msg
+            } else if let Some((r,e)) = view.manual.message { if ru { r } else { e } }
+            else if view.mines.is_empty() { if ru { "Добавить реликт" } else { "Add remnant" } }
+            else if ru { "ЛКМ · учёт   ПКМ · удалить" } else { "Click · include/exclude   Right click · remove" };
+            let mut buttons = self.scan_label.clone();
+            if self.cfg.middle {
+                let mouse = if ru { "СКМ" } else { "MMB" };
+                buttons = if buttons.is_empty() { mouse.into() } else { format!("{mouse} / {buttons}") };
+            }
+            let label = if !armed || choosing || matches!(self.hover_btn, Some(BtnId::Retarget(_))) {
+                label.to_owned()
+            } else if buttons.is_empty() && view.mode == ExpedMode::Armed {
+                if ru { "Клавиши заняты · измените expedition_scan в expedition.ini" }
+                else { "Hotkeys unavailable · change expedition_scan in expedition.ini" }.to_string()
+            } else if self.scan_count == 0 {
+                format!("{buttons}   ·   {label}")
+            } else {
+                format!("{buttons}   #{}   ·   {label}", self.scan_count)
+            };
+            c.text(&label, F_SMALL, Rect::new(12.0, b2_top + 4.0, w - 24.0, 20.0), Align::Left, false, if view.manual.choosing { WARN_AMBER } else { RUNE_TEAL });
+
+            let list_r = Rect::new(8.0, b2_top + 28.0, w - 16.0, list_h);
+            self.list_rect = list_r;
+            c.push_clip(list_r);
+
+            let hovered_sum_hash = match self.hover_rune {
+                Some((HoverRune::Known(h, _), _, true, _)) => Some(h),
+                _ => None,
+            };
+
+            let mut sy = list_r.y - self.scroll;
+            if view.mines.is_empty() {
+                let msg = if ru { "Наведите на ряд рун или на камень под ним" } else { "Point at the runes or the stone below them" };
+                c.text(msg, F_BODY, Rect::new(12.0, sy + 2.0, w - 24.0, 22.0), Align::Left, false, FAINT);
+            } else {
+                let row_w = if self.max_scroll > 0.0 { w - 26.0 } else { w - 20.0 };
+                let mut mi = 0usize;
+                while mi < view.mines.len() {
+                    match &view.mines[mi].kind {
+                        MineKind::Placeholder => {
+                            let rr = Rect::new(10.0, sy, row_w, 24.0);
+                            c.fill(rr, 4.0, Color(0x3A2D1A, 0.7));
+                            c.stroke(rr, 4.0, 1.0, WARN_AMBER);
+                            let txt = if ru {
+                                format!("#{}  ⚠ пропущена мина (быстрый клик)", mi + 1)
+                            } else {
+                                format!("#{}  ⚠ missed mine (rapid click)", mi + 1)
+                            };
+                            c.text(&txt, F_SMALL, rr.inset(2.0), Align::Left, false, WARN_AMBER);
+                            sy += 28.0;
+                            mi += 1;
+                        }
+                        MineKind::Normal(stones) if stones.is_empty() => {
+                            let start = mi;
+                            while mi < view.mines.len()
+                                && matches!(&view.mines[mi].kind, MineKind::Normal(s) if s.is_empty())
+                            {
+                                mi += 1;
+                            }
+                            let cnt = mi - start;
+                            let rr = Rect::new(10.0, sy, row_w, 20.0);
+                            let txt = if cnt == 1 {
+                                if ru {
+                                    format!("#{}  пустая мина", start + 1)
+                                } else {
+                                    format!("#{}  empty mine", start + 1)
+                                }
+                            } else if ru {
+                                format!("#{}–#{}  пустые мины ({cnt})", start + 1, mi)
+                            } else {
+                                format!("#{}–#{}  empty mines ({cnt})", start + 1, mi)
+                            };
+                            c.fill(rr, 4.0, Color(0x161920, 0.55));
+                            c.text(&txt, F_SMALL, Rect::new(rr.x + 7.0, rr.y, rr.w - 14.0, rr.h), Align::Left, false, FAINT);
+                            sy += 24.0;
+                        }
+                        MineKind::Normal(stones) => {
+                            for st in stones {
+                                let rh = ICON_SZ + 12.0;
+                                let rr = Rect::new(10.0, sy, row_w, rh);
+                                let grey = st.is_grey_dup();
+                                let hot_match = hovered_sum_hash.is_some_and(|hh| {
+                                    st.runes.iter().any(|sl| sl.has_crown && sl.kind == SlotKind::Known(hh))
+                                });
+                                let id = view.mines[mi].seq;
+                                let bg_col = if hot_match {
+                                    Color(0x352B1E, 0.96)
+                                } else if self.hover_btn == Some(BtnId::Stone(id)) {
+                                    CARD_HOT
+                                } else if grey {
+                                    Color(0x181A1F, 0.80)
+                                } else {
+                                    CARD
+                                };
+                                c.fill(rr, 5.0, bg_col);
+                                let is_guess = view.manual.choosing && view.manual.best_guess_id == Some(id);
+                                let is_target = view.manual.manual_target == Some(id);
+                                c.stroke(
+                                    rr,
+                                    5.0,
+                                    if hot_match || is_guess || is_target { 1.6 } else { 1.0 },
+                                    if is_target { RUNE_TEAL } else if is_guess { WARN_AMBER } else if hot_match { GOLD } else if view.manual.changed == Some(id) { RUNE_TEAL } else if grey { FAINT } else { LINE },
+                                );
+                                if st.powered && !grey {
+                                    c.fill(Rect::new(rr.x + 1.0, rr.y + 4.0, 3.0, rr.h - 8.0), 1.5, PURPLE);
+                                }
+
+                                let is_pending = view.manual.pending.contains(&id);
+                                let tag = format!("#{}{}", id, if is_pending { "↻" } else { "" });
+                                let tag_r = Rect::new(rr.x + 7.0, rr.y, 34.0, rr.h);
+                                c.text(&tag, F_SMALL, tag_r, Align::Left, false, if is_pending { WARN_AMBER } else if grey { FAINT } else { DIM });
+                                // Push CancelPending BEFORE Stone so clicking/right-clicking the ↻ badge never deletes the row!
+                                if is_pending && rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
+                                    self.hits_btn.push(HitBtn {
+                                        rect: tag_r,
+                                        id: BtnId::CancelPending(id),
+                                        enabled: view.mode == ExpedMode::Armed,
+                                    });
+                                }
+
+                                let mut rx = rr.x + 42.0;
+                                let ry = rr.y + 6.0;
+                                for sl in &st.runes {
+                                    let sr = Rect::new(rx, ry, ICON_SZ, ICON_SZ);
+                                    let is_dup_crown = !grey && sl.has_crown && matches!(sl.kind, SlotKind::Known(h) if view.dup_hashes.contains(&h));
+                                    let bd = if grey {
+                                        FAINT
+                                    } else if is_dup_crown {
+                                        DUP_RED
+                                    } else if sl.has_crown {
+                                        GOLD
+                                    } else {
+                                        LINE
+                                    };
+                                    c.fill(sr, 4.0, Color(0x121418, 0.9));
+                                    c.stroke(sr, 4.0, if is_dup_crown { 1.8 } else { 1.0 }, bd);
+                                    if sl.has_crown && !grey {
+                                        c.fill(Rect::new(rx + ICON_SZ * 0.5 - 5.0, ry - 2.0, 10.0, 3.0), 1.5, bd);
+                                    }
+                                    let hv = match sl.kind {
+                                        SlotKind::Known(h) => {
+                                            if let Some(def) = self.db.get_by_hash(h) {
+                                                let spr = if grey { &def.sprite_grey } else { &def.sprite };
+                                                c.image(spr, sr.x + 1.0, sr.y + 1.0, sr.w - 2.0, if grey { 0.85 } else { 1.0 });
+                                            }
+                                            HoverRune::Known(h, st.powered)
+                                        }
+                                        SlotKind::Unknown => {
+                                            c.text("?", F_BADGE, sr, Align::Center, false, if grey { FAINT } else { WARN_AMBER });
+                                            HoverRune::Unknown(sl.has_crown)
+                                        }
+                                        SlotKind::Empty => {
+                                            c.text("○", F_SMALL, sr, Align::Center, false, FAINT);
+                                            HoverRune::Empty(sl.has_crown)
+                                        }
+                                    };
+                                    if sr.y + sr.h >= list_r.y && sr.y <= list_r.y + list_r.h {
+                                        self.hits_rune.push(HitRune {
+                                            rect: sr,
+                                            rune: hv,
+                                            has_crown: sl.has_crown,
+                                            from_summary: false,
+                                        });
+                                    }
+                                    rx += ICON_SZ + 3.0;
+                                }
+                                let action = if choosing {
+                                    if ru { "Заменить" } else { "Replace" }
+                                } else if is_target {
+                                    if ru { "Выбран" } else { "Selected" }
+                                } else if ru { "Цель" } else { "Target" };
+                                let ret_r = Rect::new(rr.x + rr.w - 74.0, rr.y + 6.0, 68.0, rr.h - 12.0);
+                                if grey && rx + 34.0 < ret_r.x {
+                                    c.text(if ru { "выкл" } else { "off" }, F_BADGE,
+                                        Rect::new(ret_r.x - 38.0, rr.y, 32.0, rr.h), Align::Right, false, DIM);
+                                }
+                                let ret_hot = self.hover_btn == Some(BtnId::Retarget(id));
+                                if armed {
+                                    let accent = if choosing { GOLD } else if is_target { RUNE_TEAL } else if ret_hot { TEXT } else { DIM };
+                                    c.fill(ret_r, 5.0, if is_target { Color(0x203538, 1.0) } else if ret_hot { CARD_HOT } else { BG });
+                                    c.stroke(ret_r, 5.0, 1.0, if is_target || ret_hot || is_guess { accent } else { LINE });
+                                    c.text(action, F_BODY, ret_r, Align::Center, false, accent);
+                                }
+                                if armed && rr.y + rr.h >= list_r.y && rr.y <= list_r.y + list_r.h {
+                                    // Test the action before the row so a right click here never deletes it.
+                                    self.hits_btn.push(HitBtn { rect: ret_r, id: BtnId::Retarget(id), enabled: true });
+                                    self.hits_btn.push(HitBtn { rect: rr, id: BtnId::Stone(id), enabled: true });
+                                }
+                                sy += rh + 4.0;
+                            }
+                            mi += 1;
+                        }
+                    }
+                }
+            }
+            c.pop_clip();
+            // Тонкий индикатор прокрутки справа, если список не влезает целиком
+            if self.max_scroll > 0.0 && stone_rows_h > list_r.h {
+                let track = Rect::new(w - 11.0, list_r.y + 2.0, 3.0, list_r.h - 4.0);
+                c.fill(track, 1.5, Color(0x232732, 0.7));
+                let thumb_h = ((list_r.h / stone_rows_h) * track.h).max(18.0).min(track.h);
+                let frac = (self.scroll / self.max_scroll).clamp(0.0, 1.0);
+                let thumb_y = track.y + frac * (track.h - thumb_h);
+                c.fill(Rect::new(track.x, thumb_y, track.w, thumb_h), 1.5, Color(0x6C7486, 0.9));
+            }
+        }
+
+        self.canvas = Some(c);
+    }
+
+    fn redraw_tip(&mut self) {
+        let Some((hv, has_crown, _, screen_pt)) = self.hover_rune else {
+            unsafe {
+                if !self.tip_hwnd.is_invalid() {
+                    let _ = ShowWindow(self.tip_hwnd, SW_HIDE);
+                }
+            }
+            return;
+        };
+        if self.tip_hwnd.is_invalid() {
+            return;
+        }
+        let ru = self.is_ru();
+        let dpi = self.dpi;
+        let k = dpi / 96.0;
+        let mut c = match self.tip_canvas.take() {
+            Some(c) => c,
+            None => match Canvas::new(dpi) {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+        };
+
+        let (title, badge, blocks): (String, Option<String>, Vec<(String, String, Color)>) = match hv {
+            HoverRune::Known(h, powered) => {
+                if let Some(def) = self.db.get_by_hash(h) {
+                    let mut b = vec![
+                        (
+                            if ru { "Монстры (Normal)" } else { "Monsters (Normal)" }.into(),
+                            def.monster_normal(ru).into(),
+                            if powered { DIM } else { TEXT },
+                        ),
+                        (
+                            if ru { "Монстры (7+ / Power)" } else { "Monsters (7+ / Power)" }.into(),
+                            def.monster_power(ru).into(),
+                            if powered { PURPLE } else { DIM },
+                        ),
+                    ];
+                    let pl = def.player(ru);
+                    if !pl.is_empty() {
+                        b.push((if ru { "Игрок" } else { "Player" }.into(), pl.into(), RUNE_TEAL));
+                    }
+                    let bd = if has_crown {
+                        Some(if ru { "Золотая корона (переносится)" } else { "Gold crown (carried)" }.into())
+                    } else {
+                        None
+                    };
+                    (def.name(ru).into(), bd, b)
+                } else {
+                    ("?".into(), None, vec![])
+                }
+            }
+            HoverRune::Unknown(hc) => (
+                if ru { "Не распознана" } else { "Unrecognized rune" }.into(),
+                if hc { Some(if ru { "Золотая корона" } else { "Gold crown" }.into()) } else { None },
+                vec![(
+                    String::new(),
+                    if ru { "Возможно перекрыта эффектом или курсором." } else { "May be occluded by VFX or cursor." }.into(),
+                    DIM,
+                )],
+            ),
+            HoverRune::Empty(hc) => (
+                if ru { "Пустой слот" } else { "Empty slot" }.into(),
+                if hc { Some(if ru { "Золотая корона" } else { "Gold crown" }.into()) } else { None },
+                vec![(
+                    String::new(),
+                    if ru { "Рецепт ещё не выбран на ремнанте." } else { "Recipe not yet selected on remnant." }.into(),
+                    DIM,
+                )],
+            ),
+        };
+
+        let tw = 276.0;
+        let inner_w = tw - 20.0;
+        let mut th = 12.0 + 20.0;
+        if badge.is_some() {
+            th += 16.0;
+        }
+        let mut measured = Vec::new();
+        for (lbl, body, col) in blocks {
+            if !lbl.is_empty() {
+                th += 14.0;
+            }
+            let mh = c.measure(&body, F_BODY, inner_w, true).1.max(15.0);
+            th += mh + 6.0;
+            measured.push((lbl, body, col, mh));
+        }
+        th += 6.0;
+
+        let (tw_px, th_px) = ((tw * k).ceil() as i32, (th * k).ceil() as i32);
+        let _ = c.begin(tw_px, th_px);
+        let full = Rect::new(0.0, 0.0, tw, th);
+        c.fill(full, 7.0, Color(0x101216, 0.985));
+        c.stroke(full, 7.0, 1.0, if has_crown { GOLD } else { LINE });
+
+        let mut y = 10.0;
+        c.text(&title, F_TITLE, Rect::new(10.0, y, inner_w, 20.0), Align::Left, false, TEXT);
+        y += 20.0;
+        if let Some(bd) = badge {
+            c.text(&bd, F_SMALL, Rect::new(10.0, y, inner_w, 14.0), Align::Left, false, GOLD);
+            y += 16.0;
+        }
+        for (lbl, body, col, mh) in measured {
+            if !lbl.is_empty() {
+                c.text(&lbl, F_SMALL, Rect::new(10.0, y, inner_w, 14.0), Align::Left, false, DIM);
+                y += 14.0;
+            }
+            c.text(&body, F_BODY, Rect::new(10.0, y, inner_w, mh), Align::Left, true, col);
+            y += mh + 6.0;
+        }
+
+        // Позиционируем по `rcWork` через `stay::popup_fit`
+        let mut work = (0, 0, 1920, 1080);
+        unsafe {
+            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                work = (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top);
+            }
+        }
+        let grow_left = screen_pt.x + 14 + tw_px > work.0 + work.2;
+        let grow_up = screen_pt.y + 14 + th_px > work.1 + work.3;
+        let anchor = (screen_pt.x + if grow_left { -10 } else { 14 }, screen_pt.y + if grow_up { -10 } else { 14 });
+        let (tx, ty) = stay::popup_fit(anchor, (tw_px, th_px), work, 6, grow_up, grow_left);
+        let _ = c.present(self.tip_hwnd, tx, ty, 255);
+        unsafe {
+            let _ = SetWindowPos(self.tip_hwnd, Some(HWND_TOPMOST), tx, ty, tw_px, th_px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        self.tip_canvas = Some(c);
+    }
+
+    fn button_at(&self, x: f32, y: f32) -> Option<BtnId> {
+        self.hits_btn.iter().find(|h| {
+            let row = matches!(h.id, BtnId::Stone(_) | BtnId::Retarget(_) | BtnId::CancelPending(_));
+            h.enabled && h.rect.has(x, y) && (!row || self.list_rect.has(x, y))
+        }).map(|h| h.id)
+    }
+
+    fn on_move(&mut self, lx: f32, ly: f32) {
+        if let Some((start_pt, start_pos)) = self.dragging {
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            self.pos = (start_pos.0 + cur.x - start_pt.x, start_pos.1 + cur.y - start_pt.y);
+            if let Some(c) = &self.canvas {
+                let _ = c.present(self.hwnd, self.pos.0, self.pos.1, 255);
+            }
+            return;
+        }
+        let new_btn = self.button_at(lx, ly);
+        let new_rune = self.hits_rune.iter().find(|h| h.rect.has(lx, ly) && (h.from_summary || self.list_rect.has(lx, ly))).map(|h| {
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            (h.rune, h.has_crown, h.from_summary, cur)
+        });
+        let btn_changed = new_btn != self.hover_btn;
+        let rune_changed = new_rune.map(|(r, c, s, _)| (r, c, s)) != self.hover_rune.map(|(r, c, s, _)| (r, c, s));
+        let prev_sum = self.hover_rune.is_some_and(|(_, _, s, _)| s);
+        let next_sum = new_rune.is_some_and(|(_, _, s, _)| s);
+        self.hover_btn = new_btn;
+        self.hover_rune = new_rune;
+        if btn_changed || (rune_changed && (prev_sum || next_sum)) {
+            self.redraw();
+        } else if rune_changed {
+            self.redraw_tip();
+        }
+    }
+
+    fn on_lbutton_down(&mut self, lx: f32, ly: f32) {
+        if let Some(hit) = self.button_at(lx, ly) {
+            match hit {
+                BtnId::Add => (self.owner_send)(ExpedCmd::AddChoice),
+                BtnId::Undo => (self.owner_send)(ExpedCmd::ManualUndo),
+                BtnId::Reset => (self.owner_send)(ExpedCmd::ManualReset),
+                BtnId::Monitor => {
+                    self.layout.cycle(self.last_game_hwnd);
+                    self.layout_changed();
+                }
+                BtnId::Collapse => {
+                    self.collapsed = !self.collapsed;
+                    self.layout_changed();
+                }
+                BtnId::Close => (self.owner_send)(ExpedCmd::Toggle),
+                BtnId::CancelPending(id) if self.list_rect.has(lx, ly) => {
+                    (self.owner_send)(ExpedCmd::CancelPending { id });
+                }
+                BtnId::Retarget(id) if self.list_rect.has(lx, ly) => {
+                    if self.view.as_ref().is_some_and(|v| v.manual.choosing) {
+                        (self.owner_send)(ExpedCmd::Row { id, remove: false });
+                    } else {
+                        (self.owner_send)(ExpedCmd::Retarget { id });
+                    }
+                }
+                BtnId::Stone(id) if self.list_rect.has(lx, ly) => {
+                    (self.owner_send)(ExpedCmd::Row { id, remove:false });
+                }
+                BtnId::CancelPending(_) | BtnId::Retarget(_) | BtnId::Stone(_) => {
+                }
+            }
+            return;
+        }
+        if ly < HEADER_H && !self.hits_btn.iter().any(|b| b.rect.has(lx, ly)) {
+            self.hover_rune = None;
+            self.redraw_tip();
+            let mut cur = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+                let _ = SetCapture(self.hwnd);
+            }
+            self.dragging = Some((cur, self.pos));
+        }
+    }
+
+    fn on_lbutton_up(&mut self, game_hwnd: HWND) {
+        if self.dragging.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                self.layout.drop_at(game_hwnd, cursor, self.pos, self.size.0, self.display);
+            }
+            self.layout_changed();
+        }
+    }
+
+    fn on_wheel(&mut self, lx: f32, ly: f32, up: bool) {
+        if self.collapsed || self.max_scroll <= 0.0 || !self.list_rect.has(lx, ly) {
+            return;
+        }
+        let step = ICON_SZ + 16.0;
+        let next = if up { self.scroll - step } else { self.scroll + step }.clamp(0.0, self.max_scroll);
+        if (next - self.scroll).abs() >= 0.5 {
+            self.scroll = next;
+            self.hover_rune = None;
+            self.hover_btn = None;
+            self.redraw();
+        }
+    }
+}
+
+extern "system" fn tip_wnd_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(h, m, wp, lp) }
+}
+
+unsafe extern "system" fn exped_wnd_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut ExpedOverlay;
+    if ptr.is_null() {
+        return DefWindowProcW(h, m, wp, lp);
+    }
+    let ov = &mut *ptr;
+    let k = (ov.dpi / 96.0).max(0.5);
+    let at = |lp: LPARAM| ((lp.0 & 0xFFFF) as i16 as f32 / k, (lp.0 >> 16 & 0xFFFF) as i16 as f32 / k);
+    match m {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            if !ov.tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: h,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                ov.tracking = true;
+            }
+            let (x, y) = at(lp);
+            ov.on_move(x, y);
+        }
+        WM_MOUSELEAVE_ => {
+            ov.tracking = false;
+            if ov.hover_btn.is_some() || ov.hover_rune.is_some() {
+                ov.hover_btn = None;
+                ov.hover_rune = None;
+                ov.redraw();
+            }
+        }
+        WM_RBUTTONDOWN => {
+            let (x,y) = at(lp);
+            if !ov.collapsed && ov.list_rect.has(x,y) && !ov.view.as_ref().is_some_and(|v| v.manual.choosing) {
+                match ov.hits_btn.iter().find(|b| b.enabled && b.rect.has(x,y)).map(|b| b.id) {
+                    Some(BtnId::CancelPending(id)) => (ov.owner_send)(ExpedCmd::CancelPending { id }),
+                    Some(BtnId::Retarget(_)) => {},
+                    Some(BtnId::Stone(id)) => (ov.owner_send)(ExpedCmd::Row { id, remove:true }),
+                    _ => {}
+                }
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = at(lp);
+            ov.on_lbutton_down(x, y);
+        }
+        WM_CAPTURECHANGED => {
+            if ov.dragging.take().is_some() { ov.redraw(); }
+        }
+        WM_LBUTTONUP => {
+            ov.on_lbutton_up(ov.last_game_hwnd);
+        }
+        WM_MOUSEWHEEL => {
+            let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: (lp.0 >> 16 & 0xFFFF) as i16 as i32 };
+            let _ = ScreenToClient(h, &mut p);
+            ov.on_wheel(p.x as f32 / k, p.y as f32 / k, (wp.0 >> 16) as i16 > 0);
+        }
+        _ => return DefWindowProcW(h, m, wp, lp),
+    }
+    LRESULT(0)
+}
+
+#[cfg(test)]
+#[test]
+fn expedition_panel_modes() {
+    use crate::exped::{ExpedState, Mine, SlotRune, StoneEntry};
+    let (db, _) = crate::exped_db::load_bytes(None);
+    let mut view = ExpedState::new().view();
+    view.mode = ExpedMode::Armed;
+    view.mine_count = 9;
+    view.manual.undo = true;
+    view.manual.changed = Some(2);
+    view.crowns.total_crowns = 12;
+    view.crowns.dup_types = 2;
+    for i in 0..10 {
+        let h = db.runes[i].code_hash;
+        view.crowns.known.push((h, if i < 2 { 2 } else { 1 }));
+        if i < 2 { view.dup_hashes.insert(h); }
+    }
+    for i in 0..9 {
+        let runes = (0..(3 + i % 4)).map(|j| SlotRune {
+            has_crown: j == 1 || (i % 3 == 0 && j == 0),
+            kind: SlotKind::Known(db.runes[(i + j) % 10].code_hash),
+        }).collect();
+        view.mines.push(Mine { seq: i as u32 + 1, kind: MineKind::Normal(vec![StoneEntry::new(runes, false, false)]) });
+    }
+    let cfg = ExpedCfg { lang: ExpedLang::Ru, ..Default::default() };
+    let mut panel = ExpedOverlay::new(Arc::new(db), cfg, DisplayCfg::default(), Box::new(|_| {}));
+    panel.layout.area = (-1920, 0, 1920, 1040);
+    panel.layout.multiple = true;
+    panel.view = Some(view);
+    panel.dpi = 144.0;
+    for mini in [false, true] {
+        panel.collapsed = mini;
+        panel.draw_panel();
+        let mut edge = panel.size.0 as f32 * 96.0 / panel.dpi;
+        for button in panel.hits_btn.iter().filter(|b| b.rect.y < HEADER_H) {
+            let r = button.rect;
+            assert!(r.x + r.w < edge);
+            assert_eq!(panel.button_at(r.x + r.w / 2.0, r.y + r.h / 2.0), Some(button.id));
+            edge = r.x;
+        }
+        assert_eq!(panel.size.1 == 60, mini);
+        assert_eq!(panel.hits_rune.iter().filter(|h| h.from_summary).count(), 10);
+        assert!(panel.pos.0 + panel.size.0 <= 0);
+    }
+    panel.layout.area.2 = 696;
+    let v = panel.view.as_mut().unwrap();
+    v.manual.choosing = true;
+    v.crowns.unknown_crowns = 1;
+    v.crowns.empty_crowns = 1;
+    panel.draw_panel();
+    assert_eq!(panel.hits_rune.len(), 12);
+    assert_eq!(panel.size, (696, 60));
+    let end = panel.hits_btn.last().unwrap().rect.x;
+    for hit in &panel.hits_rune {
+        let r = hit.rect;
+        assert!(r.x >= Strip::START && r.x + r.w <= end);
+        assert!((r.y + r.h / 2.0 - HEADER_H / 2.0).abs() < 0.01);
+    }
+}

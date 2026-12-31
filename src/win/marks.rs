@@ -37,6 +37,7 @@ pub struct Marks {
     over: u32,
     /// Клавиша уже была нажата: ждём, пока её отпустят.
     held: bool,
+    expedition: bool,
 }
 
 extern "system" fn idle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -45,7 +46,7 @@ extern "system" fn idle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 impl Marks {
     pub fn new() -> Marks {
-        Marks { hwnd: HWND::default(), canvas: None, tags: vec![], side: Side::Corner, font: 14.0, shown: false, over: 0, held: true }
+        Marks { hwnd: HWND::default(), canvas: None, tags: vec![], side: Side::Corner, font: 14.0, shown: false, over: 0, held: true, expedition: false }
     }
 
     /// Окно нужно не всем, поэтому появляется при первых плашках.
@@ -64,6 +65,24 @@ impl Marks {
 
     pub fn is_empty(&self) -> bool {
         self.tags.is_empty()
+    }
+
+    pub fn screen_rect(&self) -> Option<crate::exped_vision::ExcludeRect> {
+        if !self.shown || self.hwnd.is_invalid() {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() || GetWindowRect(self.hwnd, &mut r).is_err() {
+                return None;
+            }
+        }
+        Some(crate::exped_vision::ExcludeRect {
+            x0: r.left,
+            y0: r.top,
+            x1: r.right,
+            y1: r.bottom,
+        })
     }
 
     /// Новые плашки. `font` — высота букв в пикселях.
@@ -105,13 +124,17 @@ impl Marks {
         self.appear(false, HWND::default());
     }
 
-    /// Колесо мыши слышно только через сырой ввод; слушаем его, лишь пока плашки стоят у книги.
+    // One registration per process. A price panel can vanish while the collection stays open.
+    pub fn expedition(&mut self, on: bool) {
+        if self.expedition == on { return; }
+        self.expedition = on;
+        self.listen(!self.tags.is_empty() && self.side == Side::Right);
+    }
     fn listen(&self, on: bool) {
+        let on = on || self.expedition;
         let panel = unsafe { FindWindowW(super::CLASS, None) }.unwrap_or_default();
         let d = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE }, hwndTarget: if on { panel } else { HWND::default() } };
-        if on || self.side == Side::Right {
-            let _ = unsafe { RegisterRawInputDevices(&[d], std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
-        }
+        let _ = unsafe { RegisterRawInputDevices(&[d], std::mem::size_of::<RAWINPUTDEVICE>() as u32) };
     }
 
     /// Показать или спрятать, не забывая плашки. Панель с описанием остаётся выше.
@@ -217,12 +240,11 @@ fn keys() -> (bool, bool) {
     (all & 0x8000 != 0, all & 0x8001 != 0)
 }
 
-/// Сообщение WM_INPUT — это колесо мыши?
-pub fn wheel(lp: LPARAM) -> bool {
+pub fn mouse_flags(lp: LPARAM) -> u32 {
     let mut r = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     unsafe {
         let n = GetRawInputData(HRAWINPUT(lp.0 as *mut _), RID_INPUT, Some(&mut r as *mut _ as *mut _), &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32);
-        n != u32::MAX && n > 0 && r.header.dwType == RIM_TYPEMOUSE.0 && r.data.mouse.Anonymous.Anonymous.usButtonFlags as u32 & RI_MOUSE_WHEEL != 0
+        if n != u32::MAX && n > 0 && r.header.dwType == RIM_TYPEMOUSE.0 { r.data.mouse.Anonymous.Anonymous.usButtonFlags as u32 } else { 0 }
     }
 }

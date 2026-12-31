@@ -141,6 +141,7 @@ pub enum MenuAct {
     SwitchChannel(Channel),
     DismissSwitchError,
     CheckClipboard,
+    ToggleExpedition,
     SetLeague(Option<String>),
     SetDisplay { cfg: DisplayCfg, save: bool },
     ResetLimit,
@@ -170,6 +171,7 @@ enum ItemId {
     Channel(Channel),
     DismissSwitchErr,
     CheckClipboard,
+    ToggleExpedition,
     OpenLeagues,
     OpenDisplay,
     ResetLimit,
@@ -529,6 +531,7 @@ impl MenuInner {
                 h += 30.0 + status_block + 6.0; // сегмент + статус
                 h += 9.0; // разделитель
                 h += 29.0; // Проверить предмет
+                h += 29.0; // Режим экспедиции (Beta)
                 h += 29.0; // Лига
                 h += 29.0; // Размер и вид
                 h += 29.0; // Помогать базе
@@ -715,6 +718,13 @@ impl MenuInner {
             draw_search_icon(c, r.x + 15.0, r.y + r.h / 2.0, ink, if hot { CARD_HOT } else { BG });
             c.text("Проверить предмет", F_ROW, Rect::new(r.x + 28.0, r.y, 160.0, r.h), Align::Left, false, TEXT);
             c.text("буфер", F_SMALL, Rect::new(r.x + r.w - 60.0, r.y, 50.0, r.h), Align::Right, false, DIM);
+        });
+
+        y = self.draw_row(c, x0, y, w, 29.0, ItemId::ToggleExpedition, true, |c, r, hot| {
+            let ink = if hot { TEXT } else { RUNE };
+            c.text("✦", F_SMALL, Rect::new(r.x + 8.0, r.y, 16.0, r.h), Align::Center, false, ink);
+            c.text("Большая экспедиция", F_ROW, Rect::new(r.x + 28.0, r.y, 175.0, r.h), Align::Left, false, TEXT);
+            c.text("Alt+X", F_SMALL, Rect::new(r.x + r.w - 52.0, r.y, 42.0, r.h), Align::Right, false, DIM);
         });
 
         let league_name = self.snap.league_cur.clone();
@@ -1185,6 +1195,7 @@ impl MenuInner {
                 MenuCmd::None
             }
             ItemId::CheckClipboard => MenuCmd::CloseAndAct { act: MenuAct::CheckClipboard, return_focus: self.from_overlay },
+            ItemId::ToggleExpedition => MenuCmd::CloseAndAct { act: MenuAct::ToggleExpedition, return_focus: self.from_overlay },
             ItemId::ResetLimit => MenuCmd::CloseAndAct { act: MenuAct::ResetLimit, return_focus: self.from_overlay },
             ItemId::Reload => MenuCmd::CloseAndAct { act: MenuAct::Reload, return_focus: self.from_overlay },
             ItemId::OpenSettings => MenuCmd::CloseAndAct { act: MenuAct::OpenSettings, return_focus: false },

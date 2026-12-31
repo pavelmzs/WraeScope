@@ -14,7 +14,7 @@ impl std::fmt::Debug for Img {
 }
 
 /// Картинки вещей маленькие; снимки для проверок выше.
-const MAX: usize = if cfg!(test) { 1024 } else { 512 };
+const MAX: usize = if cfg!(test) { 4096 } else { 512 };
 
 pub fn decode(d: &[u8]) -> Option<Img> {
     let mut p = d.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
