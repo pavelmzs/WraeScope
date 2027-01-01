@@ -468,7 +468,7 @@ pub struct UniqueEstimate {
 /// Мгновенная примерная оценка уникального предмета (Итерация 6.1).
 /// Возвращает `None` при `varied`, случайных свойствах, отсутствии в кэше, `low == 0` или возрасте > 7 дн.
 pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, it: &Item, live_divine: f32, now: u64) -> Option<UniqueEstimate> {
-    if it.rarity != Rarity::Unique {
+    if it.rarity != Rarity::Unique || it.unrevealed > 0 {
         return None;
     }
     let name = it.unique_en.as_deref()?;
@@ -910,7 +910,7 @@ pub struct Sight {
 
 /// Что рассказать сайту об этом поиске. None — цена ничего не говорит о вещи вообще.
 pub fn sight(plan: &Plan, it: &Item, shop: &Shop, found: &Found, usual_sockets: Option<u8>) -> Option<Sight> {
-    if it.unidentified {
+    if it.unidentified || it.unrevealed > 0 {
         return None;
     }
     let name = it.unique_en.clone()?;

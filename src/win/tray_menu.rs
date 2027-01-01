@@ -58,6 +58,7 @@ pub enum MenuView {
     Main,
     Leagues,
     Display,
+    Settings,
     Keys,
 }
 
@@ -147,6 +148,7 @@ pub enum MenuAct {
     CheckClipboard,
     ToggleExpedition,
     ToggleBookPrices,
+    ToggleWraemap,
     SetLeague(Option<String>),
     SetDisplay { cfg: DisplayCfg, save: bool },
     ResetLimit,
@@ -180,6 +182,7 @@ enum ItemId {
     CheckClipboard,
     ToggleExpedition,
     ToggleBookPrices,
+    ToggleWraemap,
     OpenLeagues,
     OpenDisplay,
     OpenKeys,
@@ -195,7 +198,7 @@ enum ItemId {
     SaveKeys,
     ResetLimit,
     ToggleHelper,
-    ToggleSettings,
+    OpenPreferences,
     OpenSettings,
     Reload,
     ToggleAutostart,
@@ -228,6 +231,7 @@ pub struct MenuSnap {
     pub wait_secs: u64,
     pub autostart: bool,
     pub book_prices: bool,
+    pub wraemap: bool,
     pub helper_on: bool,
     pub helper_status: String,
     pub display: DisplayCfg,
@@ -255,6 +259,7 @@ impl Default for MenuSnap {
             wait_secs: 0,
             autostart: false,
             book_prices: false,
+            wraemap: cfg!(feature = "wraemap"),
             helper_on: false,
             helper_status: String::new(),
             display: DisplayCfg::default(),
@@ -286,11 +291,12 @@ struct MenuInner {
     snap: MenuSnap,
     view: MenuView,
     started_in_leagues: bool,
-    settings_open: bool,
     hover: Option<ItemId>,
     focus: Option<ItemId>,
     pressed: Option<ItemId>,
     dragging: Option<SliderKind>,
+    preferences_pos: Option<(i32, i32)>,
+    move_offset: Option<(i32, i32)>,
     slider_tracks: Vec<(SliderKind, Rect)>,
     scroll: f32,
     max_scroll: f32,
@@ -333,11 +339,12 @@ impl MenuInner {
             snap: MenuSnap::default(),
             view: MenuView::Main,
             started_in_leagues: false,
-            settings_open: false,
             hover: None,
             focus: None,
             pressed: None,
             dragging: None,
+            preferences_pos: None,
+            move_offset: None,
             slider_tracks: vec![],
             scroll: 0.0,
             max_scroll: 0.0,
@@ -368,11 +375,30 @@ impl MenuInner {
         }
     }
 
+    fn preferences(&self) -> bool {
+        matches!(self.view, MenuView::Settings | MenuView::Keys)
+    }
+
+    fn in_title(&self, x: f32, y: f32) -> bool {
+        self.preferences() && Rect::new(MARGIN, MARGIN, key_editor::WIDTH - 54., key_editor::HEADER).has(x, y)
+    }
+
+    fn restore_position(&mut self) {
+        if let Some(pos) = self.preferences_pos {
+            let (work, dpi, height) = monitor_at(pos);
+            if pos.0 >= work.0 && pos.0 < work.0 + work.2 && pos.1 >= work.1 && pos.1 < work.1 + work.3 {
+                (self.work, self.mon_dpi, self.mon_h) = (work, dpi, height);
+            } else {
+                self.preferences_pos = None;
+            }
+        }
+    }
+
     fn desired_dpi(&self) -> f32 {
         let dpi = settings::effective_dpi(self.mon_dpi, self.mon_h, self.snap.display.auto_scale, self.snap.display.menu_scale);
-        if self.view == MenuView::Keys {
-            dpi.min(96.0 * self.work.2 as f32 / (key_editor::WIDTH + 2.0 * MARGIN))
-               .min(96.0 * self.work.3 as f32 / (key_editor::HEIGHT + 2.0 * MARGIN)).max(48.0)
+        if self.preferences() {
+            dpi.min(96.0 * (self.work.2 - 4) as f32 / (key_editor::WIDTH + 2.0 * MARGIN))
+               .min(96.0 * (self.work.3 - 4) as f32 / (key_editor::HEIGHT + 2.0 * MARGIN)).max(48.0)
         } else { dpi }
     }
 
@@ -549,10 +575,10 @@ impl MenuInner {
         self.hits.clear();
         self.slider_tracks.clear();
         let x0 = MARGIN;
-        let w = if self.view == MenuView::Keys { key_editor::WIDTH } else if self.view == MenuView::Display { DISPLAY_W } else { CARD_W };
+        let w = if self.preferences() { key_editor::WIDTH } else if self.view == MenuView::Display { DISPLAY_W } else { CARD_W };
         let k = self.scale();
         let card_h = match self.view {
-            MenuView::Keys => key_editor::HEIGHT,
+            MenuView::Settings | MenuView::Keys => key_editor::HEIGHT,
             MenuView::Main => {
                 let (_, _, status_h, _) = self.status_info(&mut c);
                 let status_block = status_h.max(18.0);
@@ -563,21 +589,13 @@ impl MenuInner {
                 h += 29.0; // Проверить предмет
                 h += 29.0; // Режим экспедиции (Beta)
                 h += 29.0; // Лига
-                h += 29.0; // Горячие клавиши
                 h += 29.0; // Размер и вид
                 h += 29.0; // Помогать базе
                 if self.show_limit_row() {
                     h += 29.0;
                 }
                 h += 9.0; // разделитель
-                h += 29.0; // Настройки (аккордеон)
-                if self.settings_open {
-                    h += 28.0 * 4.0; // ini, перечитать, цены реликтов, автозапуск
-                    if !self.show_limit_row() {
-                        h += 28.0; // резервный сброс лимита
-                    }
-                    h += 4.0;
-                }
+                h += 29.0; // Настройки
                 h += 9.0; // разделитель
                 h += 29.0; // Выход
                 h += 8.0; // нижний отступ
@@ -614,12 +632,11 @@ impl MenuInner {
         let m_px = (MARGIN * k).ceil() as i32;
         let win_w = card_px.0 + 2 * m_px;
         let win_h = card_px.1 + 2 * m_px;
-        let card_pos = if self.view == MenuView::Keys {
-            (self.work.0 + (self.work.2 - card_px.0) / 2, self.work.1 + (self.work.3 - card_px.1) / 2)
-        } else {
-            stay::popup_fit(self.anchor, card_px, self.work, EDGE_GAP, self.grow_up, self.grow_left)
-        };
-        let win_pos = (card_pos.0 - m_px, card_pos.1 - m_px);
+        let card_pos = stay::popup_fit(self.anchor, card_px, self.work, EDGE_GAP, self.grow_up, self.grow_left);
+        let mut win_pos = (card_pos.0 - m_px, card_pos.1 - m_px);
+        if self.preferences() {
+            win_pos = stay::fit(self.preferences_pos.unwrap_or(win_pos), (win_w, win_h), self.work);
+        }
         self.win_pos = win_pos;
         self.win_size = (win_w, win_h);
 
@@ -632,7 +649,7 @@ impl MenuInner {
         });
 
         match self.view {
-            MenuView::Keys => self.draw_keys(&mut c, x0, MARGIN),
+            MenuView::Settings | MenuView::Keys => self.draw_preferences(&mut c, x0, MARGIN),
             MenuView::Main => self.draw_main(&mut c, x0, MARGIN, w),
             MenuView::Leagues => self.draw_leagues(&mut c, x0, MARGIN, w),
             MenuView::Display => self.draw_display(&mut c, x0, MARGIN, w),
@@ -790,14 +807,6 @@ impl MenuInner {
             draw_chevron(c, r.x + r.w - 14.0, r.y + r.h / 2.0, false, if hot { TEXT } else { FAINT });
         });
 
-        let check = self.snap.bindings.keys[0].clone();
-        y = self.draw_row(c, x0, y, w, 29.0, ItemId::OpenKeys, true, |c, r, hot| {
-            key_editor::keyboard(c, r.x + 15.0, r.y + r.h / 2.0, 0.65, if hot { GOLD } else { DIM });
-            c.text("Горячие клавиши", F_ROW, Rect::new(r.x + 28.0, r.y, 119.0, r.h), Align::Left, false, TEXT);
-            c.text(&check, F_SMALL, Rect::new(r.x + 147.0, r.y, r.w - 169.0, r.h), Align::Right, false, DIM);
-            draw_chevron(c, r.x + r.w - 14.0, r.y + r.h / 2.0, false, if hot { TEXT } else { FAINT });
-        });
-
         let help_on = self.snap.helper_on;
         let help_st = self.snap.helper_status.clone();
         y = self.draw_row(c, x0, y, w, 29.0, ItemId::ToggleHelper, true, |c, r, hot| {
@@ -835,48 +844,12 @@ impl MenuInner {
         sep(c, x0, y, w);
         y += 9.0;
 
-        // ------------------------------------------------------------------ аккордеон Настройки
-        let opened = self.settings_open;
-        y = self.draw_row(c, x0, y, w, 29.0, ItemId::ToggleSettings, true, |c, r, hot| {
-            let ink = if hot || opened { TEXT } else { DIM };
+        y = self.draw_row(c, x0, y, w, 29.0, ItemId::OpenPreferences, true, |c, r, hot| {
+            let ink = if hot { TEXT } else { DIM };
             draw_sliders_icon(c, r.x + 15.0, r.y + r.h / 2.0, ink);
             c.text("Настройки", F_ROW, Rect::new(r.x + 28.0, r.y, 140.0, r.h), Align::Left, false, TEXT);
-            draw_chevron(c, r.x + r.w - 14.0, r.y + r.h / 2.0, opened, if hot || opened { TEXT } else { FAINT });
+            draw_chevron(c, r.x + r.w - 14.0, r.y + r.h / 2.0, false, if hot { TEXT } else { FAINT });
         });
-
-        if opened {
-            y = self.draw_row(c, x0, y, w, 28.0, ItemId::OpenSettings, true, |c, r, hot| {
-                c.text("Открыть settings.ini", F_ROW, Rect::new(r.x + 28.0, r.y, r.w - 60.0, r.h), Align::Left, false, if hot { TEXT } else { DIM });
-                c.text("↗", F_SMALL, Rect::new(r.x + r.w - 28.0, r.y, 18.0, r.h), Align::Right, false, if hot { TEXT } else { FAINT });
-            });
-            y = self.draw_row(c, x0, y, w, 28.0, ItemId::Reload, true, |c, r, hot| {
-                c.text("Перечитать настройки", F_ROW, Rect::new(r.x + 28.0, r.y, r.w - 40.0, r.h), Align::Left, false, if hot { TEXT } else { DIM });
-            });
-            let prices = self.snap.book_prices;
-            y = self.draw_row(c, x0, y, w, 28.0, ItemId::ToggleBookPrices, true, |c, r, hot| {
-                c.text("Цены по клику на реликт", F_ROW, Rect::new(r.x + 28.0, r.y, r.w - 70.0, r.h),
-                    Align::Left, false, if hot || prices { TEXT } else { DIM });
-                let tr = Rect::new(r.x + r.w - 38.0, r.y + (r.h - 15.0) / 2.0, 28.0, 15.0);
-                c.fill(tr, 7.5, if prices { Color(GOOD.0, 0.28) } else { CARD });
-                c.stroke(tr, 7.5, 1.0, if prices { Color(GOOD.0, 0.72) } else { LINE });
-                c.dot(if prices { tr.x + tr.w - 7.5 } else { tr.x + 7.5 }, tr.y + 7.5, 4.5, if prices { GOOD } else { FAINT });
-            });
-            let auto = self.snap.autostart;
-            y = self.draw_row(c, x0, y, w, 28.0, ItemId::ToggleAutostart, true, |c, r, hot| {
-                c.text("Запуск с Windows", F_ROW, Rect::new(r.x + 28.0, r.y, r.w - 72.0, r.h), Align::Left, false, if hot { TEXT } else { DIM });
-                let tr = Rect::new(r.x + r.w - 38.0, r.y + (r.h - 15.0) / 2.0, 28.0, 15.0);
-                c.fill(tr, 7.5, if auto { Color(GOOD.0, 0.28) } else { CARD });
-                c.stroke(tr, 7.5, 1.0, if auto { Color(GOOD.0, 0.72) } else { LINE });
-                let kx = if auto { tr.x + tr.w - 7.5 } else { tr.x + 7.5 };
-                c.dot(kx, tr.y + 7.5, 4.5, if auto { GOOD } else { FAINT });
-            });
-            if !self.show_limit_row() {
-                y = self.draw_row(c, x0, y, w, 28.0, ItemId::ResetLimit, true, |c, r, hot| {
-                    c.text("Сбросить лимит trade2", F_ROW, Rect::new(r.x + 28.0, r.y, r.w - 40.0, r.h), Align::Left, false, if hot { TEXT } else { DIM });
-                });
-            }
-            y += 4.0;
-        }
 
         sep(c, x0, y, w);
         y += 9.0;
@@ -1148,20 +1121,23 @@ impl MenuInner {
         let _ = hit;
         match id {
             ItemId::DismissKeys => MenuCmd::Close { reason: CloseReason::Esc },
-            ItemId::OpenKeys => {
-                self.view = MenuView::Keys;
-                self.editor = key_editor::Editor::new(self.snap.bindings.clone());
+            ItemId::OpenPreferences | ItemId::OpenKeys => {
+                let next = if id == ItemId::OpenKeys { MenuView::Keys } else { MenuView::Settings };
+                if self.view == next { return MenuCmd::None; }
+                if self.view == MenuView::Main {
+                    self.restore_position();
+                    self.editor = key_editor::Editor::new(self.snap.bindings.clone());
+                }
+                self.editor.recording = None;
+                let keys_focus_changed = self.view == MenuView::Keys || next == MenuView::Keys;
+                self.view = next;
                 self.focus = None;
                 self.hover = None;
-                self.push_event(MenuEvent::KeysFocus);
+                if keys_focus_changed { self.push_event(MenuEvent::KeysFocus); }
                 MenuCmd::Redraw
             }
             ItemId::ResetKey(_) | ItemId::ResetOnlyGame | ItemId::ResetMiddle | ItemId::ScanMouse |
             ItemId::Bind(_) | ItemId::OnlyGame | ItemId::Middle | ItemId::SaveKeys | ItemId::DefaultKeys => self.key_action(id),
-            ItemId::ToggleSettings => {
-                self.settings_open = !self.settings_open;
-                MenuCmd::Redraw
-            }
             ItemId::OpenLeagues => {
                 self.view = MenuView::Leagues;
                 self.scroll = 0.0;
@@ -1177,7 +1153,11 @@ impl MenuInner {
                 MenuCmd::Redraw
             }
             ItemId::Back => {
-                let back_to = if self.view == MenuView::Keys { self.push_event(MenuEvent::KeysFocus); ItemId::OpenKeys } else if self.view == MenuView::Display { ItemId::OpenDisplay } else { ItemId::OpenLeagues };
+                if self.view == MenuView::Keys { self.push_event(MenuEvent::KeysFocus); }
+                let back_to = if self.preferences() {
+                    (self.work, self.mon_dpi, self.mon_h) = monitor_at(self.anchor);
+                    ItemId::OpenPreferences
+                } else if self.view == MenuView::Display { ItemId::OpenDisplay } else { ItemId::OpenLeagues };
                 self.view = MenuView::Main;
                 self.scroll = 0.0;
                 self.hover = None;
@@ -1261,6 +1241,10 @@ impl MenuInner {
             }
             ItemId::CheckClipboard => MenuCmd::CloseAndAct { act: MenuAct::CheckClipboard, return_focus: self.from_overlay },
             ItemId::ToggleExpedition => MenuCmd::CloseAndAct { act: MenuAct::ToggleExpedition, return_focus: self.from_overlay },
+            ItemId::ToggleWraemap => {
+                self.push_event(MenuEvent::Act(MenuAct::ToggleWraemap));
+                MenuCmd::None
+            }
             ItemId::ToggleBookPrices => MenuCmd::CloseAndAct { act: MenuAct::ToggleBookPrices, return_focus: self.from_overlay },
             ItemId::ResetLimit => MenuCmd::CloseAndAct { act: MenuAct::ResetLimit, return_focus: self.from_overlay },
             ItemId::Reload => MenuCmd::CloseAndAct { act: MenuAct::Reload, return_focus: self.from_overlay },
@@ -1286,7 +1270,7 @@ impl MenuInner {
                 Some(ItemId::OpenLeagues) => self.activate(ItemId::OpenLeagues, shift),
                 Some(ItemId::OpenKeys) => self.activate(ItemId::OpenKeys, shift),
                 Some(ItemId::OpenDisplay) => self.activate(ItemId::OpenDisplay, shift),
-                Some(ItemId::ToggleSettings) if !self.settings_open => self.activate(ItemId::ToggleSettings, shift),
+                Some(ItemId::OpenPreferences) => self.activate(ItemId::OpenPreferences, shift),
                 Some(ItemId::SliderTrack(k)) => if self.step_slider(k, 1, shift) { MenuCmd::Redraw } else { MenuCmd::None },
                 Some(ItemId::Channel(Channel::Stable)) => if self.move_focus(1) { MenuCmd::Redraw } else { MenuCmd::None },
                 _ => MenuCmd::None,
@@ -1295,10 +1279,9 @@ impl MenuInner {
                 (MenuView::Display, Some(ItemId::SliderTrack(k))) if vk == VK_LEFT.0 as u32 => {
                     if self.step_slider(k, -1, shift) { MenuCmd::Redraw } else { MenuCmd::None }
                 }
-                (MenuView::Keys, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
+                (MenuView::Settings | MenuView::Keys, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
                 (MenuView::Display, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
                 (MenuView::Leagues, _) if !self.started_in_leagues => self.activate(ItemId::Back, shift),
-                (_, Some(ItemId::ToggleSettings)) if self.settings_open => self.activate(ItemId::ToggleSettings, shift),
                 (_, Some(ItemId::Channel(Channel::Beta))) if vk == VK_LEFT.0 as u32 => if self.move_focus(-1) { MenuCmd::Redraw } else { MenuCmd::None },
                 _ => MenuCmd::None,
             },
@@ -1328,7 +1311,13 @@ pub struct TrayMenu {
 
 impl TrayMenu {
     pub fn new(owner: HWND) -> Self {
-        Self { hwnd: HWND::default(), inner: Rc::new(RefCell::new(MenuInner::new(owner))) }
+        let mut menu = MenuInner::new(owner);
+        menu.preferences_pos = std::fs::read_to_string(super::config::dir().join("settings_window.txt"))
+            .ok().and_then(|s| {
+                let (x, y) = s.trim().split_once(' ')?;
+                Some((x.parse().ok()?, y.parse().ok()?))
+            });
+        Self { hwnd: HWND::default(), inner: Rc::new(RefCell::new(menu)) }
     }
 
     pub fn editing_keys(&self) -> bool {
@@ -1427,15 +1416,8 @@ impl TrayMenu {
             return;
         }
         let mut cur = POINT::default();
-        let (work, mon_dpi, mon_h) = unsafe {
-            let _ = GetCursorPos(&mut cur);
-            let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            let (mut dx, mut dy) = (96, 96);
-            let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            (area_of(mi.rcWork), dx, (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1))
-        };
+        let _ = unsafe { GetCursorPos(&mut cur) };
+        let (work, mon_dpi, mon_h) = monitor_at((cur.x, cur.y));
         let dpi = settings::effective_dpi(mon_dpi, mon_h, snap.display.auto_scale, snap.display.menu_scale);
         let canvas = {
             let mut i = self.inner.borrow_mut();
@@ -1459,7 +1441,6 @@ impl TrayMenu {
             i.snap = snap;
             i.view = view;
             i.started_in_leagues = view == MenuView::Leagues;
-            i.settings_open = false;
             i.hover = None;
             i.focus = None;
             i.pressed = None;
@@ -1666,6 +1647,7 @@ fn close_inner(cell: &RefCell<MenuInner>, reason: CloseReason, return_focus_over
     i.focus = None;
     i.pressed = None;
     i.dragging = None;
+    i.move_offset = None;
     i.tracking = false;
     i.check_note = None;
     i.limit_row_sticky = false;
@@ -1694,6 +1676,7 @@ fn close_inner(cell: &RefCell<MenuInner>, reason: CloseReason, return_focus_over
 
 fn run_close_win32(h: HWND, timers: (bool, bool, bool), game: HWND, _closed_on_tray: bool) {
     unsafe {
+        if GetCapture() == h { let _ = ReleaseCapture(); }
         if timers.0 {
             let _ = KillTimer(Some(h), T_MENU_GUARD);
         }
@@ -1777,6 +1760,7 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     let cell = &*ptr;
     match m {
+        WM_DPICHANGED if cell.try_borrow().is_ok_and(|i| i.preferences()) => LRESULT(0),
         WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             let (was, kill_guard, game, ct) = close_inner(cell, CloseReason::OutsideClick, false);
             if was {
@@ -1869,6 +1853,27 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            let moving = cell.try_borrow().ok().and_then(|i| i.move_offset);
+            if let Some((dx, dy)) = moving {
+                let mut p = POINT::default();
+                if GetCursorPos(&mut p).is_err() { return LRESULT(0); }
+                let (work, dpi, height) = monitor_at((p.x, p.y));
+                let (pos, changed) = {
+                    let mut i = cell.borrow_mut();
+                    let changed = work != i.work || dpi != i.mon_dpi;
+                    (i.work, i.mon_dpi, i.mon_h) = (work, dpi, height);
+                    let pos = stay::fit((p.x - dx, p.y - dy), i.win_size, work);
+                    i.win_pos = pos;
+                    i.preferences_pos = Some(pos);
+                    (pos, changed)
+                };
+                if changed {
+                    redraw_from_proc(h, cell);
+                } else {
+                    let _ = SetWindowPos(h, None, pos.0, pos.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+                }
+                return LRESULT(0);
+            }
             let fine = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let (need_track, redraw) = {
                 let Ok(mut i) = cell.try_borrow_mut() else { return LRESULT(0) };
@@ -1921,6 +1926,15 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_SETCURSOR => {
+            if cell.try_borrow().is_ok_and(|i| i.preferences()) {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(h, &mut p);
+                if cell.try_borrow().is_ok_and(|i| i.move_offset.is_some() || i.in_title(p.x as f32 / i.scale(), p.y as f32 / i.scale())) {
+                    SetCursor(LoadCursorW(None, IDC_SIZEALL).ok());
+                    return LRESULT(1);
+                }
+            }
             let hand = cell.try_borrow().is_ok_and(|i| i.hover.is_some() || i.dragging.is_some());
             SetCursor(LoadCursorW(None, if hand { IDC_HAND } else { IDC_ARROW }).ok());
             return LRESULT(1);
@@ -1936,7 +1950,11 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 let x = (lp.0 & 0xFFFF) as i16 as f32 / k;
                 let y = (lp.0 >> 16 & 0xFFFF) as i16 as f32 / k;
                 let hit = i.hit_at(x, y).filter(|(_, en)| *en).map(|(id, _)| id);
-                if let Some(ItemId::SliderTrack(kind)) = hit {
+                if i.in_title(x, y) {
+                    i.move_offset = Some(((x*k).round() as i32, (y*k).round() as i32));
+                    i.pressed = None;
+                    (true, false)
+                } else if let Some(ItemId::SliderTrack(kind)) = hit {
                     i.dragging = Some(kind);
                     i.pressed = None;
                     i.hover = hit;
@@ -1965,7 +1983,17 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 let k = i.scale();
                 let x = (lp.0 & 0xFFFF) as i16 as f32 / k;
                 let y = (lp.0 >> 16 & 0xFFFF) as i16 as f32 / k;
-                if let Some(kind) = i.dragging.take() {
+                if i.move_offset.take().is_some() {
+                    if i.preferences_pos.is_some() {
+                        let (x, y) = i.win_pos;
+                        i.preferences_pos = Some((x, y));
+                        let file = super::config::dir().join("settings_window.txt");
+                        if let Err(e) = std::fs::write(file, format!("{x} {y}\n")) {
+                            super::net::log(&format!("settings_window.txt: {e}"));
+                        }
+                    }
+                    (true, MenuCmd::None)
+                } else if let Some(kind) = i.dragging.take() {
                     let _ = i.set_slider_at(kind, x, shift, true);
                     (true, MenuCmd::Redraw)
                 } else {
@@ -1987,6 +2015,7 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CAPTURECHANGED => {
             let redraw = {
                 let Ok(mut i) = cell.try_borrow_mut() else { return LRESULT(0) };
+                i.move_offset = None;
                 if i.dragging.take().is_some() {
                     let cfg = i.snap.display;
                     i.push_event(MenuEvent::Act(MenuAct::SetDisplay { cfg, save: true }));
@@ -2044,6 +2073,17 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
+fn monitor_at((x, y): (i32, i32)) -> (Area, u32, i32) {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let (mut dx, mut dy) = (96, 96);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        (area_of(mi.rcWork), dx, (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1))
     }
 }
 

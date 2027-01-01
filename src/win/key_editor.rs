@@ -2,7 +2,9 @@
 use super::*;
 
 pub(super) const WIDTH: f32 = 534.0;
-pub(super) const HEIGHT: f32 = 526.0;
+pub(super) const HEADER: f32 = 42.;
+pub(super) const HEIGHT: f32 = 558.;
+const WRAEMAP_HINT: &str = "WraeMap различает соседние реликты по контурам карты Tab и миникарты. При ручном сканировании модуль работает локально, без чтения памяти игры и отправки снимков. После отключения и перезапуска используется Atlas.";
 const INK: Color = Color(0x142022, 1.0);
 
 #[derive(Default)]
@@ -87,7 +89,60 @@ impl MenuInner {
         MenuCmd::Redraw
     }
 
-    pub(super) fn draw_keys(&mut self, c: &mut Canvas, x: f32, y: f32) {
+    fn draw_general(&mut self, c: &mut Canvas, left: f32, y: f32, w: f32) {
+        let active = self.active_id();
+        for (top, title) in [(68., "ОСНОВНЫЕ"), (253., "ОБСЛУЖИВАНИЕ")] {
+            c.text(title, F_BADGE, Rect::new(left, y+top, w, 18.), Align::Left, false, GOLD);
+            let start = left + c.measure(title, F_BADGE, w, false).0 + 12.;
+            c.fill(Rect::new(start, y+top+9., left+w-start, 1.), 0., LINE);
+        }
+        let rows = [
+            (90., ItemId::ToggleAutostart, "Запуск с Windows", "Открывать WraeScope при входе в систему", Some(self.snap.autostart)),
+            (144., ItemId::ToggleBookPrices, "Цены по клику на реликт", "Большая экспедиция · при открытой коллекции", Some(self.snap.book_prices)),
+            (198., ItemId::ToggleWraemap, "WraeMap", "Картография Большой экспедиции · после перезапуска", Some(self.snap.wraemap)),
+            (275., ItemId::OpenSettings, "Открыть settings.ini", "Редактировать файл настроек вручную", None),
+            (329., ItemId::Reload, "Перечитать настройки", "Применить изменения из файлов настроек", None),
+            (383., ItemId::ResetLimit, "Сбросить лимит trade2", "Сбросить локальный таймер и счётчики", None),
+        ];
+        for (top, id, title, note, toggle) in rows {
+            if id == ItemId::ResetLimit && self.show_limit_row() { continue; }
+            if id == ItemId::ToggleWraemap && !cfg!(feature = "wraemap") { continue; }
+            let r = Rect::new(left, y+top, w, 49.);
+            let hot = active == Some(id);
+            c.fill(r, 7., if hot { CARD_HOT } else { CARD });
+            if hot { c.stroke(r, 7., 1., Color(RUNE.0, 0.35)); }
+            c.text(title, F_TITLE, Rect::new(left+14., r.y+3., w-76., 22.), Align::Left, false, if hot { GOLD } else { TEXT });
+            c.text(note, F_SMALL, Rect::new(left+14., r.y+24., w-76., 20.), Align::Left, false, DIM);
+            let (cx, cy) = (left+w-32., r.y+r.h/2.);
+            if let Some(on) = toggle {
+                let ink = if on { RUNE } else { DIM };
+                c.fill(Rect::new(cx-16., cy-9., 32., 18.), 9., Color(ink.0, 0.24));
+                c.dot(cx + if on { 7. } else { -7. }, cy, 5.5, ink);
+            } else if id == ItemId::OpenSettings {
+                c.text("↗", F_TITLE, Rect::new(cx-12., cy-12., 24., 24.), Align::Center, false, DIM);
+            } else {
+                draw_refresh_icon(c, cx, cy, if hot { GOLD } else { DIM }, if hot { CARD_HOT } else { CARD });
+            }
+            self.hits.push(Hit { rect: r, id, enabled: true, scrollable: false, content_y: 0. });
+        }
+        sep(c, left, y+440., w);
+        self.draw_row(c, left-6., y+460., 98., 32., ItemId::Back, true, |c, r, hot| {
+            draw_back_chevron(c, r.x+13., r.y+16., DIM);
+            c.text("Назад", F_ROW, r, Align::Center, false, if hot { GOLD } else { TEXT });
+        });
+        if active == Some(ItemId::ToggleWraemap) {
+            c.text(WRAEMAP_HINT, F_SMALL, Rect::new(left+96., y+445., w-96., 63.), Align::Left, true, RUNE);
+            return;
+        }
+        let message = if self.editor.draft == self.snap.bindings {
+            "Наведите курсор на WraeMap для описания"
+        } else {
+            "Сохраните изменения на вкладке «Горячие клавиши»"
+        };
+        c.text(message, F_SMALL, Rect::new(left+96., y+460., w-96., 32.), Align::Right, false, DIM);
+    }
+
+    pub(super) fn draw_preferences(&mut self, c: &mut Canvas, x: f32, y: f32) {
         let left = x + 20.;
         let right = x + WIDTH - 20.;
         let w = right - left;
@@ -126,31 +181,49 @@ impl MenuInner {
             );
             r
         };
-        let title = Font { size: 18., bold: true };
-        c.fill(Rect::new(left, y + 18., 42., 42.), 10., Color(0x203536, 1.));
-        keyboard(c, left + 21., y + 39., 1., RUNE);
-        c.text(
-            "Горячие клавиши",
-            title,
-            Rect::new(left + 56., y + 14., 330., 26.),
-            Align::Left,
-            false,
-            TEXT,
-        );
-        c.text(
-            "Выберите действие и нажмите новое сочетание",
-            F_SMALL,
-            Rect::new(left + 56., y + 40., 340., 20.),
-            Align::Left,
-            false,
-            DIM,
-        );
-        let close = Rect::new(right - 30., y + 16., 30., 30.);
-        hit(close, ItemId::DismissKeys, true);
-        if active == Some(ItemId::DismissKeys) {
-            c.fill(close, 6., CARD_HOT);
+        let cy = y + 22.;
+        c.text("Настройки", Font { size: 16., bold: true }, Rect::new(left, y+6., 110., 32.), Align::Left, false, TEXT);
+        c.text("WraeScope", F_BADGE, Rect::new(left+104., y+7., 96., 32.), Align::Left, false, GOLD);
+        for row in [-2., 2.] {
+            for col in -3..=3 {
+                c.dot(x + WIDTH / 2. + col as f32 * 5., cy + row, 1., FAINT);
+            }
         }
-        c.text("×", Font { size: 19., bold: false }, close, Align::Center, false, TEXT);
+        let close = Rect::new(right-28., y+8., 28., 28.);
+        hit(close, ItemId::DismissKeys, true);
+        let hot = active == Some(ItemId::DismissKeys);
+        if hot { c.fill(close, 6., Color(BAD.0, 0.15)); }
+        c.text("×", Font { size: 19., bold: false }, close, Align::Center, false, if hot { BAD } else { DIM });
+
+        let y = y + HEADER - 10.;
+        c.fill(Rect::new(left, y+12., w, 42.), 9., Color(0x101216, 1.));
+        for (tab, id, label, offset, width) in [
+            (MenuView::Settings, ItemId::OpenPreferences, "Общие", 3., 242.),
+            (MenuView::Keys, ItemId::OpenKeys, "Горячие клавиши", 249., 242.),
+        ] {
+            let r = Rect::new(left+offset, y+15., width, 36.);
+            let selected = self.view == tab;
+            let ink = if selected { RUNE } else if active == Some(id) { TEXT } else { DIM };
+            if selected {
+                c.fill(r, 7., Color(RUNE.0, 0.16));
+                c.stroke(r, 7., 1., Color(RUNE.0, 0.42));
+            } else if active == Some(id) {
+                c.fill(r, 7., CARD_HOT);
+            }
+            let label_w = c.measure(label, F_TITLE, 200., false).0 + 2.;
+            let start = r.x + (width - label_w - 30.) / 2.;
+            if tab == MenuView::Keys {
+                keyboard(c, start+10., r.y+18., 0.78, ink);
+            } else {
+                draw_sliders_icon(c, start+10., r.y+18., ink);
+            }
+            c.text(label, F_TITLE, Rect::new(start+30., r.y, label_w, r.h), Align::Left, false, ink);
+            hit(r, id, true);
+        }
+        if self.view == MenuView::Settings {
+            self.draw_general(c, left, y, w);
+            return;
+        }
 
         for (top, label, accent) in [(76., "ОСНОВНЫЕ", GOLD), (205., "БОЛЬШАЯ ЭКСПЕДИЦИЯ", RUNE)]
         {
@@ -432,17 +505,76 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "wraemap")]
+    fn wraemap_hint_and_switch() {
+        let mut menu = MenuInner::new(HWND::default());
+        menu.is_open = true;
+        menu.view = MenuView::Settings;
+        menu.hover = Some(ItemId::ToggleWraemap);
+        for dpi in [96., 144., 192.] {
+            menu.dpi = dpi;
+            let (mut canvas, _, _) = menu.layout_and_draw(Canvas::new(dpi).unwrap());
+            assert!(canvas.measure(WRAEMAP_HINT, F_SMALL, WIDTH-40.-96., true).1 <= 63.);
+            let r = menu.hits.iter().find(|h| h.id == ItemId::ToggleWraemap).unwrap().rect;
+            assert_eq!(menu.hit_at(r.x+r.w-32., r.y+r.h/2.), Some((ItemId::ToggleWraemap, true)));
+        }
+        menu.activate(ItemId::ToggleWraemap, false);
+        assert!(matches!(menu.pending.pop_front(), Some(MenuEvent::Act(MenuAct::ToggleWraemap))));
+        assert_eq!(menu.view, MenuView::Settings);
+    }
+
+    #[test]
+    fn settings_and_keys_share_window_and_keep_edits() {
+        let mut menu = MenuInner::new(HWND::default());
+        menu.is_open = true;
+        menu.work = (0, 0, 1920, 1040);
+        let (canvas, _, _) = menu.layout_and_draw(Canvas::new(96.).unwrap());
+        let main: Vec<_> = menu.hits.iter().map(|h| h.id).collect();
+        assert!(!main.contains(&ItemId::OpenKeys));
+        menu.anchor = (1910, 1050);
+        menu.activate(ItemId::OpenPreferences, false);
+        assert_eq!(menu.view, MenuView::Settings);
+        let (canvas, pos, size) = menu.layout_and_draw(canvas);
+        assert_eq!((pos.0 + size.0, pos.1 + size.1), (1920, 1040));
+        assert!(menu.in_title(MARGIN+100., MARGIN+22.));
+        assert!(!menu.in_title(MARGIN+WIDTH-32., MARGIN+22.));
+        assert!(!menu.in_title(MARGIN+100., MARGIN+65.));
+        for id in [ItemId::ToggleAutostart, ItemId::ToggleBookPrices, ItemId::OpenSettings, ItemId::Reload, ItemId::ResetLimit] {
+            assert!(menu.hits.iter().any(|h| h.id == id && h.enabled));
+        }
+        menu.activate(ItemId::OpenKeys, false);
+        let (canvas, keys_pos, keys_size) = menu.layout_and_draw(canvas);
+        assert_eq!((pos, size), (keys_pos, keys_size));
+        menu.preferences_pos = Some((121, 99));
+        let (canvas, moved, _) = menu.layout_and_draw(canvas);
+        assert_eq!(moved, (121, 99));
+        menu.activate(ItemId::Bind(2), false);
+        menu.record_key(82, false, true, false);
+        menu.activate(ItemId::OpenPreferences, false);
+        let (canvas, _, _) = menu.layout_and_draw(canvas);
+        menu.activate(ItemId::OpenKeys, false);
+        assert_eq!(menu.editor.draft.keys[2], "Alt+R");
+        assert_eq!(menu.snap.bindings.keys[2], "F7");
+        let (canvas, _, _) = menu.layout_and_draw(canvas);
+        menu.activate(ItemId::Back, false);
+        menu.layout_and_draw(canvas);
+        assert_eq!(menu.hits.iter().map(|h| h.id).collect::<Vec<_>>(), main);
+    }
+
+    #[test]
     fn editor_layout_and_input() {
         let mut menu = MenuInner::new(HWND::default());
         menu.is_open = true;
         menu.work = (-1920, 0, 1920, 1040);
         menu.dpi = 144.;
         let (canvas, _, _) = menu.layout_and_draw(Canvas::new(144.).unwrap());
+        menu.activate(ItemId::OpenPreferences, false);
+        let (canvas, _, _) = menu.layout_and_draw(canvas);
         menu.activate(ItemId::OpenKeys, false);
         assert_eq!(menu.view, MenuView::Keys);
         let (canvas, pos, size) = menu.layout_and_draw(canvas);
         assert!(pos.0 >= -1920 && pos.0 + size.0 <= 0 && pos.1 >= 0 && pos.1 + size.1 <= 1040);
-        assert_eq!(menu.hits.len(), 19);
+        assert_eq!(menu.hits.len(), 21);
         for h in &menu.hits {
             let r = h.rect;
             assert_eq!(menu.hit_at(r.x + r.w / 2., r.y + r.h / 2.), Some((h.id, true)));

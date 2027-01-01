@@ -664,7 +664,8 @@ pub fn plan_with_sockets(pack: &Pack, it: &Item, slack: f32, class: Option<&Clas
             // свойства дают 279 характеристик. Одну строку точнее искать саму по себе, случайную — по её наличию.
             let of = |r: &Row| matches!(&r.target, Target::Stat(i) if it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| pack.stat_at(f.off)).any(|st| part(st.en) && st.ids.split(' ').any(|x| i[0] == x)));
             let parts: Vec<&Row> = rows.iter().filter(|r| r.sect != Sect::Total && r.kind != Kind::Rune && of(r)).collect();
-            if parts.len() < 2 || parts.iter().any(|r| r.random) {
+            // При частичном раскрытии сумма не заменяет конкретные выпавшие свойства Бездны.
+            if parts.len() < 2 || parts.iter().any(|r| r.random || (it.unrevealed > 0 && r.kind == Kind::Desecrated)) {
                 continue;
             }
             let (lo, hi) = it.lines.iter().filter(|l| l.kind != Kind::Rune).filter_map(|l| l.found.as_ref()).map(|f| (weigh(pack.stat_at(f.off).en), f)).fold((0.0, 0.0), |(a, b), (k, f)| (a + k * f.lo, b + k * f.hi));
@@ -1414,7 +1415,7 @@ impl Plan {
             }
         }
         let all = filters.len() + pairs;
-        let stats = if eff_level == 1 && all >= 2 {
+        let mut stats = if eff_level == 1 && all >= 2 {
             filters.append(&mut either);
             // у уникальной вещи отмечены все числа, и все сразу повторяются редко: хватит половины
             let need = if unique { all - all / 2 } else { all - 1 };
@@ -1427,6 +1428,16 @@ impl Plan {
             }
             s
         };
+
+        // Обязательное условие даже при поиске похожих. В группе count его можно было бы пропустить.
+        if it.unrevealed > 0 {
+            let required = json!({"id": "pseudo.pseudo_number_of_unrevealed_mods", "value": {"min": it.unrevealed}});
+            if stats[0]["type"] == "and" {
+                stats[0]["filters"].as_array_mut().unwrap().push(required);
+            } else {
+                stats.push(json!({"type": "and", "filters": [required]}));
+            }
+        }
 
         // На trade2 валюта и товары обмена Альвы не выставляются в Instant Buyout (`securable` всегда даёт 0 лотов),
         // поэтому для них по умолчанию ищем `available` (выкуп + в сети).

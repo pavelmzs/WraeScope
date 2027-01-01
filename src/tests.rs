@@ -7,6 +7,94 @@ fn samples(s: &'static str) -> Vec<(&'static str, &'static str)> {
 const EN: &str = include_str!("samples_en.txt");
 const RU: &str = include_str!("samples_ru.txt");
 
+fn check_unrevealed(pack: &Pack, text: &str, count: u8) -> Item {
+    let it = parse(pack, text).unwrap();
+    assert_eq!(it.unrevealed, count);
+    let p = plan(pack, &it, 0.1, None);
+    for level in 0..=2 {
+        let q = p.query(&it, &Shop::default(), level);
+        let mut seen = 0;
+        for group in q["query"]["stats"].as_array().unwrap() {
+            for f in group["filters"].as_array().unwrap() {
+                assert_ne!(f["id"], "pseudo.pseudo_number_of_desecrated_mods");
+                if f["id"] == "pseudo.pseudo_number_of_unrevealed_mods" {
+                    assert_eq!(group["type"], "and");
+                    assert_eq!(f["value"], serde_json::json!({"min": count}));
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, usize::from(count > 0), "{q}");
+    }
+    it
+}
+
+#[test]
+fn unrevealed_lot_shows_own_count_or_search_minimum() {
+    use crate::lot::Lot;
+    let jewel = Lot::read(&serde_json::json!({
+        "veiledMods": [{"image":"a"}, {"image":"b"}, {"image":"c"}, {"image":"d"}, {"image":"e"}]
+    }));
+    assert_eq!(jewel.unrevealed_label(4).as_deref(), Some("5"));
+    let partial = Lot::read(&serde_json::json!({
+        "explicitMods": [{"flags":{"veiled":true}}, {"description":"Desecrated Suffix"}],
+        "veiledMods": [{}, {}],
+        "desecratedMods": [{"description":"+12 to Strength", "flags":{"desecrated":true}}]
+    }));
+    assert_eq!(partial.unrevealed_label(2).as_deref(), Some("2"));
+    assert_eq!(partial.mods.len(), 1);
+    assert_eq!(partial.mods[0].text, "+12 to Strength");
+    let plain = Lot::read(&serde_json::json!({"desecratedMods": [{"description":"+12 to Strength"}]}));
+    assert_eq!(plain.unrevealed_label(0), None);
+    assert_eq!(Lot::default().unrevealed_label(4).as_deref(), Some("≥4"));
+}
+
+#[test]
+fn unrevealed_heart_counts_and_excludes_unique_prices() {
+    use crate::uniq::{estimate_unique, sight, Quote, QuoteV2, Quotes};
+    let pack = Pack::load();
+    let mut quotes = Quotes::default();
+    let v2 = QuoteV2 { checked: 10000, snap_div: 300.0, total: 30, sellers: 10, clean: true, ..Default::default() };
+    quotes.put("L", "Heart of the Well", Quote { low: 1.0, high: 1.0, when: 10000, v2: Some(v2), ..Default::default() });
+    let mut found = crate::trade::Found::default();
+    found.total = 6;
+    found.list = (1..=6).map(|n| Listing { ex: Some(n as f32), amount: n as f32, currency: "exalted".into(), seller: n.to_string(), ..Default::default() }).collect();
+    let ordinary = parse(&pack, "Item Class: Jewels\nRarity: Unique\nHeart of the Well\nDiamond\n--------\nItem Level: 73\n").unwrap();
+    let p = plan(&pack, &ordinary, 0.1, None);
+    assert!(estimate_unique(&pack, &quotes, "L", &p, &ordinary, 300.0, 10100).is_some());
+    assert!(sight(&p, &ordinary, &Shop::default(), &found, None).is_some());
+    for source in [EN, RU] {
+        let five = samples(source).into_iter().find(|(n, _)| *n == "HeartOfTheWell").unwrap().1;
+        check_unrevealed(&pack, five, 5);
+        let four = five[..five.rfind('{').unwrap()].replace("Veiled", "");
+        let localized = four.replace("Desecrated Prefix", "Очернённый префикс").replace("Desecrated Suffix", "Очерненный суффикс");
+        for text in [four, localized] {
+            let it = check_unrevealed(&pack, &text, 4);
+            assert_eq!(it.unique_en.as_deref(), Some("Heart of the Well"));
+            assert!(!it.unidentified);
+            let p = plan(&pack, &it, 0.1, None);
+            assert!(estimate_unique(&pack, &quotes, "L", &p, &it, 300.0, 10100).is_none());
+            assert!(sight(&p, &it, &Shop::default(), &found, None).is_none());
+        }
+    }
+}
+
+#[test]
+fn unrevealed_partial_keeps_revealed_stats() {
+    let pack = Pack::load();
+    let base = "Item Class: Jewels\nRarity: Unique\nHeart of the Well\nDiamond\n--------\nItem Level: 80\n--------\n";
+    let revealed = "{ Desecrated Unique Modifier }\n+12 to Strength\n{ Desecrated Unique Modifier }\n+15 to Dexterity\n";
+    let pending = "{ Prefix Modifier \"\" }\nDesecrated Prefix\n{ Suffix Modifier \"\" }\nDesecrated Suffix\n";
+    let partial = check_unrevealed(&pack, &format!("{base}{revealed}{pending}"), 2);
+    let full = check_unrevealed(&pack, &format!("{base}{revealed}"), 0);
+    let query = |it: &Item| plan(&pack, it, 0.1, None).query(it, &Shop::default(), 0);
+    let q = query(&partial);
+    let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
+    assert_eq!(filters.iter().filter(|f| f["id"].as_str().unwrap().starts_with("explicit.")).count(), 2, "{q}");
+    assert_eq!(query(&full)["query"]["stats"][0]["filters"][0]["id"], "pseudo.pseudo_total_attributes");
+    check_unrevealed(&pack, &format!("{base}Desecrated Prefix\nDesecrated Suffix\n"), 2);
+}
+
 fn draw(pl: &Plan) {
     for r in &pl.rows {
         let t = r.tier.map_or(String::new(), |t| format!("{}{}", match r.suffix { Some(true) => "S", Some(false) => "P", _ => "T" }, t.0));
@@ -1271,6 +1359,10 @@ fn query_is_what_the_window_shows() {
             assert_eq!(f("trade_filters", "indexed")["option"].as_str().unwrap_or(""), shop.listed);
             let stats: Vec<&serde_json::Value> = q["stats"].as_array().unwrap().iter().flat_map(|g| g["filters"].as_array().unwrap()).collect();
             let (mut want, mut nums, mut pairs) = (0, 0, 0);
+            if it.unrevealed > 0 {
+                want += 1;
+                assert!(stats.iter().any(|s| s["id"] == "pseudo.pseudo_number_of_unrevealed_mods" && s["value"]["min"] == it.unrevealed));
+            }
             for r in &pl.rows {
                 match &r.target {
                     Target::Num(g, k) => {
@@ -3177,6 +3269,7 @@ Adds 999 Quantum Frogs
 { Desecrated Suffix Modifier \"of Amanamu\" (Tier: 1) — Elemental, Fire, Chaos, Resistance }
 +17(13-17)% to Fire and Chaos Resistances";
     let it = parse(&p, mixed).unwrap();
+    assert_eq!(it.unrevealed, 1);
     assert_eq!((it.prefixes, it.suffixes), (Some(2), Some(2)));
     let pl = plan(&p, &it, 0.1, None);
     assert_eq!(pl.slots.map(|s| (s.open_p(), s.open_s())), Some((1, 1)));

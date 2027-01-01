@@ -368,6 +368,8 @@ pub fn read_all(items: &[Value]) -> Vec<Listing> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Found {
+    /// Условие именно этой выдачи, даже пока в окне уже меняют фильтры.
+    pub unrevealed_min: u8,
     pub id: String,
     pub total: u64,
     pub list: Vec<Listing>,
@@ -1035,7 +1037,7 @@ impl Client {
             }
         }
         let (relaxed, b) = best.ok_or("trade2 не ответил")?;
-        let mut f = Found { id: b.id, total: b.total.max(b.result.len() as u64), list: vec![], relaxed, at: None, host: self.host, rest: b.result };
+        let mut f = Found { id: b.id, total: b.total.max(b.result.len() as u64), list: vec![], relaxed, at: None, host: self.host, rest: b.result, unrevealed_min: it.unrevealed };
         if f.more() {
             let res = if fetch_two { self.pages2(http, &mut f) } else { self.page(http, &mut f) };
             if let Err(e) = res {

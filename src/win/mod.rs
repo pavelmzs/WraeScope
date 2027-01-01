@@ -2696,6 +2696,7 @@ impl App {
             screen_info: ((area.right - area.left).max(1), (area.bottom - area.top).max(1), mon_dpi),
             overlay_visible: self.visible,
             book_prices: self.exped_ui.cfg.book_prices,
+            wraemap: self.exped_ui.cfg.wraemap,
             helper_on: self.helper_state.enabled,
             helper_status: self.helper_status_text(),
         }
@@ -2780,6 +2781,16 @@ impl App {
             match act {
                 MenuAct::CheckClipboard => self.check(true),
                 MenuAct::ToggleExpedition => self.toggle_expedition(),
+                MenuAct::ToggleWraemap => {
+                    let on = !self.exped_ui.cfg.wraemap;
+                    if let Err(e) = exped_ui::ExpedCfg::save_wraemap(on) {
+                        self.balloon("WraeMap", &format!("Не удалось сохранить настройку: {e}"));
+                        return;
+                    }
+                    // Выбор для следующего запуска. Текущая коллекция продолжает работать как прежде.
+                    self.exped_ui.cfg.wraemap = on;
+                    self.sync_tray_menu();
+                }
                 MenuAct::ToggleBookPrices => {
                     let on = !self.exped_ui.cfg.book_prices;
                     if on && MessageBoxW(Some(self.hwnd),

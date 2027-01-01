@@ -96,6 +96,8 @@ pub struct Item {
     pub mirrored: bool,
     pub sanctified: bool,
     pub unidentified: bool,
+    /// Число заглушек Бездны, без уже раскрытых свойств.
+    pub unrevealed: u8,
     pub skill_level: u32,
     /// Игра показала разброс и тиры (Ctrl+Alt+C). Иначе не понять, какое число постоянное, а какое выпало.
     pub detailed: bool,
@@ -644,6 +646,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         mirrored: false,
         sanctified: false,
         unidentified: false,
+        unrevealed: 0,
         skill_level: 0,
         detailed: false,
         prefixes: None,
@@ -736,7 +739,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
     if moddable {
         let (mut p, mut s, mut next_id) = (0u8, 0u8, 0u16);
         for sec in &rest {
-            let (lines, sp, ss) = section_lines(pack, sec, &it, advanced, &mut next_id);
+            let (lines, sp, ss) = section_lines(pack, sec, &mut it, advanced, &mut next_id);
             it.lines.extend(lines);
             p = p.saturating_add(sp);
             s = s.saturating_add(ss);
@@ -828,7 +831,11 @@ fn property(it: &mut Item, l: &str) -> bool {
     true
 }
 
-fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool, next_id: &mut u16) -> (Vec<Line>, u8, u8) {
+pub(crate) fn unrevealed_affix(text: &str) -> bool {
+    matches!(norm(line_mark(text).0).as_str(), "desecrated prefix" | "desecrated suffix" | "очерненный префикс" | "очерненный суффикс")
+}
+
+fn section_lines(pack: &Pack, sec: &[&str], it: &mut Item, advanced: bool, next_id: &mut u16) -> (Vec<Line>, u8, u8) {
     let mut out: Vec<Line> = vec![];
     let mut cur: Option<(Kind, Option<u32>, Option<bool>)> = None;
     let mut cur_id = 0u16;
@@ -862,6 +869,12 @@ fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool, next_id: 
             continue;
         }
         let mut hit = None;
+        // Заголовок может быть пустым или "Veiled". Сама строка встречается и без заголовка.
+        if unrevealed_affix(l) {
+            it.unrevealed = it.unrevealed.saturating_add(1);
+            i += 1;
+            continue;
+        }
         for take in (1..=4.min(sec.len() - i)).rev() {
             if sec[i..i + take].iter().any(|x| x.starts_with('{')) {
                 continue;

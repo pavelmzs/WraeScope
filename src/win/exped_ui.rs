@@ -91,15 +91,23 @@ impl ExpedCfg {
     }
 
     pub fn save_book_prices(on: bool) -> std::io::Result<()> {
+        Self::save_flag("expedition_book_prices", on)
+    }
+
+    pub fn save_wraemap(on: bool) -> std::io::Result<()> {
+        Self::save_flag("exped_wraemap", on)
+    }
+
+    fn save_flag(key: &str, on: bool) -> std::io::Result<()> {
         let path = Self::path();
         let text = match std::fs::read(&path) {
             Ok(bytes) => settings::decode(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
         };
-        let text = super::hotkeys::patch(&text, &[("expedition_book_prices", if on { "true" } else { "false" })]);
+        let text = super::hotkeys::patch(&text, &[(key, if on { "true" } else { "false" })]);
         std::fs::create_dir_all(config::dir())?;
-        let tmp = path.with_extension("prices.tmp");
+        let tmp = path.with_extension("flag.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, path)
     }

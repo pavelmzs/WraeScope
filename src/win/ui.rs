@@ -77,6 +77,7 @@ const BAD: Color = Color(0xE08A74, 1.0);
 const CORRUPT: Color = Color(0xE85A5A, 1.0);
 /// Свойства предмета, руны, префиксы и суффиксы.
 const MOD: Color = Color(0xAFB9EC, 1.0);
+const UNREVEALED: Color = Color(0xC8ACFF, 1.0);
 const RUNE: Color = Color(0x93C8C0, 1.0);
 const PREFIX: Color = Color(0xE39A86, 1.0);
 const SUFFIX: Color = Color(0x86B4E6, 1.0);
@@ -563,6 +564,11 @@ impl Panel {
             c.text(&name, f_name, plate, Align::Center, false, tint);
         }
         y += plate_h + 6.0;
+        if let Some(it) = self.item.as_ref().filter(|it| it.unrevealed > 0) {
+            let label = format!("{} {}", t("Нераскрытых свойств:", "Unrevealed modifiers:"), it.unrevealed);
+            c.text(&label, st.label(), Rect::new(x0, y, width, bar_h), Align::Center, false, UNREVEALED);
+            y += bar_h;
+        }
 
         // ---------------------------------------------------------- полоса возврата для неопознанного уника (над скроллом)
         if !self.picking() && self.unid.is_some() {
@@ -1959,7 +1965,7 @@ impl Panel {
         let how = match &self.state {
             State::Approx(_) => t("Открыть поиск на сайте trade2", "Open search on trade2"),
             State::Done(f, _) if open_slots && f.relaxed == 1 => t("со свободным слотом мало, без него — на сайте", "few with open slot, without it — site"),
-            State::Done(f, _) if f.relaxed == 1 || (open_slots && f.relaxed == 2) => t("точных мало, это похожие — на сайте", "few exact, similar shown — site"),
+            State::Done(f, _) if f.relaxed == 1 || (open_slots && f.relaxed == 2) || (f.relaxed > 0 && self.item.as_ref().is_some_and(|i| i.unrevealed > 0)) => t("точных мало, это похожие — на сайте", "few exact, similar shown — site"),
             State::Done(f, _) if f.relaxed == 2 && self.item.as_ref().is_some_and(|i| i.rarity == Rarity::Unique) => t("таких значений нет, цена только по имени — на сайте", "no such rolls, priced by name only — site"),
             State::Done(f, _) if f.relaxed >= 2 => t("только по двум главным строкам — на сайте", "two main lines only — site"),
             _ => t("Результаты на сайте trade2", "Results on the trade2 site"),
@@ -2029,7 +2035,9 @@ impl Panel {
             c.text(s, f, Rect::new(cx + k.0, y, k.1, h), k.2, false, Color(col.0, col.1 * fade))
         };
         c.fill(Rect::new(cx, y, w, row_h), 6.0, Color(0x2A2E38, 1.0));
-        for (i, s) in [t("Цена", "Price"), "iLvl", ["", t("УВС", "DPS"), t("Защита", "Defence")][power], t("Аккаунт", "Account"), t("Выставлено", "Listed")].iter().enumerate() {
+        let show_hidden = power == 0 && (f.unrevealed_min > 0 || f.list.iter().any(|l| l.item.unrevealed > 0));
+        let extra = if show_hidden { t("Скрыто", "Hidden") } else { ["", t("УВС", "DPS"), t("Защита", "Defence")][power] };
+        for (i, s) in [t("Цена", "Price"), "iLvl", extra, t("Аккаунт", "Account"), t("Выставлено", "Listed")].iter().enumerate() {
             cell(c, i, y, row_h, s, f_label, TEXT);
         }
         y += row_h + 1.0;
@@ -2082,14 +2090,17 @@ impl Panel {
                 cell(c, 1, y, row_h, &l.ilvl.to_string(), f_small, DIM);
             }
             let v = [0.0, l.dps, l.defence][power];
+            let hidden = l.item.unrevealed_label(f.unrevealed_min);
             if v > 0.0 {
                 cell(c, 2, y, row_h, &format!("{v:.0}"), f_small, TEXT);
+            } else if let Some(count) = hidden.as_deref().filter(|_| show_hidden) {
+                cell(c, 2, y, row_h, count, f_label, UNREVEALED);
             }
             cell(c, 3, y, row_h, l.seller.split('#').next().unwrap_or(""), f_small, DIM);
             cell(c, 4, y, row_h, &age(self.now.saturating_sub(l.indexed) / 60, ru), f_small, DIM);
             y += row_h;
             if open {
-                y = lot(c, st, pack, &l.item, cx, y, w, ru);
+                y = lot(c, st, pack, &l.item, hidden.as_deref(), cx, y, w, ru);
             }
             c.line((cx + 4.0, y), (cx + w - 4.0, y), 1.0, Color(LINE.0, 0.45));
         }
@@ -2603,7 +2614,7 @@ fn flow(c: &mut Canvas, st: UiStyle, r: Rect, bits: &[Bit]) {
 
 /// Раскрытый лот — та же карточка, что в игре: картинка, база, требования, защита или урон,
 /// все свойства с тирами, а под ними суммы и пометки.
-fn lot(c: &mut Canvas, st: UiStyle, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32, ru: bool) -> f32 {
+fn lot(c: &mut Canvas, st: UiStyle, pack: &Pack, l: &Lot, hidden: Option<&str>, x: f32, y: f32, w: f32, ru: bool) -> f32 {
     /// Строка карточки: подпись слева, текст, выделенное число, цвета и высота.
     struct Line {
         tag: String,
@@ -2681,6 +2692,10 @@ fn lot(c: &mut Canvas, st: UiStyle, pack: &Pack, l: &Lot, x: f32, y: f32, w: f32
     parts.push(l.skills.iter().map(|s| Line { ink: MOD, ..plain(format!("{} {}", t("Дарует умение:", "Grants Skill:"), Lot::skill(pack, s, ru)), String::new(), TEXT) }).collect());
     parts.push(mods(c, Part::Implicit));
     parts.push(mods(c, Part::Affix));
+    if let Some(count) = hidden {
+        let text = format!("{} {}", t("Нераскрытых свойств:", "Unrevealed modifiers:"), count);
+        parts.push(vec![Line { ink: UNREVEALED, bold: true, ..plain(text, String::new(), TEXT) }]);
+    }
     parts.push(l.totals(ru).into_iter().map(|s| Line { ink: TEXT, ..plain(s, String::new(), TEXT) }).collect());
     parts.push(l.marks(ru).into_iter().map(|s| Line { ink: CORRUPT, bold: true, ..plain(s.into(), String::new(), TEXT) }).collect());
 
