@@ -7,6 +7,19 @@ use crate::exped_vision::{self as vision, ExcludeRect, Frame, PlaqueGeom};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "wraemap")]
+#[path = "exped_wraemap.rs"]
+mod map;
+
+#[cfg(not(feature = "wraemap"))]
+type UndoGeometry = Vec<ViewPose>;
+#[cfg(feature = "wraemap")]
+#[derive(Debug)]
+struct UndoGeometry {
+    poses: Vec<ViewPose>,
+    pins: map::Pins,
+}
+
 /// Shared normalized geometry for the drop/Verisium icon centered directly above a plaque.
 const ICON_ABOVE_TOP_MIN: f32 = 0.056;
 const ICON_ABOVE_TOP_MAX: f32 = 0.004;
@@ -205,8 +218,11 @@ impl Candidate {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(feature = "wraemap"), derive(Clone))]
+#[derive(Debug, Default)]
 pub struct Collection {
+    #[cfg(feature = "wraemap")]
+    map: map::WraeMapBackend,
     records: Vec<Record>,
     /// Armed Verisium reroll markers live outside `Record`/`history` so `Undo` never drops a scan.
     pending: BTreeMap<u32, PendingReroll>,
@@ -214,7 +230,7 @@ pub struct Collection {
     master: crate::exped_atlas::MasterAtlas,
     next_view_id: u32,
     next_comp_id: u32,
-    history: Vec<(Vec<Mine>, Vec<Record>, Vec<ViewPose>)>,
+    history: Vec<(Vec<Mine>, Vec<Record>, UndoGeometry)>,
     choice: Option<Candidate>,
     best_guess_id: Option<u32>,
     /// Explicit row chosen via the `◎` button (15s TTL; cleared on replace/ForceNew/Pick/remove/Reset/zone change).
@@ -277,6 +293,8 @@ impl Collection {
         view_id
     }
     pub(super) fn clear_choice(&mut self) {
+        #[cfg(feature = "wraemap")]
+        self.map.cancel();
         self.choice = None;
         self.best_guess_id = None;
         self.manual_target = None;
@@ -324,6 +342,12 @@ impl Collection {
     /// 4. `T2`: `Atlas` markers / `WallMask` with strict `Tab`-panning guard.
     /// 5. `T3`: safe hint (`choosing`, never auto-overwrite).
     fn locate_v4(&self, pos: &Anchor, possible: impl Fn(usize) -> bool) -> LocateRes {
+        // Shared by accept(Scan) and locate(). A map scan never falls through
+        // to the legacy rune/terrain heuristic, even when ingestion fails.
+        #[cfg(feature = "wraemap")]
+        if let Some(result) = self.map_location() {
+            return result;
+        }
         let none_res = LocateRes {
             idx: None,
             ambiguous: false,
@@ -700,6 +724,8 @@ impl Session {
     fn remember(&mut self) {
         let poses = self.collection.snapshot_poses();
         let c = &mut self.collection;
+        #[cfg(feature = "wraemap")]
+        let poses = UndoGeometry { poses, pins: c.map.pins.clone() };
         if c.history.len() == 16 {
             c.history.remove(0);
         }
@@ -772,6 +798,8 @@ impl Session {
         rec.pos = next.pos;
         rec.observed = Instant::now();
         stones[0] = next.stone;
+        #[cfg(feature = "wraemap")]
+        self.collection.map.commit(id);
         self.collection.pending.remove(&id);
         self.collection.changed = Some(id);
         self.collection.set_dyn_msg(if ru {
@@ -917,6 +945,8 @@ impl Session {
                 seq: id,
                 kind: MineKind::Normal(vec![next.stone]),
             });
+            #[cfg(feature = "wraemap")]
+            self.collection.map.commit(id);
             self.collection.best_guess_id = None;
             self.collection.changed = Some(id);
             self.collection.set_dyn_msg(if ru {
@@ -1142,37 +1172,47 @@ impl ExpedState {
             let p = &shapes[ti];
             diag.target = Some(((p.left + p.right) / 2, p.top, p.slot_count));
         }
-        let atlas = Atlas::read_ex(f, ex);
-        diag.tab = atlas.is_tab();
-        let (b_m, g_m) = atlas.mark_counts();
-        diag.blue_marks = b_m;
-        diag.gold_marks = g_m;
-        let (ink, rb, rg, cap) = atlas.diag();
-        diag.tab_ink = ink;
-        diag.raw_blue = rb;
-        diag.raw_gold = rg;
-        diag.dropped_by_cap = cap;
-        diag.master_marks = s.collection.master.len();
-        let grad = crate::exped_atlas::GradientField::build(f, &shapes, ex, atlas.is_tab())
-            .map(std::sync::Arc::new);
-
         let target_override = if action == Action::Scan {
             s.collection.manual_target.map(|(id, _)| id)
         } else {
             s.collection.manual_target = None;
             None
         };
-        // Suppress opportunistic pending-refresh when manual_target, ForceNew, or Pick is active.
-        let allow_opportunistic =
-            action == Action::Scan && target_override.is_none() && !s.collection.pending.is_empty();
-        let anchors: Vec<_> = shapes
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                (allow_opportunistic || target == Some(i))
+        // A failed WraeMap observation still belongs to WraeMap. Never
+        // compare its plaque against Atlas coordinates or refresh other rows.
+        #[cfg(feature = "wraemap")]
+        let mapped = self.wraemap.then(|| {
+            let tab = s.collection.map_scan(f, diag.target.map(|(x, y, _)| (x, y)));
+            shapes.iter().enumerate().map(|(i, p)| {
+                (target == Some(i)).then(|| Anchor::plaque_only(f, p, tab))
+            }).collect::<Vec<_>>()
+        });
+        #[cfg(not(feature = "wraemap"))]
+        let mapped: Option<Vec<Option<Anchor>>> = None;
+        let (anchors, allow_opportunistic) = if let Some(anchors) = mapped {
+            (anchors, false)
+        } else {
+            let atlas = Atlas::read_ex(f, ex);
+            diag.tab = atlas.is_tab();
+            let (b_m, g_m) = atlas.mark_counts();
+            diag.blue_marks = b_m;
+            diag.gold_marks = g_m;
+            let (ink, rb, rg, cap) = atlas.diag();
+            diag.tab_ink = ink;
+            diag.raw_blue = rb;
+            diag.raw_gold = rg;
+            diag.dropped_by_cap = cap;
+            diag.master_marks = s.collection.master.len();
+            let grad = crate::exped_atlas::GradientField::build(f, &shapes, ex, atlas.is_tab())
+                .map(std::sync::Arc::new);
+            let allow = action == Action::Scan && target_override.is_none()
+                && !s.collection.pending.is_empty();
+            let anchors = shapes.iter().enumerate().map(|(i, p)| {
+                (allow || target == Some(i))
                     .then(|| atlas.anchor_with_grad(f, p, ex, grad.clone()))
-            })
-            .collect();
+            }).collect();
+            (anchors, allow)
+        };
         // An unresolved reroll is only refreshed when another explicit Scan sees it uniquely.
         let mut refreshed = false;
         if allow_opportunistic {
@@ -1240,6 +1280,10 @@ impl ExpedState {
         } else {
             diag.outcome = "refreshed_pending";
         }
+        #[cfg(feature = "wraemap")]
+        if s.collection.choice.is_none() {
+            s.collection.map.cancel();
+        }
         diag
     }
 
@@ -1273,6 +1317,8 @@ impl ExpedState {
         s.remember();
         if remove {
             s.mines.remove(i);
+            #[cfg(feature = "wraemap")]
+            s.collection.map.delete(id);
             s.collection.records.remove(i);
             s.collection.pending.remove(&id);
             if s.collection.manual_target.is_some_and(|(t, _)| t == id) {
@@ -1289,6 +1335,8 @@ impl ExpedState {
         let Some(s) = self.active.as_mut() else {
             return;
         };
+        #[cfg(feature = "wraemap")]
+        s.collection.map.cancel();
         s.collection.message = None;
         s.collection.dynamic_msg = None;
         s.collection.changed = None;
@@ -1303,10 +1351,17 @@ impl ExpedState {
                 s.remember();
                 s.mines.clear();
                 s.collection.records.clear();
+                #[cfg(feature = "wraemap")]
+                s.collection.map.reset();
                 s.collection.views.clear();
                 s.collection.master.clear();
             }
         } else if let Some((mines, records, poses)) = s.collection.history.pop() {
+            #[cfg(feature = "wraemap")]
+            let poses = {
+                s.collection.map.pins = poses.pins;
+                poses.poses
+            };
             s.mines = mines;
             s.collection.records = records;
             s.collection.restore_poses(&poses);
@@ -1639,6 +1694,25 @@ mod tests {
         st.toggle(100);
         st
     }
+    #[test]
+    fn scan_uses_atlas_only_when_wraemap_is_disabled_or_absent() {
+        // Orange ink in the Tab label region is counted only by Atlas::read_ex.
+        let pixels = [0, 120, 180, 255].repeat(640 * 360);
+        let frame = Frame { w: 640, h: 360, bgra: &pixels };
+        let db = crate::exped_db::load_bytes(None).0;
+        for enabled in [false, true] {
+            let mut st = ExpedState::with_wraemap(enabled);
+            st.on_zone_event(ZoneEvent::Entered(ZoneKey {
+                area_id: "MapWharf".into(), seed: 11,
+            }), 100);
+            st.toggle(100);
+            let diag = st.collect_ex(&frame, &db, &[], 320, 180, Action::Scan, true);
+            let atlas = !(enabled && cfg!(feature = "wraemap"));
+            assert_eq!(diag.tab, atlas);
+            assert_eq!(diag.tab_ink > 0, atlas);
+        }
+    }
+
     fn slot(h: u64) -> SlotRune {
         SlotRune {
             kind: if h == 0 {

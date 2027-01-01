@@ -151,7 +151,7 @@ impl Bindings {
 }
 
 // Сохраняем канал, пользовательские комментарии и неизвестные параметры.
-fn patch(text: &str, fields: &[(&str, &str)]) -> String {
+pub(super) fn patch(text: &str, fields: &[(&str, &str)]) -> String {
     let mut lines = Vec::new();
     let mut seen = vec![false; fields.len()];
     for line in text.lines() {

@@ -11,6 +11,8 @@
 
 #[path = "exped_collection.rs"]
 pub mod collection;
+#[path = "exped_click.rs"]
+pub mod click;
 use crate::exped_log::{ZoneEvent, ZoneKey};
 use crate::exped_vision::RuneMatch;
 use std::collections::{HashMap, HashSet};
@@ -155,7 +157,8 @@ pub struct Mine {
 }
 
 /// Данные одной сессии экспедиции для конкретной карты.
-#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "wraemap"), derive(Clone))]
+#[derive(Debug)]
 pub struct Session {
     collection: collection::Collection,
     pub key: ZoneKey,
@@ -249,6 +252,9 @@ pub enum ResolvedMine {
 
 /// Главный объект состояния трекера экспедиции.
 pub struct ExpedState {
+    // Keep one coordinate system for the lifetime of all cached sessions.
+    #[cfg(feature = "wraemap")]
+    wraemap: bool,
     pub mode: ExpedMode,
     current_zone: Option<ZoneKey>,
     /// В HiddenByZone ждём следующую книгу, даже если предыдущая была пустой.
@@ -267,8 +273,18 @@ impl Default for ExpedState {
 }
 
 impl ExpedState {
+    pub fn current_zone(&self) -> Option<&ZoneKey> {
+        self.current_zone.as_ref()
+    }
+
     pub fn new() -> Self {
+        Self::with_wraemap(true)
+    }
+
+    pub fn with_wraemap(_enabled: bool) -> Self {
         Self {
+            #[cfg(feature = "wraemap")]
+            wraemap: _enabled,
             mode: ExpedMode::Idle,
             current_zone: None,
             resume_logbook: false,

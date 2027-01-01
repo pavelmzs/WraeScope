@@ -146,6 +146,7 @@ pub enum MenuAct {
     DismissSwitchError,
     CheckClipboard,
     ToggleExpedition,
+    ToggleBookPrices,
     SetLeague(Option<String>),
     SetDisplay { cfg: DisplayCfg, save: bool },
     ResetLimit,
@@ -178,6 +179,7 @@ enum ItemId {
     DismissSwitchErr,
     CheckClipboard,
     ToggleExpedition,
+    ToggleBookPrices,
     OpenLeagues,
     OpenDisplay,
     OpenKeys,
@@ -225,6 +227,7 @@ pub struct MenuSnap {
     pub leagues: Vec<String>,
     pub wait_secs: u64,
     pub autostart: bool,
+    pub book_prices: bool,
     pub helper_on: bool,
     pub helper_status: String,
     pub display: DisplayCfg,
@@ -251,6 +254,7 @@ impl Default for MenuSnap {
             leagues: vec![],
             wait_secs: 0,
             autostart: false,
+            book_prices: false,
             helper_on: false,
             helper_status: String::new(),
             display: DisplayCfg::default(),
@@ -568,7 +572,7 @@ impl MenuInner {
                 h += 9.0; // разделитель
                 h += 29.0; // Настройки (аккордеон)
                 if self.settings_open {
-                    h += 28.0 * 3.0; // ini, перечитать, автозапуск
+                    h += 28.0 * 4.0; // ini, перечитать, цены реликтов, автозапуск
                     if !self.show_limit_row() {
                         h += 28.0; // резервный сброс лимита
                     }
@@ -847,6 +851,15 @@ impl MenuInner {
             });
             y = self.draw_row(c, x0, y, w, 28.0, ItemId::Reload, true, |c, r, hot| {
                 c.text("Перечитать настройки", F_ROW, Rect::new(r.x + 28.0, r.y, r.w - 40.0, r.h), Align::Left, false, if hot { TEXT } else { DIM });
+            });
+            let prices = self.snap.book_prices;
+            y = self.draw_row(c, x0, y, w, 28.0, ItemId::ToggleBookPrices, true, |c, r, hot| {
+                c.text("Цены по клику на реликт", F_ROW, Rect::new(r.x + 28.0, r.y, r.w - 70.0, r.h),
+                    Align::Left, false, if hot || prices { TEXT } else { DIM });
+                let tr = Rect::new(r.x + r.w - 38.0, r.y + (r.h - 15.0) / 2.0, 28.0, 15.0);
+                c.fill(tr, 7.5, if prices { Color(GOOD.0, 0.28) } else { CARD });
+                c.stroke(tr, 7.5, 1.0, if prices { Color(GOOD.0, 0.72) } else { LINE });
+                c.dot(if prices { tr.x + tr.w - 7.5 } else { tr.x + 7.5 }, tr.y + 7.5, 4.5, if prices { GOOD } else { FAINT });
             });
             let auto = self.snap.autostart;
             y = self.draw_row(c, x0, y, w, 28.0, ItemId::ToggleAutostart, true, |c, r, hot| {
@@ -1248,6 +1261,7 @@ impl MenuInner {
             }
             ItemId::CheckClipboard => MenuCmd::CloseAndAct { act: MenuAct::CheckClipboard, return_focus: self.from_overlay },
             ItemId::ToggleExpedition => MenuCmd::CloseAndAct { act: MenuAct::ToggleExpedition, return_focus: self.from_overlay },
+            ItemId::ToggleBookPrices => MenuCmd::CloseAndAct { act: MenuAct::ToggleBookPrices, return_focus: self.from_overlay },
             ItemId::ResetLimit => MenuCmd::CloseAndAct { act: MenuAct::ResetLimit, return_focus: self.from_overlay },
             ItemId::Reload => MenuCmd::CloseAndAct { act: MenuAct::Reload, return_focus: self.from_overlay },
             ItemId::OpenSettings => MenuCmd::CloseAndAct { act: MenuAct::OpenSettings, return_focus: false },

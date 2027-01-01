@@ -8,6 +8,7 @@ struct Mark {
     y: i16,
     blue: bool,
 }
+#[cfg_attr(feature = "wraemap", derive(Default))]
 #[derive(Clone, Debug)]
 pub struct Atlas {
     marks: Arc<[Mark]>,
@@ -32,6 +33,7 @@ pub struct MapShift {
     pub cross_mode: bool,
 }
 
+#[cfg_attr(feature = "wraemap", derive(Default))]
 #[derive(Clone, Debug)]
 pub struct Anchor {
     pub atlas: Atlas,
@@ -1579,6 +1581,18 @@ impl Anchor {
     pub fn grad_shift_to(&self, now: &Anchor) -> Option<GradMatch> {
         let (a, b) = (self.grad.as_ref()?, now.grad.as_ref()?);
         a.shift_to(b)
+    }
+
+    #[cfg(feature = "wraemap")]
+    pub(crate) fn plaque_only(f: &Frame, p: &PlaqueGeom, tab: bool) -> Self {
+        let scale = 720. / f.h as f32;
+        Self {
+            x: (p.left + p.right) as f32 * scale - f.w as f32 * scale,
+            y: (p.top + p.bottom) as f32 * scale - 720.,
+            slots: p.slot_count,
+            atlas: Atlas { tab, ..Default::default() },
+            ..Default::default()
+        }
     }
 
     #[cfg(test)]

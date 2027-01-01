@@ -485,8 +485,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "wraemap"
+version = "2.1.1"
+
+[[package]]
 name = "wraescope"
-version = "0.6.1-beta.7"
+version = "0.6.1-beta.8"
 dependencies = [
  "embed-resource",
  "miniz_oxide",
@@ -495,6 +499,7 @@ dependencies = [
  "sha2",
  "windows",
  "windows-core",
+ "wraemap",
 ]
 
 [[package]]

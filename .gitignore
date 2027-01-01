@@ -1,4 +1,6 @@
 /target/
+/crates/wraemap/target/
+/crates/wraemap/Cargo.lock
 *.exe
 /_to_delete/
 /Exiled-Exchange-2/

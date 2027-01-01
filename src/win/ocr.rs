@@ -145,7 +145,7 @@ fn ensure_engine(engines: &mut [Option<OcrEngine>; 2], i: usize) -> Result<&OcrE
 
 impl Shot {
     /// Часть снимка. Прямоугольник — в пикселях снимка. Возвращает вырезку и фактический `x0`.
-    fn cut_at(&self, r: RECT) -> Option<(Shot, usize)> {
+    pub(super) fn cut_at(&self, r: RECT) -> Option<(Shot, usize)> {
         let fit = |v: i32, max: usize| (v.max(0) as usize).min(max);
         let (x0, x1, y0, y1) = (fit(r.left, self.w), fit(r.right, self.w), fit(r.top, self.h), fit(r.bottom, self.h));
         if x1 < x0 + 200 || y1 < y0 + 200 {
@@ -272,6 +272,11 @@ fn work_waters(sheet: &crate::waters::WatersSheet) -> std::result::Result<Option
     }
     Ok(Some(best))
 }
+
+#[path = "exped_price_ocr.rs"]
+mod exped_price_ocr;
+pub(super) use exped_price_ocr::BookReader;
+
 
 fn work(part: Shot, layout: BookLayout, cap_x0: usize, rel_book: RECT, pack: &Pack, market: &Market) -> std::result::Result<Vec<Found>, String> {
     let t = Instant::now();

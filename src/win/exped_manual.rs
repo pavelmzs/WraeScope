@@ -1,4 +1,8 @@
-//! Manual collection. The only screen read is in Scan. Clicks carry coordinates only.
+//! Manual collection plus a single delayed read for a confirmed click.
+#[path = "exped_input.rs"]
+mod input;
+pub use input::Gate;
+use crate::exped::click::Pair;
 use super::config;
 use super::net::log;
 use super::ocr;
@@ -29,6 +33,9 @@ const DEBUG_MAX_BYTES: u64 = 150 * 1024 * 1024;
 
 pub enum ExpedCmd {
     Toggle,
+    Pause,
+    Pair(Pair),
+    PreparePrices(&'static crate::pack::Pack, crate::price::Market),
     ManualUndo,
     ManualReset,
     CancelPending {
@@ -47,18 +54,12 @@ pub enum ExpedCmd {
         y: i32,
         at: Instant,
     },
-    Click {
-        x: i32,
-        y: i32,
-        at: Instant,
-    },
     Book {
         shot: ocr::Shot,
         from_game: bool,
         at: Instant,
     },
     AddChoice,
-    Scroll,
     Cancel,
     DisplayChanged {
         game_hwnd: isize,
@@ -118,6 +119,7 @@ fn dispute_reason_book(d: &crate::exped::collection::BookDiag) -> Option<&'stati
 
 pub struct ExpedWorker {
     pub db: Arc<ExpedDb>,
+    pub gate: Arc<Mutex<Gate>>,
     view_slot: Arc<Mutex<Option<ExpedView>>>,
     latest_display: Arc<Mutex<Option<(isize, RECT)>>>,
     latest_overlays: Arc<Mutex<Option<[Option<ExcludeRect>; 5]>>>,
@@ -127,7 +129,7 @@ pub struct ExpedWorker {
 }
 
 impl ExpedWorker {
-    pub fn start(ui_hwnd: HWND, initial_lang: ExpedLang) -> Self {
+    pub fn start(ui_hwnd: HWND, initial_lang: ExpedLang, wraemap: bool) -> Self {
         let ext_path = config::dir().join("expedition.bin");
         let ext_bytes = std::fs::metadata(&ext_path)
             .ok()
@@ -139,6 +141,8 @@ impl ExpedWorker {
         }
         let db = Arc::new(db);
         let db_t = db.clone();
+        let gate = Arc::new(Mutex::new(Gate::default()));
+        let worker_gate = gate.clone();
 
         let view_slot = Arc::new(Mutex::new(None));
         let view_t = view_slot.clone();
@@ -161,18 +165,21 @@ impl ExpedWorker {
                 worker_loop(
                     HWND(hwnd_raw as *mut _),
                     db_t,
+                    worker_gate,
                     view_t,
                     disp_t,
                     ov_t,
                     stop_t,
                     rx,
                     initial_lang,
+                    wraemap,
                 );
             })
             .expect("не удалось запустить поток exped_worker");
 
         Self {
             db,
+            gate,
             view_slot,
             latest_display,
             latest_overlays,
@@ -183,6 +190,21 @@ impl ExpedWorker {
     }
 
     pub fn send(&self, cmd: ExpedCmd) {
+        if let Ok(mut g) = self.gate.lock() {
+            match &cmd {
+                ExpedCmd::Pause | ExpedCmd::Toggle | ExpedCmd::Shutdown => g.disable(),
+                ExpedCmd::PreparePrices(..) => g.enabled = true,
+                ExpedCmd::ManualUndo
+                | ExpedCmd::ManualReset
+                | ExpedCmd::Retarget { .. }
+                | ExpedCmd::Row { .. }
+                | ExpedCmd::Cancel
+                | ExpedCmd::Scan { .. }
+                | ExpedCmd::CancelPending { .. }
+                | ExpedCmd::AddChoice => g.invalidate(),
+                _ => {}
+            }
+        }
         match cmd {
             // Coalesce high-frequency geometry updates so WM_INPUT bursts never drop them.
             ExpedCmd::DisplayChanged {
@@ -199,7 +221,11 @@ impl ExpedWorker {
                 }
             }
             other => {
-                let _ = self.tx.try_send(other);
+                if self.tx.try_send(other).is_err() {
+                    if let Ok(mut g) = self.gate.lock() {
+                        g.revoke();
+                    }
+                }
             }
         }
     }
@@ -209,6 +235,7 @@ impl ExpedWorker {
     }
 
     pub fn stop(mut self) {
+        self.send(ExpedCmd::Pause);
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.tx.try_send(ExpedCmd::Shutdown);
         if let Some(j) = self.join.take() {
@@ -543,19 +570,35 @@ pub fn detect_game_lang_ru() -> bool {
     true
 }
 
+
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     ui_hwnd: HWND,
     db: Arc<ExpedDb>,
+    gate: Arc<Mutex<Gate>>,
     view_slot: Arc<Mutex<Option<ExpedView>>>,
     latest_display: Arc<Mutex<Option<(isize, RECT)>>>,
     latest_overlays: Arc<Mutex<Option<[Option<ExcludeRect>; 5]>>>,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<ExpedCmd>,
     mut lang: ExpedLang,
+    wraemap: bool,
 ) {
-    let mut state = ExpedState::new();
+    let mut state = ExpedState::with_wraemap(wraemap);
+    log(if wraemap && cfg!(feature = "wraemap") {
+        "exped3 backend=WraeMap"
+    } else {
+        "exped3 backend=Atlas"
+    });
     let mut pending = Interaction::default();
+    let mut journal: Option<input::Journal> = None;
+    let mut reader: Option<ocr::BookReader> = None;
+    let mut waiting: Option<Pair> = None;
+    let mut had_counter = false;
+    let mut paused_zone = None;
+    let mut reported_wait = false;
+    let mut last_skip = None;
     let mut game_hwnd = HWND::default();
     let mut game_rect = RECT::default();
     let mut overlays: Vec<ExcludeRect> = Vec::new();
@@ -597,7 +640,7 @@ fn worker_loop(
             let mut file_len = 0u64;
             let mut zone_changed = false;
             let before_mode = st.mode;
-            let before_mines = st.mine_count();
+            let before_zone = st.current_zone().cloned();
             if let Some(mut f) = open_shared(&path) {
                 file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 // Обратный скан до 8 МБ для старта посреди карты
@@ -610,7 +653,7 @@ fn worker_loop(
                 });
                 if let Some(ev) = initial {
                     st.on_zone_event(ev, now_sec());
-                    zone_changed = st.mode != before_mode || st.mine_count() != before_mines;
+                    zone_changed = st.mode != before_mode || st.current_zone() != before_zone.as_ref();
                 }
             }
             *tailer = Some(LogTailer::new(pid, file_len));
@@ -649,6 +692,7 @@ fn worker_loop(
         } else {
             Duration::from_millis(600).saturating_sub(last_log_poll.elapsed())
         };
+        let duration = waiting.map_or(duration, |pair| duration.min(pair.deadline().saturating_duration_since(Instant::now())));
         let cmd = match rx.recv_timeout(duration) {
             Ok(ExpedCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(cmd) => Some(cmd),
@@ -672,10 +716,11 @@ fn worker_loop(
             }
         }
 
+
         let mut changed = false;
         let zone_check_due = matches!(
             cmd,
-            Some(ExpedCmd::Toggle | ExpedCmd::Scan { .. } | ExpedCmd::Book { .. })
+            Some(ExpedCmd::Toggle | ExpedCmd::PreparePrices(..) | ExpedCmd::Scan { .. } | ExpedCmd::Book { .. })
         ) || (state.mode != ExpedMode::Idle
             && last_log_poll.elapsed() >= Duration::from_millis(600));
         if zone_check_due {
@@ -691,6 +736,8 @@ fn worker_loop(
                 changed = true;
             }
         }
+        let zone_changed = changed;
+
         if state.expire_pending(Instant::now()) {
             changed = true;
         }
@@ -702,13 +749,57 @@ fn worker_loop(
             && !game_hwnd.is_invalid()
             && unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
                 == game_hwnd;
+        let state_changed = changed;
+        let session = gate.lock().unwrap().session.clone();
+        if let Some(s) = &session {
+            if zone_changed
+                || state.mode != ExpedMode::Armed
+                || s.hwnd != game_hwnd.0 as isize
+                || s.rect
+                    != [
+                        game_rect.left,
+                        game_rect.top,
+                        game_rect.right,
+                        game_rect.bottom,
+                    ]
+
+                || (ready && journal.as_mut().and_then(|j| j.valid(s, &state)).is_none())
+            {
+                gate.lock().unwrap().revoke();
+                changed = true;
+            }
+        }
+        if gate.lock().unwrap().session.is_none() {
+            journal = None;
+            had_counter = false;
+        }
+        if waiting.is_some_and(|p| !gate.lock().unwrap().active(p.stamp)) {
+            waiting = None;
+        }
         match cmd {
+            Some(ExpedCmd::PreparePrices(pack, market)) if state.mode == ExpedMode::Armed => {
+                if let Some(r) = reader.as_mut() {
+                    r.update_market(pack, market);
+                } else {
+                    reader = ocr::BookReader::prepare(pack, market);
+                    log(if reader.is_some() { "exped prices: reader ready" } else { "exped prices: OCR unavailable" });
+                }
+            }
+            Some(ExpedCmd::Pause) => {
+                reader = None;
+                waiting = None;
+            }
+            Some(ExpedCmd::Pair(pair)) if ready && gate.lock().unwrap().active(pair.stamp) => {
+                waiting = Some(pair);
+            }
             Some(ExpedCmd::Toggle) => {
+                reader = None;
+                paused_zone = None;
                 pending.cancel();
                 state.toggle(now_sec());
                 changed = true;
             }
-            Some(ExpedCmd::ManualUndo | ExpedCmd::ManualReset) if !changed => {
+            Some(ExpedCmd::ManualUndo | ExpedCmd::ManualReset) if !state_changed => {
                 pending.cancel();
                 state.revert(matches!(cmd, Some(ExpedCmd::ManualReset)));
                 changed = true;
@@ -719,11 +810,12 @@ fn worker_loop(
                 }
             }
             Some(ExpedCmd::Retarget { id }) => {
+                pending.cancel();
                 if state.set_retarget(id, Instant::now(), ru) {
                     changed = true;
                 }
             }
-            Some(ExpedCmd::Row { id, remove }) if !changed => {
+            Some(ExpedCmd::Row { id, remove }) if !state_changed => {
                 pending.cancel();
                 state.edit_row(id, remove);
                 changed = true;
@@ -760,25 +852,10 @@ fn worker_loop(
                 }
             }
             Some(ExpedCmd::Cancel) => pending.cancel(),
-            Some(ExpedCmd::Scroll) => pending.scroll(),
-            Some(ExpedCmd::AddChoice) if !changed => {
+            Some(ExpedCmd::AddChoice) if !state_changed => {
                 pending.cancel();
                 state.add_choice();
                 changed = true;
-            }
-            Some(ExpedCmd::Click { x, y, at }) if ready && !changed => {
-                if overlays.iter().any(|r| r.contains(x, y)) {
-                    pending.cancel();
-                } else {
-                    changed = state.interaction_click(
-                        &mut pending,
-                        at,
-                        x - game_rect.left,
-                        y - game_rect.top,
-                        width,
-                        height,
-                    );
-                }
             }
             Some(ExpedCmd::Book {
                 shot,
@@ -854,6 +931,7 @@ fn worker_loop(
                         });
                     }
                 }
+
                 if ui_chg {
                     changed = true;
                 }
@@ -979,6 +1057,87 @@ fn worker_loop(
         }
         if changed {
             publish(&state, warn);
+        }
+        // Focus and the logbook may become available after Alt+X or the settings dialog.
+        // Only restore permission here. A fresh down/up pair is still required to capture.
+        if ready && reader.is_some() && state.current_zone().is_some_and(|z| z.is_logbook()
+            && paused_zone.as_ref() != Some(z)) {
+            let generation = gate.lock().unwrap().arm_generation();
+            if let Some(id) = generation {
+                if let Some((s, j)) = input::Journal::start(game_hwnd, &state, id) {
+                    let mut g = gate.lock().unwrap();
+                    if g.arm_generation() == Some(id) && s.rect == [
+                        game_rect.left, game_rect.top, game_rect.right, game_rect.bottom
+                    ] {
+                        g.session = Some(s);
+                        journal = Some(j);
+                        drop(g);
+                        reported_wait = false;
+                        last_skip = None;
+                        log("exped prices: listening");
+                    }
+                } else if !reported_wait {
+                    reported_wait = true;
+                    log("exped prices: waiting for confirmed zone and game window");
+                }
+            }
+        }
+        if waiting.is_some_and(|pair| pair.deadline() <= Instant::now()) {
+            let pair = waiting.take().unwrap();
+            let session = gate.lock().unwrap().session.clone();
+            if let (Some(s), Some(j)) = (session, journal.as_mut()) {
+                let Some(reader) = reader.as_mut() else { continue };
+                if !ready || j.valid(&s, &state).is_none() || input::escape_pressed() {
+                    gate.lock().unwrap().invalidate();
+                    continue;
+                }
+                let [x,y] = pair.up.1;
+                if !input::unobscured(game_hwnd, [game_rect.left+x,game_rect.top+y]) {
+                    continue;
+                }
+                // Claim once, before capture. No retry, debug dump, or collection command.
+                if !gate.lock().unwrap().active(pair.stamp) || !pair.fresh(Instant::now()) {
+                    continue;
+                }
+                let Some(shot) = ocr::capture(game_rect) else {
+                    log("exped prices: capture failed");
+                    continue;
+                };
+                let frame = Frame { w:shot.w, h:shot.h, bgra:&shot.px };
+                let counter = matches!(crate::exped_vision::find_counter_roi(&frame,None),
+                    crate::exped_vision::CounterRead::Ok{..});
+                let book = input::price_book(&shot, pair, game_rect, &overlays);
+                drop(shot);
+                had_counter |= counter;
+                if let Ok((part, layout)) = book {
+                    last_skip = None;
+                    if !gate.lock().unwrap().active(pair.stamp) { continue; }
+                    let dx = (ocr::book(game_rect).left - ocr::book_capture(game_rect).left) as f32;
+                    let rows = reader.rewards(part, &layout, dx);
+                    if rows.is_none() { log("exped prices: no clear OCR rows"); }
+                    if j.valid(&s, &state).is_none() || input::escape_pressed() { continue; }
+                    let mut g = gate.lock().unwrap();
+                    if !g.active(pair.stamp) { continue; }
+                    g.prices = rows.map(|found| (pair.stamp, found, layout.card_right_game_x));
+                    drop(g);
+                    unsafe { let _ = PostMessageW(Some(ui_hwnd), WM_EXPED_STATE, WPARAM(0), LPARAM(0)); }
+                } else if let Err(reason) = book {
+                    if last_skip.as_ref() != Some(&reason) {
+                        log(&format!("exped prices: {reason:?}"));
+                    }
+                    let lost_counter = reason == input::Skip::NoBook && had_counter && !counter;
+                    last_skip = Some(reason);
+                    if !lost_counter { continue; }
+                    // Losing the charges HUD is a reason to pause, not proof of detonation.
+                    let mut g = gate.lock().unwrap();
+                    if g.active(pair.stamp) {
+                        paused_zone = Some(s.zone);
+                        g.revoke();
+                        drop(g);
+                        log("exped prices: paused after counter disappeared");
+                    }
+                }
+            }
         }
     }
 }

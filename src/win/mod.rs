@@ -14,6 +14,8 @@ mod hotkeys;
 mod input;
 mod marks;
 mod net;
+#[cfg(all(feature = "wraemap", not(test)))]
+pub(crate) use net::log as log_wraemap;
 mod ocr;
 mod paint;
 mod tray_menu;
@@ -169,6 +171,8 @@ struct App {
     from_game: bool,
     /// Цены прямо на наградах и то, по чему их пересчитать.
     marks: marks::Marks,
+    click_prices: Option<(crate::exped::click::Stamp, Instant)>,
+    price_gate: std::sync::Arc<std::sync::Mutex<exped_worker::Gate>>,
     spot: Spot,
     /// Активный канал текущего запущенного файла (Stable или Beta).
     channel: crate::settings::Channel,
@@ -303,6 +307,7 @@ impl App {
     fn switched(&mut self) {
         let league = self.league();
         league::drop_foreign(&self.cfg.league, &self.site_league, &mut self.market);
+        self.refresh_book_reader();
         self.reprice_list();
         if self.panel.league == league {
             return;
@@ -371,6 +376,7 @@ impl App {
 
     // ------------------------------------------------------------------ проверка предмета
     fn check(&mut self, from_clipboard: bool) {
+        if let Ok(mut g) = self.price_gate.lock() { g.invalidate(); }
         self.helper_user_activity();
         // пока правят число, Ctrl+C наш, и копия предмета до игры не дойдёт
         let had_edit = self.panel.edit.is_some();
@@ -732,7 +738,71 @@ impl App {
         Some((side, (base * self.cfg.marks_scale).round()))
     }
 
+    fn refresh_book_reader(&self) {
+        if self.exped_ui.cfg.book_prices && self.exped_ui.editable() {
+            if let Some(w) = &self.exped_worker {
+                w.send(exped_worker::ExpedCmd::PreparePrices(self.pack, self.market.clone()));
+            }
+        }
+    }
+
+    // The worker sends only names and positions. Resolve against the current local
+    // market and quotes without invoking the list panel or its network jobs.
+    fn click_book_prices(&mut self) {
+        let gate = self.price_gate.clone();
+        let visible = self.front && self.exped_ui.editable() && !self.tray_menu.is_open()
+            && self.exped_ui.cfg.book_prices && unsafe { GetForegroundWindow() } == self.game;
+        let (prices, valid, rect) = {
+            let mut g = gate.lock().unwrap();
+            let valid = self.click_prices.is_some_and(|(stamp,t)| g.active(stamp)
+                && t.elapsed() < Duration::from_secs(45));
+            (g.prices.take(), valid, g.session.as_ref().map(|s| s.rect))
+        };
+        if self.click_prices.is_some() && (!valid || !visible || self.marks.check(POINT::default()))
+        {
+            self.unmark();
+        }
+        if !visible {
+            return;
+        }
+        let Some([left, top, right, bottom]) = rect else {
+            return;
+        };
+        let game = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let b = ocr::book(game);
+        if let Some((stamp, found, right)) = prices {
+            if !gate.lock().unwrap().active(stamp) || !self.marks.is_empty() {
+                log("exped prices: stale result or labels already visible");
+                return;
+            }
+            let priced = self.price_book(&found);
+            let top = crate::scan::best(&priced).and_then(|i| priced[i].total());
+            let edge = right.map_or(b.right, |x| game.left + x as i32);
+            let labels = tags::book(
+                &priced,
+                &self.market,
+                top,
+                (b.left as f32, b.top as f32, (edge - b.left) as f32),
+            );
+            log(&format!("exped prices: rows={} labels={}", found.len(), labels.len()));
+            if labels.is_empty() {
+                return;
+            }
+            let font = (game.bottom - game.top) as f32 * 0.457 * 0.026 * self.cfg.marks_scale;
+            self.marks.set(labels, marks::Side::Right, font.round());
+            self.marks.appear(true, self.exped_ui.hwnd);
+            self.click_prices = Some((stamp, Instant::now()));
+            self.sync_exped_rects();
+        }
+    }
+
     fn mark(&mut self, spot: Spot) {
+        self.click_prices = None;
         self.spot = spot;
         if !self.cfg.labels {
             return;
@@ -746,6 +816,7 @@ impl App {
     }
 
     fn unmark(&mut self) {
+        self.click_prices = None;
         self.spot = Spot::None;
         self.marks.clear();
     }
@@ -2071,6 +2142,7 @@ impl App {
                         return self.redraw();
                     }
                     Arrived::Same => {
+                        self.refresh_book_reader();
                         let _ = std::fs::write(config::dir().join("prices.cache"), league::save(&self.site_league, &self.market));
                         self.reprice_list();
                     }
@@ -2332,6 +2404,9 @@ impl App {
     // ------------------------------------------------------------------ клавиши и окно игры
     fn foreground(&mut self) {
         let f = unsafe { GetForegroundWindow() };
+        if f != self.game {
+            if let Ok(mut g) = self.price_gate.lock() { g.invalidate(); }
+        }
         if f.is_invalid() {
             return; // фокус как раз переходит, решим по следующему событию
         }
@@ -2519,7 +2594,10 @@ impl App {
         };
         self.refresh_channel_state();
         self.release_bindings();
+        if let Some(w) = &self.exped_worker { w.send(exped_worker::ExpedCmd::Pause); }
         self.exped_ui.cfg = exped_ui::ExpedCfg::load();
+        self.refresh_book_reader();
+
         if let Some(w) = &self.exped_worker {
             w.send(exped_worker::ExpedCmd::SetLang(self.exped_ui.cfg.lang));
             w.send(exped_worker::ExpedCmd::SetDebug(self.exped_ui.cfg.debug));
@@ -2617,12 +2695,14 @@ impl App {
             display: self.cfg.display(),
             screen_info: ((area.right - area.left).max(1), (area.bottom - area.top).max(1), mon_dpi),
             overlay_visible: self.visible,
+            book_prices: self.exped_ui.cfg.book_prices,
             helper_on: self.helper_state.enabled,
             helper_status: self.helper_status_text(),
         }
     }
 
     fn open_tray_menu(&mut self, view: MenuView, from_overlay: bool) {
+        if let Some(w) = &self.exped_worker { w.send(exped_worker::ExpedCmd::Cancel); }
         if self.panel.edit.is_some() {
             self.commit(false);
             self.redraw();
@@ -2660,6 +2740,7 @@ impl App {
                 // Возврат фокуса игре мог успеть зарегистрировать старые сочетания.
                 self.release_bindings();
                 keys.apply(&mut self.cfg, &mut self.exped_ui.cfg);
+
                 self.panel.hotkey = self.cfg.hotkey.clone();
                 self.exped_ui.scan_label = self.exped_ui.cfg.scan.clone();
                 self.tray(NIM_MODIFY, None);
@@ -2699,6 +2780,26 @@ impl App {
             match act {
                 MenuAct::CheckClipboard => self.check(true),
                 MenuAct::ToggleExpedition => self.toggle_expedition(),
+                MenuAct::ToggleBookPrices => {
+                    let on = !self.exped_ui.cfg.book_prices;
+                    if on && MessageBoxW(Some(self.hwnd),
+                        w!("В Большой экспедиции при открытой коллекции WraeScope читает зону и seed из Client.txt и координаты клика. Через 250 мс после отпускания ЛКМ на игровом поле делается один снимок окна игры, даже при клике мимо реликта. В кадр могут попасть чат и другие окна.\n\nЕсли клик пришёлся на табличку или камень под ней и слева открыта книга, программа покажет цены из кэша. Кадр не сохраняется и не отправляется. Буфер и ввод игры не используются. Допустимость задержки GGG не подтверждена. При подрыве закройте коллекцию, если распознавание не остановилось.\n\nВключить цены по клику?"),
+                        w!("Большая экспедиция"), MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) != IDYES {
+                        return;
+                    }
+                    if let Err(e) = exped_ui::ExpedCfg::save_book_prices(on) {
+                        self.balloon("Цены по клику", &format!("Не удалось сохранить настройку: {e}"));
+                        return;
+                    }
+                    self.exped_ui.cfg.book_prices = on;
+                    if let Some(w) = &self.exped_worker {
+                        if !on { w.send(exped_worker::ExpedCmd::Pause); }
+                        else if self.exped_ui.editable() {
+                            self.refresh_book_reader();
+                        }
+                    }
+                    if !on && self.click_prices.is_some() { self.unmark(); }
+                }
                 MenuAct::OpenSettings => open(&config::path().to_string_lossy()),
                 MenuAct::Reload => self.reload(),
                 MenuAct::ToggleAutostart => {
@@ -3333,6 +3434,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             app.toggle_expedition();
         }
         WM_HOTKEY if wp.0 as i32 == HOT_ESC => {
+            if let Some(w) = &app.exped_worker { w.send(exped_worker::ExpedCmd::Cancel); }
             if app.tray_menu.is_open() {
                 app.tray_menu.close(CloseReason::Esc, true);
                 return LRESULT(0);
@@ -3352,12 +3454,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_NET => app.reply(*Box::from_raw(lp.0 as *mut Reply)),
         m if m == exped_worker::WM_EXPED_STATE => {
             if let Some(view) = app.exped_worker.as_ref().and_then(|w| w.take_view()) {
+                let was_editable = app.exped_ui.editable();
                 app.exped_ui.set_view(view, app.game, app.front);
+                if !was_editable && app.exped_ui.editable() {
+                    app.refresh_book_reader();
+                }
                 app.relic_keys(!app.tray_menu.editing_keys() && app.exped_ui.editable() && is_game(GetForegroundWindow()));
                 app.sync_exped_rects();
             }
+            app.click_book_prices();
         }
-        WM_FOREGROUND => app.foreground(),
+        WM_FOREGROUND => {
+            app.foreground();
+            if app.click_prices.is_some() { app.click_book_prices(); }
+        }
         WM_MENU => menu(ptr, wp.0),
         WM_MENU_EVENT => {
             while let Some(ev) = app.tray_menu.pop_event() {
@@ -3367,21 +3477,20 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         // книгу прокрутили: строки уехали от своих плашек
         WM_INPUT => {
             let flags = marks::mouse_flags(lp);
+            if app.click_prices.is_some() && flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN
+                | RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0 {
+                app.unmark();
+                app.sync_exped_rects();
+            }
+            if flags != 0 && app.exped_ui.cfg.book_prices {
+                if let Some(w) = &app.exped_worker {
+                    w.mouse(app.game, flags, app.relic_keys && app.exped_ui.editable()
+                        && !app.tray_menu.is_open() && !app.tray_menu.editing_keys()
+                        && app.panel.edit.is_none() && IsWindowEnabled(app.hwnd).as_bool());
+                }
+            }
             if flags & RI_MOUSE_MIDDLE_BUTTON_DOWN != 0 && app.exped_ui.cfg.middle {
                 app.scan_relic(crate::exped::collection::Action::Scan, true);
-            }
-            if app.relic_keys && flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_WHEEL | RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
-                let mut p = POINT::default();
-                if let Some(w) = &app.exped_worker {
-                    if flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 && !app.tray_menu.is_open() && GetForegroundWindow() == app.game
-                        && GetCursorPos(&mut p).is_ok() && GetAncestor(WindowFromPoint(p), GA_ROOT) == app.game {
-                        w.send(exped_worker::ExpedCmd::Click { x:p.x, y:p.y, at:Instant::now() });
-                    } else if flags & RI_MOUSE_WHEEL != 0 && app.over_book() {
-                        w.send(exped_worker::ExpedCmd::Scroll);
-                    } else {
-                        w.send(exped_worker::ExpedCmd::Cancel);
-                    }
-                }
             }
             if flags & RI_MOUSE_WHEEL != 0 && app.over_book() {
                 app.unmark();
@@ -3389,7 +3498,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             return DefWindowProcW(h, m, wp, lp);
         }
         // запасной способ заметить игру, если событие Windows потерялось
-        WM_TIMER if wp.0 == T_GAME => app.foreground(),
+        WM_TIMER if wp.0 == T_GAME => {
+            app.foreground();
+            if app.click_prices.is_some() { app.click_book_prices(); }
+        }
         WM_TIMER if wp.0 == T_BUSY => app.tick(),
         WM_TIMER if wp.0 == T_UPDATE => {
             let _ = KillTimer(Some(h), T_UPDATE);
@@ -3640,7 +3752,7 @@ pub fn run() {
         }
         let (site_league, market) = league::load(&std::fs::read(config::dir().join("prices.cache")).unwrap_or_default());
         let exped_cfg = exped_ui::ExpedCfg::load();
-        let exped_worker_inst = exped_worker::ExpedWorker::start(hwnd, exped_cfg.lang);
+        let exped_worker_inst = exped_worker::ExpedWorker::start(hwnd, exped_cfg.lang, exped_cfg.wraemap);
         exped_worker_inst.send(exped_worker::ExpedCmd::SetDebug(exped_cfg.debug));
         exped_worker_inst.send(exped_worker::ExpedCmd::SetDebugUpload {
             on: exped_cfg.debug_upload,
@@ -3661,6 +3773,7 @@ pub fn run() {
             })
         };
         let mut exped_overlay = exped_ui::ExpedOverlay::new(exped_db, exped_cfg, cfg.display(), exped_tx_clone);
+        let price_gate = exped_worker_inst.gate.clone();
         let raw_hwnd_sync = hwnd.0 as isize;
         exped_overlay.set_on_rects_changed(Box::new(move || {
             let h = HWND(raw_hwnd_sync as *mut _);
@@ -3732,6 +3845,8 @@ pub fn run() {
             warned: false,
             from_game: false,
             marks: marks::Marks::new(),
+            click_prices: None,
+            price_gate,
             spot: Spot::None,
             channel: active_channel,
             release: None,
