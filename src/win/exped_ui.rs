@@ -12,7 +12,7 @@
 use super::config;
 use super::exped_worker::{detect_game_lang_ru, ExpedCmd};
 use super::paint::{Align, Canvas, Color, Font, Rect};
-use crate::exped::{ExpedMode, ExpedView, MineKind, SlotKind};
+use crate::exped::{score, ExpedMode, ExpedView, MineKind, SlotKind};
 use crate::exped_db::{ExpedDb, ExpedLang};
 use crate::exped_vision::ExcludeRect;
 use crate::settings::{self, DisplayCfg};
@@ -210,6 +210,37 @@ impl Strip {
     }
 }
 
+fn loot_color(tier: &str) -> Color {
+    match tier { "S" | "S+" => GOLD, "A" | "B" => RUNE_TEAL, _ => TEXT }
+}
+
+// Верхняя половина прежнего блока счётчиков, до начала ленты корон.
+fn draw_mini_loot(c: &mut Canvas, score: Option<&score::Evaluation>) {
+    let chest = Rect::new(14.0, 5.0, 17.0, 13.0);
+    let trim = if score.is_some() { GOLD } else { DIM };
+    c.fill(chest, 3.0, Color(trim.0, 0.16));
+    c.stroke(chest, 3.0, 1.3, trim);
+    for x in [18.0, 27.0] {
+        c.line((x, 6.0), (x, 17.0), 1.0, trim);
+    }
+    c.line((15.0, 10.5), (30.0, 10.5), 1.2, trim);
+    c.fill(Rect::new(20.5, 9.0, 4.0, 5.0), 1.0, trim);
+    c.dot(22.5, 11.5, 0.9, BG);
+
+    let Some(v) = score else {
+        c.text("—", F_TITLE, Rect::new(37.0, 2.0, 30.0, 19.0), Align::Left, false, DIM);
+        return;
+    };
+    let value = format!("{}{}", if v.incomplete { "~" } else { "" }, v.loot_score);
+    let width = c.measure(&value, F_TITLE, 44.0, false).0.ceil() + 2.0;
+    c.text(&value, F_TITLE, Rect::new(37.0, 2.0, width, 19.0), Align::Left, false, TEXT);
+    c.text("/1000", F_SMALL, Rect::new(37.0 + width, 3.0, 32.0, 18.0), Align::Left, false, DIM);
+    let badge = Rect::new(105.0, 4.0, 24.0, 15.0);
+    let accent = loot_color(v.tier);
+    c.fill(badge, 4.0, Color(accent.0, 0.13));
+    c.text(v.tier, F_BADGE, badge, Align::Center, false, accent);
+}
+
 fn draw_icon(c: &Canvas, id: BtnId, r: Rect, color: Color, mini: bool) {
     let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
     let line = |a: f32, b: f32, d: f32, e: f32| c.line((x+a, y+b), (x+d, y+e), 1.6, color);
@@ -293,6 +324,7 @@ pub struct ExpedOverlay {
     canvas: Option<Canvas>,
     tip_canvas: Option<Canvas>,
     view: Option<ExpedView>,
+    score: Option<score::Evaluation>,
     pub cfg: ExpedCfg,
     pub scan_label: String,
     pub scan_count: u64,
@@ -331,6 +363,7 @@ impl ExpedOverlay {
             canvas: None,
             tip_canvas: None,
             view: None,
+            score: None,
             scan_label: cfg.scan.clone(),
             scan_count: 0,
             cfg,
@@ -505,6 +538,8 @@ impl ExpedOverlay {
             self.force_new = false;
         }
         if !should_show || view.mines.is_empty() { self.quick_rows = false; }
+        // Не пересчитывать цепочку при наведении и прокрутке.
+        self.score = should_show.then(|| score::evaluate_mines(&self.db, &view.mines));
         self.view = Some(view);
         if should_show {
             if !self.ensure_windows() {
@@ -753,9 +788,13 @@ impl ExpedOverlay {
         } else if ru { ["Реликты", "Короны", "Дубли"] } else { ["Remnants", "Crowns", "Duplicates"] };
         let counts = [view.mine_count, view.crowns.unique_crowns(), view.crowns.dup_types as usize];
         let colors = [TEXT, GOLD, if counts[2] > 0 { DUP_RED } else { DIM }];
-        let (start, step, top, height) = if mini { (14.0, 42.0, 0.0, HEADER_H) } else { (PAD, (w - PAD * 2.0) / 3.0, HEADER_H, 32.0) };
+        let score = self.score.as_ref().filter(|v| v.has_waves);
+        let (start, step, top, height) = if mini {
+            draw_mini_loot(&mut c, score);
+            (14.0, 42.0, 20.0, 18.0)
+        } else { (PAD, (w - PAD * 2.0) / 3.0, HEADER_H, 16.0) };
         if let Some(msg) = notice.filter(|_| mini && !self.quick_rows) {
-            c.text(msg, F_BODY, Rect::new(14.0, 0.0, 122.0, HEADER_H), Align::Center, false, WARN_AMBER);
+            c.text(msg, F_BODY, Rect::new(start, top, 122.0, height), Align::Center, false, WARN_AMBER);
         } else {
             for i in 0..3 {
                 let x = start + step * i as f32;
@@ -767,6 +806,22 @@ impl ExpedOverlay {
                 if !mini && i < 2 {
                     c.fill(Rect::new(x + step - 18.0, top + 10.0, 1.0, 12.0), 0.0, LINE);
                 }
+            }
+        }
+
+        if !mini {
+            let cell = |i: f32| Rect::new(start + step * i, top + height, step - 6.0, height);
+            if let Some(v) = score {
+                let labels = if ru { ["Лут", "Риск", "Повторы корон"] } else { ["Loot", "Risk", "Repeated crowns"] };
+                let mark = if v.incomplete { "~" } else { "" };
+                let loot = format!("{}: {mark}{}/1000 ({})", labels[0], v.loot_score, v.tier);
+                let risk = format!("{}: {}", labels[1], v.danger_score);
+                let repeats = v.wasted_dupes.iter().filter(|d| d.reason == score::DupeReason::RepeatCrown).count();
+                c.text(&loot, F_SMALL, cell(0.0), Align::Left, false, loot_color(v.tier));
+                c.text(&risk, F_SMALL, cell(1.0), Align::Left, false, if v.danger_score >= 70 { WARN_AMBER } else { DIM });
+                c.text(&format!("{}: {repeats}", labels[2]), F_SMALL, cell(2.0), Align::Left, false, DIM);
+            } else {
+                c.text("—", F_SMALL, cell(0.0), Align::Left, false, DIM);
             }
         }
 
@@ -1496,6 +1551,8 @@ fn expedition_panel_modes() {
     };
     panel.layout.area = (-1920, 0, 1920, 1040);
     panel.layout.multiple = true;
+    panel.score = Some(score::evaluate_mines(&panel.db, &view.mines));
+    assert!(panel.score.as_ref().unwrap().has_waves);
     panel.view = Some(view);
     panel.dpi = 144.0;
     for mini in [false, true] {

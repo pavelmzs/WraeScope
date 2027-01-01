@@ -13,6 +13,8 @@
 pub mod collection;
 #[path = "exped_click.rs"]
 pub mod click;
+#[path = "exped_score.rs"]
+pub mod score;
 use crate::exped_log::{ZoneEvent, ZoneKey};
 use crate::exped_vision::RuneMatch;
 use std::collections::{HashMap, HashSet};
@@ -207,7 +209,7 @@ impl Session {
 /// Сводка переносимых рун с золотой короной (Блок 1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrownSummary {
-    /// `(code_hash, count)`, отсортировано: сначала дубли (`>= 2`), затем по убыванию и хэшу.
+    /// `(code_hash, count)` в порядке первого появления на активных камнях.
     pub known: Vec<(u64, u32)>,
     /// Число слотов для проверки распознавания, включая повторы и пустые места.
     pub total_crowns: u32,
@@ -918,7 +920,8 @@ impl ExpedState {
             };
         };
 
-        let mut counts: HashMap<u64, u32> = HashMap::new();
+        let mut positions = HashMap::new();
+        let mut known = Vec::new();
         let mut unknown_crowns = 0u32;
         let mut empty_crowns = 0u32;
         let mut total_crowns = 0u32;
@@ -938,7 +941,13 @@ impl ExpedState {
                             }
                             total_crowns += 1;
                             match slot.kind {
-                                SlotKind::Known(h) => *counts.entry(h).or_insert(0) += 1,
+                                SlotKind::Known(h) => {
+                                    let index = positions.entry(h).or_insert_with(|| {
+                                        known.push((h, 0u32));
+                                        known.len() - 1
+                                    });
+                                    known[*index].1 += 1;
+                                }
                                 SlotKind::Unknown => unknown_crowns += 1,
                                 SlotKind::Empty => empty_crowns += 1,
                             }
@@ -948,10 +957,8 @@ impl ExpedState {
             }
         }
 
-        let dup_hashes: HashSet<u64> = counts.iter().filter(|&(_, &c)| c >= 2).map(|(&h, _)| h).collect();
+        let dup_hashes: HashSet<u64> = known.iter().filter(|(_, c)| *c >= 2).map(|&(h, _)| h).collect();
         let dup_types = dup_hashes.len() as u32;
-        let mut known: Vec<(u64, u32)> = counts.into_iter().collect();
-        known.sort_by(|a, b| (b.1 >= 2).cmp(&(a.1 >= 2)).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0)));
 
         ExpedView {
             manual: s.collection.feedback(),
@@ -1037,6 +1044,29 @@ mod tests {
         assert!(matches!(v.mines[0].kind, MineKind::Normal(_)));
         assert!(matches!(v.mines[1].kind, MineKind::Placeholder));
         assert!(matches!(v.mines[2].kind, MineKind::Placeholder));
+    }
+
+    #[test]
+    fn crowns_follow_first_active_slot_after_replace_and_remove() {
+        let mut st = ExpedState::new();
+        st.on_zone_event(ZoneEvent::Entered(z("ExpeditionLogBook_Wastes", 7)), 10);
+        st.toggle(10);
+        st.on_counter_poll(15, 11);
+        let row = |h, id| stone(&[(SlotKind::Known(h), true), (SlotKind::Known(id), false)], false);
+        let first = row(90, 1);
+        let sig = first.sig.unwrap();
+        for (i, entry) in [first, row(5, 2), row(70, 3), row(5, 4)].into_iter().enumerate() {
+            st.on_click_resolved(14 - i as u8, vec![ResolvedMine::Stones(vec![entry])], false, 12 + i as u64);
+        }
+        assert_eq!(st.view().crowns.known, [(90, 1), (5, 2), (70, 1)]);
+        assert!(st.view().dup_hashes.contains(&5));
+        assert!(st.try_replace_stone_by_sig(sig, &row(70, 1).runes, false, 16));
+        assert_eq!(st.view().crowns.known, [(70, 2), (5, 2)]);
+        st.toggle_stone_override(0, 0);
+        assert_eq!(st.view().crowns.known, [(5, 2), (70, 1)]);
+        st.manual_undo(17);
+        assert_eq!(st.view().crowns.known, [(5, 1), (70, 1)]);
+        assert!(st.view().dup_hashes.is_empty());
     }
 
     #[test]
