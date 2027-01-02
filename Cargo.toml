@@ -1,6 +1,6 @@
 [package]
 name = "wraescope"
-version = "0.6.1-beta.10"
+version = "0.6.1-beta.11"
 edition = "2021"
 license-file = "LICENSE"
 publish = false

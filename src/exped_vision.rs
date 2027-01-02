@@ -555,8 +555,8 @@ pub fn detect_crown(frame: &Frame, slot_cx: usize, plaque_top: usize, game_h: us
     gold as f32 >= 42.0 * sc2
 }
 
-/// Вырезает квадрат `[cx±half, cy±half]` по `max(R, G, B)` и усредняет в `24×24`.
-fn sample_slot_maxrgb(frame: &Frame, cx: f32, cy: f32, half: f32, out: &mut [f32; TEMPLATE_LEN]) {
+/// Вырезает квадрат `[cx±half, cy±half]` по `max(R, G, B)` (или `max - chroma_k * min` при `chroma_k > 0`) и усредняет в `24×24`.
+fn sample_slot_ex(frame: &Frame, cx: f32, cy: f32, half: f32, chroma_k: f32, out: &mut [f32; TEMPLATE_LEN]) {
     let side = half * 2.0;
     for ty in 0..TEMPLATE_SIZE {
         let sy0 = (cy - half + ty as f32 * side / TEMPLATE_SIZE as f32).round().max(0.0) as usize;
@@ -570,17 +570,30 @@ fn sample_slot_maxrgb(frame: &Frame, cx: f32, cy: f32, half: f32, out: &mut [f32
                 .round()
                 .max((sx0 + 1) as f32)
                 .min(frame.w as f32) as usize;
-            let mut sum = 0u32;
+            let mut sum = 0.0f32;
             let mut cnt = 0u32;
             for y in sy0..sy1 {
                 for x in sx0..sx1 {
-                    sum += frame.max_rgb(x, y) as u32;
+                    if chroma_k > 0.0 {
+                        let (r, g, b) = frame.rgb(x, y);
+                        let mx = r.max(g).max(b) as f32;
+                        let mn = r.min(g).min(b) as f32;
+                        sum += (mx - chroma_k * mn).max(0.0);
+                    } else {
+                        sum += frame.max_rgb(x, y) as f32;
+                    }
                     cnt += 1;
                 }
             }
-            out[ty * TEMPLATE_SIZE + tx] = if cnt > 0 { sum as f32 / cnt as f32 } else { 0.0 };
+            out[ty * TEMPLATE_SIZE + tx] = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
         }
     }
+}
+
+/// Вырезает квадрат `[cx±half, cy±half]` по `max(R, G, B)` и усредняет в `24×24`.
+#[inline]
+fn sample_slot_maxrgb(frame: &Frame, cx: f32, cy: f32, half: f32, out: &mut [f32; TEMPLATE_LEN]) {
+    sample_slot_ex(frame, cx, cy, half, 0.0, out);
 }
 
 /// Проверяет, пуст ли слот (тёмный центральный диск без светящейся руны — работает и с фиолетовым 7+ ореолом!).
@@ -611,67 +624,65 @@ fn is_empty_slot(buf: &[f32; TEMPLATE_LEN]) -> bool {
 /// Быстрый путь: сначала проверяем центрированный `half=20*k` — ~90% рун дают score >= 0.78
 /// и отрыв >= 0.15 с первого раза (в 36× быстрее полного перебора).
 pub fn match_rune_slot(frame: &Frame, cx: usize, cy: usize, game_h: usize, db: &ExpedDb) -> RuneMatch {
-    let k = game_h as f32 / REF_H;
-    let mut probe = [0.0f32; TEMPLATE_LEN];
-    sample_slot_maxrgb(frame, cx as f32, cy as f32, 18.0 * k, &mut probe);
-    if is_empty_slot(&probe) {
-        return RuneMatch::Empty;
-    }
+    match_rune_slot_ex(frame, cx, cy, game_h, db).0
+}
 
-    let mut patch = [0.0f32; TEMPLATE_LEN];
-    sample_slot_maxrgb(frame, cx as f32, cy as f32, 20.0 * k, &mut patch);
-    let mut f_first = (0usize, f32::NEG_INFINITY);
-    let mut f_second = f32::NEG_INFINITY;
+#[inline]
+fn score_runes(patch: &[f32; TEMPLATE_LEN], db: &ExpedDb) -> (usize, f32, f32) {
+    let mut first = (0usize, f32::NEG_INFINITY);
+    let mut second = f32::NEG_INFINITY;
     for (ri, r) in db.runes.iter().enumerate() {
-        let s = alike(&patch, |i| r.template_f32[i], template_weight);
-        if s > f_first.1 {
-            f_second = f_first.1;
-            f_first = (ri, s);
-        } else if s > f_second {
-            f_second = s;
+        let s = alike(patch, |i| r.template_f32[i], template_weight);
+        if s > first.1 {
+            second = first.1;
+            first = (ri, s);
+        } else if s > second {
+            second = s;
         }
     }
-    let f_gap = f_first.1 - f_second.max(-1.0);
-    if f_first.1 >= 0.78 && f_gap >= 0.15 {
-        return RuneMatch::Known {
-            code_hash: db.runes[f_first.0].code_hash,
-            score: f_first.1,
-            gap: f_gap,
-        };
-    }
+    (first.0, first.1, first.1 - second.max(-1.0))
+}
 
-    // Уточняющий перебор для сложных/слегка смещённых иконок (включая крайние слоты #0 и #last).
-    // ВАЖНО: gap считаем между 1-й и 2-й руной В ОДНОМ И ТОМ ЖЕ выравнивании (dx, dy, half),
-    // иначе 2-я руна «дотягивает» скор сдвигом на ±5 px и ложно занижает отрыв на 0.80+ матчах!
-    let mut best_ri = 0usize;
-    let mut best_first = f32::NEG_INFINITY;
-    let mut best_gap = 0.0f32;
-    for half_base in [19.0f32, 20.0, 21.0, 22.0] {
-        let half = half_base * k;
-        for dy in [-2.0f32, 0.0, 2.0] {
-            for dx in [-5.0f32, -2.5, 0.0, 2.5, 5.0] {
-                sample_slot_maxrgb(frame, cx as f32 + dx * k, cy as f32 + dy * k, half, &mut patch);
-                let mut first = (0usize, f32::NEG_INFINITY);
-                let mut second = f32::NEG_INFINITY;
-                for (ri, r) in db.runes.iter().enumerate() {
-                    let s = alike(&patch, |i| r.template_f32[i], template_weight);
-                    if s > first.1 {
-                        second = first.1;
-                        first = (ri, s);
-                    } else if s > second {
-                        second = s;
-                    }
-                }
-                if first.1 > best_first {
-                    best_ri = first.0;
-                    best_first = first.1;
-                    best_gap = first.1 - second.max(-1.0);
+#[inline]
+fn accept_rune_score(score: f32, gap: f32) -> bool {
+    (score >= 0.76 && gap >= 0.08) || (score >= 0.65 && gap >= 0.11)
+}
+
+/// Уточняющий проход только для редких `?`-слотов: учитывает сдвиг `dx` до `±9` (на `1080p`
+/// левый край ряда бывает смещён на `-7 px`) и подавление белого/золотого ореола (`chroma_k = 0.35`)
+/// на плотных фиолетовых глифах (`Руна клятвы`, `Руна силы`).
+fn match_rune_slot_retry(
+    frame: &Frame,
+    cx: f32,
+    cy: f32,
+    game_h: usize,
+    db: &ExpedDb,
+    dxs: &[f32],
+    dys: &[f32],
+    hbs: &[f32],
+    chroma_k: f32,
+) -> (RuneMatch, f32, f32) {
+    let k = game_h as f32 / REF_H;
+    let mut patch = [0.0f32; TEMPLATE_LEN];
+    let (mut best_ri, mut best_first, mut best_gap) = (0usize, f32::NEG_INFINITY, 0.0f32);
+    let (mut best_dx, mut best_dy) = (0.0f32, 0.0f32);
+    for &hb in hbs {
+        let half = hb * k;
+        for &dy in dys {
+            for &dx in dxs {
+                sample_slot_ex(frame, cx + dx * k, cy + dy * k, half, chroma_k, &mut patch);
+                let (ri, first, gap) = score_runes(&patch, db);
+                if first > best_first {
+                    best_ri = ri;
+                    best_first = first;
+                    best_gap = gap;
+                    best_dx = dx;
+                    best_dy = dy;
                 }
             }
         }
     }
-
-    if (best_first >= 0.76 && best_gap >= 0.08) || (best_first >= 0.65 && best_gap >= 0.11) {
+    let m = if accept_rune_score(best_first, best_gap) {
         RuneMatch::Known {
             code_hash: db.runes[best_ri].code_hash,
             score: best_first,
@@ -679,7 +690,104 @@ pub fn match_rune_slot(frame: &Frame, cx: usize, cy: usize, game_h: usize, db: &
         }
     } else {
         RuneMatch::Unknown { score: best_first }
+    };
+    (m, best_dx, best_dy)
+}
+
+fn match_rune_slot_ex(frame: &Frame, cx: usize, cy: usize, game_h: usize, db: &ExpedDb) -> (RuneMatch, f32, f32) {
+    let k = game_h as f32 / REF_H;
+    let mut probe = [0.0f32; TEMPLATE_LEN];
+    sample_slot_maxrgb(frame, cx as f32, cy as f32, 18.0 * k, &mut probe);
+    if is_empty_slot(&probe) {
+        return (RuneMatch::Empty, 0.0, 0.0);
     }
+
+    let mut patch = [0.0f32; TEMPLATE_LEN];
+    sample_slot_maxrgb(frame, cx as f32, cy as f32, 20.0 * k, &mut patch);
+    let (f_ri, f_first, f_gap) = score_runes(&patch, db);
+    if f_first >= 0.78 && f_gap >= 0.15 {
+        return (
+            RuneMatch::Known {
+                code_hash: db.runes[f_ri].code_hash,
+                score: f_first,
+                gap: f_gap,
+            },
+            0.0,
+            0.0,
+        );
+    }
+
+    // Уточняющий перебор для сложных/слегка смещённых иконок (включая крайние слоты #0 и #last).
+    // ВАЖНО: gap считаем между 1-й и 2-й руной В ОДНОМ И ТОМ ЖЕ выравнивании (dx, dy, half),
+    // иначе 2-я руна «дотягивает» скор сдвигом на ±5 px и ложно занижает отрыв на 0.80+ матчах!
+    let (mut best_ri, mut best_first, mut best_gap) = (0usize, f32::NEG_INFINITY, 0.0f32);
+    let (mut best_dx, mut best_dy) = (0.0f32, 0.0f32);
+    for half_base in [19.0f32, 20.0, 21.0, 22.0] {
+        let half = half_base * k;
+        for dy in [-2.0f32, 0.0, 2.0] {
+            for dx in [-5.0f32, -2.5, 0.0, 2.5, 5.0] {
+                sample_slot_maxrgb(frame, cx as f32 + dx * k, cy as f32 + dy * k, half, &mut patch);
+                let (ri, first, gap) = score_runes(&patch, db);
+                if first > best_first {
+                    best_ri = ri;
+                    best_first = first;
+                    best_gap = gap;
+                    best_dx = dx;
+                    best_dy = dy;
+                }
+            }
+        }
+    }
+
+    if accept_rune_score(best_first, best_gap) {
+        return (
+            RuneMatch::Known {
+                code_hash: db.runes[best_ri].code_hash,
+                score: best_first,
+                gap: best_gap,
+            },
+            best_dx,
+            best_dy,
+        );
+    }
+
+    // Расширенный проход только для оставшихся `?`: добираем смещение краёв (`1080p` до `±9 px`)
+    // и при необходимости гасим ореол/дымку (`chroma_k = 0.35`) на плотных фиолетовых глифах.
+    let (wide, wdx, wdy) = match_rune_slot_retry(
+        frame,
+        cx as f32,
+        cy as f32,
+        game_h,
+        db,
+        &[-9.0, -6.5, 6.5, 9.0],
+        &[-2.0, 0.0, 2.0],
+        &[20.0, 21.0, 22.0],
+        0.0,
+    );
+    if matches!(wide, RuneMatch::Known { .. }) {
+        return (wide, wdx, wdy);
+    }
+    let (chroma, cdx, cdy) = match_rune_slot_retry(
+        frame,
+        cx as f32,
+        cy as f32,
+        game_h,
+        db,
+        &[-9.0, -6.5, -4.0, -2.0, 0.0, 2.0, 4.0, 6.5, 9.0],
+        &[-3.0, -1.5, 0.0, 1.5, 3.0],
+        &[19.0, 20.0, 21.0, 22.0, 23.0],
+        0.35,
+    );
+    if matches!(chroma, RuneMatch::Known { .. }) {
+        return (chroma, cdx, cdy);
+    }
+    let final_best = match (wide, chroma) {
+        (RuneMatch::Unknown { score: ws }, RuneMatch::Unknown { score: cs }) => {
+            best_first.max(ws).max(cs)
+        }
+        _ => best_first,
+    };
+    (RuneMatch::Unknown { score: final_best }, best_dx, best_dy)
 }
 
 /// Является ли пиксель частью металлической/бронзовой горизонтальной кромки таблички.
@@ -723,21 +831,65 @@ pub fn parse_plaque_slots(
     // Центрируем ряд слотов относительно середины таблички фиксированным шагом `0.0518 * H` —
     // исключает накопленный сдвиг крайних слотов `#0` и `#last`!
     let mut cx_mid = (left as f32 + right as f32) * 0.5;
-    let build_slots = |mid: f32| -> Vec<DetectedSlot> {
+    let build_slots = |mid: f32| -> (Vec<DetectedSlot>, Vec<(f32, f32)>) {
         let mut out = Vec::with_capacity(k);
+        let mut shifts = Vec::with_capacity(k);
         for i in 0..k {
             let cx = (mid + (i as f32 - (k as f32 - 1.0) * 0.5) * pitch).round().clamp(0.0, (frame.w - 1) as f32) as usize;
             let has_crown = detect_crown(frame, cx, top, game_h);
-            let rune = match_rune_slot(frame, cx, cy, game_h, db);
+            let (rune, dx_r, dy_r) = match_rune_slot_ex(frame, cx, cy, game_h, db);
             out.push(DetectedSlot { cx, cy, has_crown, rune });
+            shifts.push((dx_r, dy_r));
         }
-        out
+        (out, shifts)
     };
-    let mut slots = build_slots(cx_mid);
+    let (mut slots, shifts) = build_slots(cx_mid);
+
+    // Если хотя бы 1 слот остался `?`, но в ряду есть >= 2 уверенных соседей со смещением
+    // (например, на `1080p` весь ряд уезжает на `-6..-8 px`), перепроверяем `?` в медианном центре!
+    let mut unk_cnt = slots.iter().filter(|s| matches!(s.rune, RuneMatch::Unknown { .. })).count();
+    if unk_cnt >= 1 {
+        let mut dxs: Vec<f32> = Vec::with_capacity(k);
+        let mut dys: Vec<f32> = Vec::with_capacity(k);
+        for (sl, &(dx_r, dy_r)) in slots.iter().zip(&shifts) {
+            if matches!(sl.rune, RuneMatch::Known { score, .. } if score >= 0.72) {
+                dxs.push(dx_r);
+                dys.push(dy_r);
+            }
+        }
+        if dxs.len() >= 2 {
+            dxs.sort_by(|a, b| a.total_cmp(b));
+            dys.sort_by(|a, b| a.total_cmp(b));
+            let med_dx = dxs[dxs.len() / 2];
+            let med_dy = dys[dys.len() / 2];
+            if med_dx.abs() >= 1.5 || med_dy.abs() >= 1.5 {
+                let scale = game_h as f32 / REF_H;
+                for sl in &mut slots {
+                    if !matches!(sl.rune, RuneMatch::Unknown { .. }) {
+                        continue;
+                    }
+                    let (retry_m, _, _) = match_rune_slot_retry(
+                        frame,
+                        sl.cx as f32 + med_dx * scale,
+                        sl.cy as f32 + med_dy * scale,
+                        game_h,
+                        db,
+                        &[-4.5, -2.25, 0.0, 2.25, 4.5],
+                        &[-3.0, -1.5, 0.0, 1.5, 3.0],
+                        &[19.0, 20.0, 21.0, 22.0, 23.0],
+                        0.35,
+                    );
+                    if matches!(retry_m, RuneMatch::Known { .. }) {
+                        sl.rune = retry_m;
+                    }
+                }
+                unk_cnt = slots.iter().filter(|s| matches!(s.rune, RuneMatch::Unknown { .. })).count();
+            }
+        }
+    }
 
     // Если сбоку к табличке впритык наложилась карточка («Звериная шкура») или песок и сдвинула `cx_mid`
     // на ±10..20 px (из-за чего >= 2 слотов вышли `?`), быстро привязываем `cx_mid` по среднему слоту!
-    let unk_cnt = slots.iter().filter(|s| matches!(s.rune, RuneMatch::Unknown { .. })).count();
     if unk_cnt >= 2 {
         let scale = game_h as f32 / REF_H;
         let probe_i = k / 2;
@@ -756,7 +908,7 @@ pub fn parse_plaque_slots(
             }
         }
         if best_sc >= 0.70 {
-            let alt_slots = build_slots(cx_mid + best_shift);
+            let (alt_slots, _) = build_slots(cx_mid + best_shift);
             let alt_unk = alt_slots.iter().filter(|s| matches!(s.rune, RuneMatch::Unknown { .. })).count();
             let alt_known = alt_slots.iter().filter(|s| matches!(s.rune, RuneMatch::Known { .. })).count();
             let cur_known = slots.iter().filter(|s| matches!(s.rune, RuneMatch::Known { .. })).count();
@@ -2357,5 +2509,114 @@ mod tests {
         let (dx, dy) = estimate_camera_shift(&prev, &curr).expect("shift must be estimated");
         assert!((dx - 48.0).abs() <= 4.0, "dx={dx}, expected ~48");
         assert!((dy - (-32.0)).abs() <= 4.0, "dy={dy}, expected ~-32");
+    }
+
+    #[test]
+    fn incomplete_beta8_10_regression_if_present() {
+        let dir = std::path::Path::new("target/exped-debug-pulled/incomplete_beta8_10/png");
+        if !dir.is_dir() {
+            return;
+        }
+        let (db, _) = crate::exped_db::load_bytes(None);
+        let load = |name: &str| {
+            let mut im = crate::png::decode(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+            for p in im.px.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            im
+        };
+        let cases: &[(&str, usize, usize, usize, &[Option<&str>])] = &[
+            (
+                "1798838199617_194736e8.png",
+                967,
+                618,
+                4,
+                &[
+                    Some("RemnantRuneAdaptive"),
+                    Some("RemnantRareRuneOath"),
+                    Some("RemnantRuneFire"),
+                    Some("RemnantRuneRebirth"),
+                ],
+            ),
+            (
+                "1798831771988_f697007d.png",
+                1309,
+                194,
+                6,
+                &[
+                    Some("RemnantRareRuneOath"),
+                    Some("RemnantRuneCyclonic"),
+                    Some("RemnantRuneMomentum"),
+                    Some("RemnantRuneMoon"),
+                    Some("RemnantRuneOpulent"),
+                    Some("RemnantRuneBloodletting"),
+                ],
+            ),
+            (
+                "1798831751459_5c0e1c8e.png",
+                1097,
+                412,
+                6,
+                &[
+                    Some("RemnantRuneTempest"),
+                    Some("RemnantRuneVision"),
+                    Some("RemnantRareRuneTime"),
+                    Some("RemnantRuneCelestial"),
+                    Some("RemnantRuneWisdom"),
+                    Some("RemnantRareRunePower"),
+                ],
+            ),
+            (
+                "1798831776422_762a9579.png",
+                948,
+                367,
+                5,
+                &[
+                    Some("RemnantRunePrismatic"),
+                    Some("RemnantRuneWisdom"),
+                    Some("RemnantRareRuneSky"),
+                    Some("RemnantRuneArcane"),
+                    Some("RemnantRuneRebirth"),
+                ],
+            ),
+            (
+                "1798829696753_dbb5adb5.png",
+                1414,
+                430,
+                8,
+                &[
+                    Some("RemnantRuneAdaptive"),
+                    None, // Green HP bar occlusion — MUST stay Unknown!
+                    None, // Green HP bar occlusion — MUST stay Unknown!
+                    Some("RemnantRuneFire"),
+                    Some("RemnantRareRuneTime"),
+                    Some("RemnantRuneVision"),
+                    Some("RemnantRuneBloodletting"),
+                    Some("RemnantRuneRebirth"),
+                ],
+            ),
+        ];
+        for &(name, tx, ty, n, expected) in cases {
+            let im = load(name);
+            let f = Frame { w: im.w, h: im.h, bgra: &im.px };
+            let pitch = 0.0518 * im.h as f32;
+            let half_w = (n as f32 * pitch * 0.5).round() as usize;
+            let left = tx.saturating_sub(half_w);
+            let right = (tx + half_w).min(im.w);
+            let bottom = (ty as f32 + 0.0516 * im.h as f32).round() as usize;
+            let parsed = parse_plaque_slots(&f, left, right, ty, bottom, im.h, &db)
+                .unwrap_or_else(|| panic!("parse_plaque_slots failed on {name}"));
+            assert_eq!(parsed.slots.len(), expected.len(), "{name}");
+            for (i, (slot, exp)) in parsed.slots.iter().zip(expected.iter()).enumerate() {
+                match (exp, &slot.rune) {
+                    (Some(code), RuneMatch::Known { code_hash, score, gap }) => {
+                        let got = db.get_by_hash(*code_hash).unwrap().code.as_str();
+                        assert_eq!(got, *code, "{name} slot #{}: got {got} (s={score:.3}, gap={gap:.3}), exp {code}", i + 1);
+                    }
+                    (None, RuneMatch::Unknown { .. }) => {}
+                    (exp, got) => panic!("{name} slot #{}: exp {exp:?}, got {got:?}", i + 1),
+                }
+            }
+        }
     }
 }

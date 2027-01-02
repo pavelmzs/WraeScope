@@ -94,8 +94,6 @@ fn dispute_reason_scan(d: &crate::exped::collection::ScanDiag) -> Option<&'stati
         Some("tab_zero_marks")
     } else if d.outcome == "incomplete" {
         Some("incomplete")
-    } else if d.outcome == "miss" && d.plaques > 0 {
-        Some("miss_with_plaques")
     } else {
         None
     }

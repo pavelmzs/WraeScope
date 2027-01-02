@@ -32,13 +32,17 @@ pub enum PriceJob {
     Tell { site: String, letter: String },
     /// Срез рынка путевых камней (карт), собранный сайтом (`/api/maps`).
     Maps { site: String },
+    /// Профили уникальных вещей (`P2UPROF1`), сетка карт (`P2MSURF1`) и плиток (`P2TSURF1`).
+    Surfaces { site: String, league: String },
 }
 
 /// Отдельный контур для HTTP-запросов помощника к сайту (`helper_sync`), полностью развязанный от потока `prices`.
 pub enum HelperJob {
-    Task { gen: u64, site: String, league: String, client_id: String },
+    Task { gen: u64, site: String, league: String, client_id: String, allow_p5: bool },
     Report { gen: u64, site: String, lease_id: String, body: String },
     Release { site: String, lease_id: String, client_id: String },
+    /// Пассивный анонимный батч `observe` (жёсткий таймаут 4 с, без `client_id`).
+    Observe { site: String, path: &'static str, body: String },
 }
 
 pub enum TradeJob {
@@ -51,6 +55,8 @@ pub enum TradeJob {
     ResetLimit,
     /// Проверка готовности лимитов `trade2` для старта фонового задания (0 HTTP-запросов).
     HelpProbe { gen: u64, steps_left: usize },
+    /// Лёгкий тест лимитов `trade2` (1 поиск + 1 лот) для определения заголовков без ожидания ручного `Alt+E`.
+    HelpLearn { gen: u64, league: String },
     /// Один прерываемый шаг помощника (`HelpFind -> HelpFetch1 -> HelpFetch2`), хранится в отдельном слоте.
     HelpStep { gen: u64, league: String, slot: String, lease_id: String, query: String, steps_left: usize },
     /// Мгновенно отменить ожидающий шаг помощника.
@@ -87,17 +93,27 @@ pub enum Reply {
     Quotes(Option<crate::uniq::Quotes>, Option<bool>),
     /// Срез рынка карт с сайта. None: сайт молчит или файла у него нет.
     Maps(Option<crate::maps::Store>),
+    /// Новые крауд-поверхности с сайта (`P2UPROF1`, `P2MSURF1`, `P2TSURF1`).
+    Surfaces {
+        profiles: Option<crate::uniq::Profiles>,
+        maps: Option<crate::maps::SurfaceStore>,
+        tablets: Option<crate::tablets::SurfaceStore>,
+    },
     /// Ответ фонового потока копирования предмета по горячей клавише.
     Copied { seq: u32, text: Result<String, String>, book: bool, at: POINT, from_game: bool },
     Update(super::upgrade::News),
     /// Результат локальной проверки лимитов `trade2` для помощника.
     HelperReady { gen: u64, learned: bool, ready: bool, ip_usage: Option<(usize, usize)> },
+    /// Результат лёгкого теста лимитов `trade2` (1 поиск + 1 лот).
+    HelperLearnDone { gen: u64, res: Result<(bool, Option<(usize, usize)>), Option<HelperErr>> },
     /// Ответ сайта на `POST /api/uniques/task`: `Ok(Some(task))`, `Ok(None)` + `retry_after` (204), либо `Err`.
     HelperTask { gen: u64, res: Result<Option<TaskSpec>, String>, retry_after: u64 },
     /// Завершение одного шага `trade2` помощника (`Ok(StepReport)`, `Err(None)` = прерван игроком, `Err(Some(HelperErr))`).
     HelperStepDone { gen: u64, res: Result<StepReport, Option<HelperErr>> },
     /// Ответ сайта на `POST /api/uniques/report`.
     HelperReport { gen: u64, lease_id: String, res: Result<ReportReply, String> },
+    /// Ответ сайта на пассивный `POST /api/*/observe`.
+    ObserveDone { status: Option<u16>, retry_after: Option<u64> },
 }
 
 pub struct Net {
@@ -482,6 +498,37 @@ pub fn start(hwnd: HWND, pack: &'static Pack) -> Net {
                         .map(|r| crate::maps::Store::load(&String::from_utf8_lossy(&r.body)));
                     post(target, Reply::Maps(s));
                 }
+                PriceJob::Surfaces { site, league } => {
+                    #[cfg(feature = "demo")]
+                    {
+                        let _ = (&site, &league);
+                        post(target, Reply::Surfaces { profiles: None, maps: None, tablets: None });
+                    }
+                    #[cfg(not(feature = "demo"))]
+                    {
+                        let base = site.trim_end_matches('/');
+                        let q = if league.is_empty() { String::new() } else { format!("?league={}", crate::trade::encode(&league)) };
+                        let profiles = http
+                            .get(&format!("{base}/api/uniques/profiles{q}"), 15)
+                            .ok()
+                            .filter(|r| r.status == 200)
+                            .map(|r| crate::uniq::Profiles::load(&String::from_utf8_lossy(&r.body)))
+                            .filter(|p| !p.league.is_empty());
+                        let maps = http
+                            .get(&format!("{base}/api/maps/surface{q}"), 15)
+                            .ok()
+                            .filter(|r| r.status == 200)
+                            .map(|r| crate::maps::SurfaceStore::load(&String::from_utf8_lossy(&r.body)))
+                            .filter(|m| !m.league.is_empty());
+                        let tablets = http
+                            .get(&format!("{base}/api/tablets/surface{q}"), 15)
+                            .ok()
+                            .filter(|r| r.status == 200)
+                            .map(|r| crate::tablets::SurfaceStore::load(&String::from_utf8_lossy(&r.body)))
+                            .filter(|t| !t.league.is_empty());
+                        post(target, Reply::Surfaces { profiles, maps, tablets });
+                    }
+                }
             }
         }
     });
@@ -498,10 +545,10 @@ fn start_helper_sync(hwnd: HWND) -> mpsc::Sender<HelperJob> {
         let http = WinHttp::new();
         while let Ok(job) = rx.recv() {
             match job {
-                HelperJob::Task { gen, site, league, client_id } => {
+                HelperJob::Task { gen, site, league, client_id, allow_p5 } => {
                     #[cfg(feature = "demo")]
                     {
-                        let _ = (&site, &league, &client_id);
+                        let _ = (&site, &league, &client_id, allow_p5);
                         post(target, Reply::HelperTask { gen, res: Ok(None), retry_after: 1800 });
                     }
                     #[cfg(not(feature = "demo"))]
@@ -512,6 +559,7 @@ fn start_helper_sync(hwnd: HWND) -> mpsc::Sender<HelperJob> {
                             "client_ver": crate::update::VERSION,
                             "client_id": client_id,
                             "proto": crate::helper::PROTO,
+                            "allow_p5": allow_p5,
                         })
                         .to_string();
                         let (res, retry_after) = match http.post_json(&format!("{base}/api/uniques/task"), &body, 15) {
@@ -557,6 +605,25 @@ fn start_helper_sync(hwnd: HWND) -> mpsc::Sender<HelperJob> {
                     #[cfg(feature = "demo")]
                     let _ = (&site, &lease_id, &client_id);
                 }
+                HelperJob::Observe { site, path, body } => {
+                    #[cfg(feature = "demo")]
+                    {
+                        let _ = (&site, path, &body);
+                        post(target, Reply::ObserveDone { status: Some(200), retry_after: None });
+                    }
+                    #[cfg(not(feature = "demo"))]
+                    {
+                        let base = site.trim_end_matches('/');
+                        let (status, retry_after) = match http.post_json(&format!("{base}{path}"), &body, crate::crowd::HTTP_TIMEOUT_SECS) {
+                            Ok(r) => {
+                                let ra = r.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok());
+                                (Some(r.status as u16), ra)
+                            }
+                            Err(_) => (None, None),
+                        };
+                        post(target, Reply::ObserveDone { status, retry_after });
+                    }
+                }
             }
         }
     });
@@ -586,13 +653,19 @@ impl Http for HelperHttp {
     }
 }
 
-struct PendingHelp {
-    gen: u64,
-    league: String,
-    slot: String,
-    lease_id: String,
-    query: String,
-    steps_left: usize,
+enum PendingHelp {
+    Step {
+        gen: u64,
+        league: String,
+        slot: String,
+        lease_id: String,
+        query: String,
+        steps_left: usize,
+    },
+    Learn {
+        gen: u64,
+        league: String,
+    },
 }
 
 /// Поток trade2. Поиск игрока всегда впереди, цены из списка ищутся в промежутках, помощник — в отдельном низкоприоритетном слоте.
@@ -661,9 +734,16 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                 TradeJob::HelpProbe { gen, steps_left } => {
                     probes.push((gen, steps_left));
                 }
+                TradeJob::HelpLearn { gen, league } => {
+                    if work.is_none() && names.is_empty() {
+                        *help = Some(PendingHelp::Learn { gen, league });
+                    } else {
+                        post(target, Reply::HelperLearnDone { gen, res: Err(None) });
+                    }
+                }
                 TradeJob::HelpStep { gen, league, slot, lease_id, query, steps_left } => {
                     if work.is_none() && names.is_empty() {
-                        *help = Some(PendingHelp { gen, league, slot, lease_id, query, steps_left });
+                        *help = Some(PendingHelp::Step { gen, league, slot, lease_id, query, steps_left });
                     } else {
                         post(target, Reply::HelperStepDone { gen, res: Err(None) });
                     }
@@ -767,74 +847,123 @@ pub fn start_trade(hwnd: HWND) -> mpsc::Sender<TradeJob> {
                     post(target, Reply::Named(land.clone(), name, r));
                 }
                 _ if help.is_some() => {
-                    let h = help.take().unwrap();
-                    if desk.held() {
-                        post(target, Reply::HelperStepDone { gen: h.gen, res: Err(Some(HelperErr::NotReady)) });
-                        continue;
-                    }
-                    // Фаза 1: HelpFind (<= 5 с, без ретраев)
-                    let found = match desk.client.helper_find(&helper_http, &h.league, &h.query, h.steps_left) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            post(target, Reply::HelperStepDone { gen: h.gen, res: Err(Some(e)) });
-                            continue;
-                        }
-                    };
-                    // Проверяем входящие после HelpFind: при любом действии игрока или CancelHelp мгновенно прерываем до /fetch
-                    let mut canceled = false;
-                    for j in rx.try_iter() {
-                        if matches!(j, TradeJob::CancelHelp | TradeJob::ResetLimit) {
-                            canceled = true;
-                        }
-                        take(j, &mut desk, &mut land, &mut names, &mut queued_work, &mut help, &mut probes);
-                        if queued_work.is_some() || !names.is_empty() {
-                            canceled = true;
-                        }
-                    }
-                    if canceled {
-                        post(target, Reply::HelperStepDone { gen: h.gen, res: Err(None) });
-                        continue;
-                    }
-                    let total = found.total.max(found.result.len() as u64);
-                    let ids: Vec<String> = found.result.into_iter().take(20).collect();
-                    let mut raw_items = Vec::new();
-                    if !ids.is_empty() {
-                        let need_fetches = if ids.len() > 10 { 2 } else { 1 };
-                        let chunk1 = &ids[..ids.len().min(10)];
-                        match desk.client.helper_fetch(&helper_http, chunk1, &found.id, false, need_fetches) {
-                            Ok(v) => raw_items.extend(v),
-                            Err(e) => {
-                                post(target, Reply::HelperStepDone { gen: h.gen, res: Err(Some(e)) });
+                    let item = help.take().unwrap();
+                    match item {
+                        PendingHelp::Learn { gen, league } => {
+                            if desk.held() {
+                                post(target, Reply::HelperLearnDone { gen, res: Err(Some(HelperErr::NotReady)) });
                                 continue;
                             }
-                        }
-                        if ids.len() > 10 {
-                            let mut stop2 = false;
+                            if desk.client.helper_learned() {
+                                let ip_usage = desk.client.helper_long_usage(Instant::now());
+                                post(target, Reply::HelperLearnDone { gen, res: Ok((true, ip_usage)) });
+                                continue;
+                            }
+                            let q = crate::helper::build_limit_probe_query();
+                            let found = match desk.client.helper_learn_search(&helper_http, &league, &q) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    post(target, Reply::HelperLearnDone { gen, res: Err(Some(e)) });
+                                    continue;
+                                }
+                            };
+                            let mut canceled = false;
                             for j in rx.try_iter() {
                                 if matches!(j, TradeJob::CancelHelp | TradeJob::ResetLimit) {
-                                    stop2 = true;
+                                    canceled = true;
                                 }
                                 take(j, &mut desk, &mut land, &mut names, &mut queued_work, &mut help, &mut probes);
                                 if queued_work.is_some() || !names.is_empty() {
-                                    stop2 = true;
+                                    canceled = true;
                                 }
                             }
-                            if stop2 {
-                                post(target, Reply::HelperStepDone { gen: h.gen, res: Err(None) });
+                            if canceled {
+                                post(target, Reply::HelperLearnDone { gen, res: Err(None) });
                                 continue;
                             }
-                            match desk.client.helper_fetch(&helper_http, &ids[10..], &found.id, true, 1) {
-                                Ok(v) => raw_items.extend(v),
-                                Err(e) => {
-                                    post(target, Reply::HelperStepDone { gen: h.gen, res: Err(Some(e)) });
+                            if desk.client.helper_fetch_learned() {
+                                // Заголовки fetch уже известны, лишний запрос не нужен.
+                            } else if let Some(first_id) = found.result.first() {
+                                if let Err(e) = desk.client.helper_learn_fetch(&helper_http, first_id, &found.id) {
+                                    post(target, Reply::HelperLearnDone { gen, res: Err(Some(e)) });
                                     continue;
                                 }
                             }
+                            let learned = desk.client.helper_learned();
+                            let ip_usage = desk.client.helper_long_usage(Instant::now());
+                            log(&format!("помощник: тест лимитов -> learned={learned}, ip={ip_usage:?}"));
+                            post(target, Reply::HelperLearnDone { gen, res: Ok((learned, ip_usage)) });
+                        }
+                        PendingHelp::Step { gen, league, slot, lease_id, query, steps_left } => {
+                            if desk.held() {
+                                post(target, Reply::HelperStepDone { gen, res: Err(Some(HelperErr::NotReady)) });
+                                continue;
+                            }
+                            // Фаза 1: HelpFind (<= 5 с, без ретраев)
+                            let found = match desk.client.helper_find(&helper_http, &league, &query, steps_left) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    post(target, Reply::HelperStepDone { gen, res: Err(Some(e)) });
+                                    continue;
+                                }
+                            };
+                            // Проверяем входящие после HelpFind: при любом действии игрока или CancelHelp мгновенно прерываем до /fetch
+                            let mut canceled = false;
+                            for j in rx.try_iter() {
+                                if matches!(j, TradeJob::CancelHelp | TradeJob::ResetLimit) {
+                                    canceled = true;
+                                }
+                                take(j, &mut desk, &mut land, &mut names, &mut queued_work, &mut help, &mut probes);
+                                if queued_work.is_some() || !names.is_empty() {
+                                    canceled = true;
+                                }
+                            }
+                            if canceled {
+                                post(target, Reply::HelperStepDone { gen, res: Err(None) });
+                                continue;
+                            }
+                            let total = found.total.max(found.result.len() as u64);
+                            let ids: Vec<String> = found.result.into_iter().take(20).collect();
+                            let mut raw_items = Vec::new();
+                            if !ids.is_empty() {
+                                let need_fetches = if ids.len() > 10 { 2 } else { 1 };
+                                let chunk1 = &ids[..ids.len().min(10)];
+                                match desk.client.helper_fetch(&helper_http, chunk1, &found.id, false, need_fetches) {
+                                    Ok(v) => raw_items.extend(v),
+                                    Err(e) => {
+                                        post(target, Reply::HelperStepDone { gen, res: Err(Some(e)) });
+                                        continue;
+                                    }
+                                }
+                                if ids.len() > 10 {
+                                    let mut stop2 = false;
+                                    for j in rx.try_iter() {
+                                        if matches!(j, TradeJob::CancelHelp | TradeJob::ResetLimit) {
+                                            stop2 = true;
+                                        }
+                                        take(j, &mut desk, &mut land, &mut names, &mut queued_work, &mut help, &mut probes);
+                                        if queued_work.is_some() || !names.is_empty() {
+                                            stop2 = true;
+                                        }
+                                    }
+                                    if stop2 {
+                                        post(target, Reply::HelperStepDone { gen, res: Err(None) });
+                                        continue;
+                                    }
+                                    match desk.client.helper_fetch(&helper_http, &ids[10..], &found.id, true, 1) {
+                                        Ok(v) => raw_items.extend(v),
+                                        Err(e) => {
+                                            post(target, Reply::HelperStepDone { gen, res: Err(Some(e)) });
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            let fetched = raw_items.len().min(20);
+                            let lots = crate::helper::extract_lots(&raw_items, &lease_id);
+                            post(target, Reply::HelperStepDone { gen, res: Ok(StepReport { slot, total, fetched, lots }) });
                         }
                     }
-                    let fetched = raw_items.len().min(20);
-                    let lots = crate::helper::extract_lots(&raw_items, &h.lease_id);
-                    post(target, Reply::HelperStepDone { gen: h.gen, res: Ok(StepReport { slot: h.slot, total, fetched, lots }) });
                 }
                 _ => {}
             }

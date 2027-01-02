@@ -32,6 +32,7 @@ const WM_MOUSELEAVE_: u32 = 0x02A3;
 const MARGIN: f32 = 12.0;
 const CARD_W: f32 = 264.0;
 const DISPLAY_W: f32 = 312.0;
+const HELPER_W: f32 = 412.0;
 const EDGE_GAP: i32 = 6;
 const BOUNCE_MS: u64 = 250;
 
@@ -58,6 +59,7 @@ pub enum MenuView {
     Main,
     Leagues,
     Display,
+    Helper,
     Settings,
     Keys,
 }
@@ -153,6 +155,7 @@ pub enum MenuAct {
     SetDisplay { cfg: DisplayCfg, save: bool },
     ResetLimit,
     ToggleHelper,
+    ClearHelperHistory,
     OpenSettings,
     Reload,
     ToggleAutostart,
@@ -197,7 +200,10 @@ enum ItemId {
     DefaultKeys,
     SaveKeys,
     ResetLimit,
+    OpenHelper,
     ToggleHelper,
+    HelperItem(usize),
+    ClearHelperHistory,
     OpenPreferences,
     OpenSettings,
     Reload,
@@ -212,6 +218,34 @@ enum ItemId {
     SliderTrack(SliderKind),
     SliderReset(SliderKind),
     ResetDisplay,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HelperEntrySnap {
+    pub ts: u64,
+    pub title: String,
+    pub en_name: String,
+    pub is_gem: bool,
+    pub league: String,
+    pub status: String,
+    pub note: String,
+    pub steps: Vec<crate::helper::HelperStepInfo>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HelperSnap {
+    pub enabled: bool,
+    pub status: String,
+    pub mode_label: String,
+    pub slow_mode: bool,
+    pub learned: bool,
+    pub today: u32,
+    pub hits_6h: usize,
+    pub cap_6h: usize,
+    pub ip_usage: Option<(usize, usize)>,
+    pub backoff_mins: u64,
+    pub now_unix: u64,
+    pub entries: Vec<HelperEntrySnap>,
 }
 
 #[derive(Clone, Debug)]
@@ -234,6 +268,7 @@ pub struct MenuSnap {
     pub wraemap: bool,
     pub helper_on: bool,
     pub helper_status: String,
+    pub helper: HelperSnap,
     pub display: DisplayCfg,
     /// Размеры экрана/игры и системный DPI монитора для подсказки: `(w, h, monitor_dpi)`.
     pub screen_info: (i32, i32, u32),
@@ -262,6 +297,7 @@ impl Default for MenuSnap {
             wraemap: cfg!(feature = "wraemap"),
             helper_on: false,
             helper_status: String::new(),
+            helper: HelperSnap::default(),
             display: DisplayCfg::default(),
             screen_info: (1920, 1080, 96),
             overlay_visible: false,
@@ -302,6 +338,7 @@ struct MenuInner {
     max_scroll: f32,
     list_top: f32,
     list_h: f32,
+    helper_pin: Option<usize>,
     hits: Vec<Hit>,
     card_h: f32,
     anchor: (i32, i32),
@@ -350,6 +387,7 @@ impl MenuInner {
             max_scroll: 0.0,
             list_top: 0.0,
             list_h: 0.0,
+            helper_pin: None,
             hits: vec![],
             card_h: 240.0,
             anchor: (0, 0),
@@ -477,7 +515,7 @@ impl MenuInner {
     }
 
     fn scroll_into_view(&mut self, id: ItemId) {
-        if self.view != MenuView::Leagues || self.max_scroll <= 0.0 {
+        if !matches!(self.view, MenuView::Leagues | MenuView::Helper) || self.max_scroll <= 0.0 {
             return;
         }
         let Some(h) = self.hits.iter().find(|h| h.id == id && h.scrollable) else { return };
@@ -575,7 +613,15 @@ impl MenuInner {
         self.hits.clear();
         self.slider_tracks.clear();
         let x0 = MARGIN;
-        let w = if self.preferences() { key_editor::WIDTH } else if self.view == MenuView::Display { DISPLAY_W } else { CARD_W };
+        let w = if self.preferences() {
+            key_editor::WIDTH
+        } else if self.view == MenuView::Display {
+            DISPLAY_W
+        } else if self.view == MenuView::Helper {
+            HELPER_W
+        } else {
+            CARD_W
+        };
         let k = self.scale();
         let card_h = match self.view {
             MenuView::Settings | MenuView::Keys => key_editor::HEIGHT,
@@ -625,6 +671,26 @@ impl MenuInner {
                 h += 28.0 + 8.0; // Сбросить все размеры + нижний отступ
                 h
             }
+            MenuView::Helper => {
+                let header = 38.0;
+                let summary = 50.0 + 6.0;
+                let sec_bar = 22.0;
+                let detail = 114.0 + 10.0;
+                let fixed = header + summary + sec_bar + detail + 8.0;
+                let max_card = ((self.work.3 - 2 * EDGE_GAP) as f32 / k).max(260.0);
+                let avail_list = (max_card - fixed).clamp(68.0, 238.0);
+                let count = self.snap.helper.entries.len();
+                let list_full = if count == 0 { 44.0 } else { count as f32 * 34.0 };
+                let list_h = if count == 0 { 44.0 } else { list_full.min(avail_list).max(68.0) };
+                self.list_top = MARGIN + header + summary + sec_bar;
+                self.list_h = list_h;
+                self.max_scroll = (list_full - list_h).max(0.0);
+                self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+                if self.helper_pin.is_some_and(|p| p >= count) {
+                    self.helper_pin = None;
+                }
+                fixed + list_h
+            }
         };
         self.card_h = card_h;
 
@@ -653,6 +719,7 @@ impl MenuInner {
             MenuView::Main => self.draw_main(&mut c, x0, MARGIN, w),
             MenuView::Leagues => self.draw_leagues(&mut c, x0, MARGIN, w),
             MenuView::Display => self.draw_display(&mut c, x0, MARGIN, w),
+            MenuView::Helper => self.draw_helper(&mut c, x0, MARGIN, w),
         }
         self.ensure_valid_focus();
         (c, win_pos, (win_w, win_h))
@@ -809,19 +876,29 @@ impl MenuInner {
 
         let help_on = self.snap.helper_on;
         let help_st = self.snap.helper_status.clone();
-        y = self.draw_row(c, x0, y, w, 29.0, ItemId::ToggleHelper, true, |c, r, hot| {
-            let dot_col = if help_on { ch_accent } else if hot { TEXT } else { DIM };
-            c.dot(r.x + 15.0, r.y + r.h / 2.0, 3.2, dot_col);
-            c.text("Помогать базе", F_ROW, Rect::new(r.x + 28.0, r.y, 108.0, r.h), Align::Left, false, TEXT);
-            if !help_st.is_empty() {
-                c.text(&help_st, F_SMALL, Rect::new(r.x + 126.0, r.y, r.w - 170.0, r.h), Align::Right, false, if help_on { DIM } else { FAINT });
-            }
-            let tr = Rect::new(r.x + r.w - 38.0, r.y + (r.h - 15.0) / 2.0, 28.0, 15.0);
-            c.fill(tr, 7.5, if help_on { Color(GOOD.0, 0.28) } else { CARD });
-            c.stroke(tr, 7.5, 1.0, if help_on { Color(GOOD.0, 0.72) } else { LINE });
-            let kx = if help_on { tr.x + tr.w - 7.5 } else { tr.x + 7.5 };
-            c.dot(kx, tr.y + 7.5, 4.5, if help_on { GOOD } else { FAINT });
-        });
+        let help_r = Rect::new(x0 + 6.0, y, w - 12.0, 29.0);
+        let tog_r = Rect::new(help_r.x + help_r.w - 38.0, help_r.y + 2.0, 34.0, help_r.h - 4.0);
+        let open_r = Rect::new(help_r.x, help_r.y, help_r.w - 40.0, help_r.h);
+        let open_hot = active == Some(ItemId::OpenHelper);
+        let tog_hot = active == Some(ItemId::ToggleHelper);
+        if open_hot || tog_hot {
+            c.fill(help_r, 6.0, CARD_HOT);
+        }
+        let dot_col = if help_on { ch_accent } else if open_hot { TEXT } else { DIM };
+        c.dot(open_r.x + 15.0, open_r.y + open_r.h / 2.0, 3.2, dot_col);
+        c.text("Помогать базе", F_ROW, Rect::new(open_r.x + 28.0, open_r.y, 102.0, open_r.h), Align::Left, false, TEXT);
+        if !help_st.is_empty() {
+            c.text(&help_st, F_SMALL, Rect::new(open_r.x + 122.0, open_r.y, open_r.w - 140.0, open_r.h), Align::Right, false, if help_on { DIM } else { FAINT });
+        }
+        draw_chevron(c, open_r.x + open_r.w - 9.0, open_r.y + open_r.h / 2.0, false, if open_hot { TEXT } else { FAINT });
+        let tr = Rect::new(help_r.x + help_r.w - 34.0, help_r.y + (help_r.h - 15.0) / 2.0, 28.0, 15.0);
+        c.fill(tr, 7.5, if help_on { Color(GOOD.0, 0.28) } else { CARD });
+        c.stroke(tr, 7.5, 1.0, if help_on { Color(GOOD.0, 0.78) } else if tog_hot { FAINT } else { LINE });
+        let kx = if help_on { tr.x + tr.w - 7.5 } else { tr.x + 7.5 };
+        c.dot(kx, tr.y + 7.5, 4.5, if help_on { GOOD } else { FAINT });
+        self.hits.push(Hit { rect: open_r, id: ItemId::OpenHelper, enabled: true, scrollable: false, content_y: 0.0 });
+        self.hits.push(Hit { rect: tog_r, id: ItemId::ToggleHelper, enabled: true, scrollable: false, content_y: 0.0 });
+        y += 29.0;
 
         if self.show_limit_row() {
             let wait = self.snap.wait_secs;
@@ -927,6 +1004,225 @@ impl MenuInner {
             let th = (list_h * list_h / full_h).max(20.0);
             let ty = list_y + (self.scroll / self.max_scroll) * (list_h - th);
             c.fill(Rect::new(x0 + w - 5.0, ty, 3.0, th), 1.5, Color(FAINT.0, 0.7));
+        }
+    }
+
+    fn draw_helper(&mut self, c: &mut Canvas, x0: f32, top: f32, w: f32) {
+        let active = self.active_id();
+        let ch_accent = if self.snap.channel == Channel::Beta { RUNE } else { GOLD };
+        let hy = top + 6.0;
+        let br = Rect::new(x0 + 8.0, hy + 2.0, 74.0, 24.0);
+        let back_hot = active == Some(ItemId::Back);
+        if back_hot {
+            c.fill(br, 5.0, CARD_HOT);
+        }
+        draw_back_chevron(c, br.x + 11.0, br.y + 12.0, if back_hot { TEXT } else { DIM });
+        c.text("Назад", F_ROW, Rect::new(br.x + 18.0, br.y, 52.0, br.h), Align::Left, false, if back_hot { TEXT } else { DIM });
+        self.hits.push(Hit { rect: br, id: ItemId::Back, enabled: true, scrollable: false, content_y: 0.0 });
+
+        let help_on = self.snap.helper_on;
+        c.text("Помощник базы", F_TITLE, Rect::new(x0 + 86.0, hy + 2.0, w - 144.0, 24.0), Align::Center, false, TEXT);
+        let tog_r = Rect::new(x0 + w - 48.0, hy + 4.0, 38.0, 20.0);
+        let tog_hot = active == Some(ItemId::ToggleHelper);
+        let tr = Rect::new(x0 + w - 40.0, hy + 6.5, 28.0, 15.0);
+        c.fill(tr, 7.5, if help_on { Color(GOOD.0, 0.28) } else { CARD });
+        c.stroke(tr, 7.5, 1.0, if help_on { Color(GOOD.0, 0.78) } else if tog_hot { FAINT } else { LINE });
+        let kx = if help_on { tr.x + tr.w - 7.5 } else { tr.x + 7.5 };
+        c.dot(kx, tr.y + 7.5, 4.5, if help_on { GOOD } else { FAINT });
+        self.hits.push(Hit { rect: tog_r, id: ItemId::ToggleHelper, enabled: true, scrollable: false, content_y: 0.0 });
+        sep(c, x0, top + 34.0, w);
+
+        let mut y = top + 38.0;
+        let hs = self.snap.helper.clone();
+
+        // ---------------------------------------------------------- карточка сводки
+        let sr = Rect::new(x0 + 10.0, y, w - 20.0, 50.0);
+        c.fill(sr, 6.0, CARD);
+        c.stroke(sr, 6.0, 1.0, LINE);
+        let st_col = if !hs.enabled {
+            FAINT
+        } else if hs.backoff_mins > 0 {
+            BAD
+        } else if hs.slow_mode {
+            GOLD
+        } else {
+            GOOD
+        };
+        c.dot(sr.x + 12.0, sr.y + 15.0, 3.5, st_col);
+        c.text(&hs.status, F_BADGE, Rect::new(sr.x + 21.0, sr.y + 6.0, 160.0, 18.0), Align::Left, false, if hs.enabled { TEXT } else { DIM });
+        c.text(&hs.mode_label, F_SMALL, Rect::new(sr.x + 150.0, sr.y + 6.0, sr.w - 160.0, 18.0), Align::Right, false, if hs.slow_mode { GOLD } else { DIM });
+        let ip_txt = match hs.ip_usage {
+            Some((u, m)) => format!("IP {u}/{m}"),
+            None if hs.learned => "IP ок".into(),
+            None => "IP не узнан".into(),
+        };
+        let line2 = format!("Сегодня: {}   ·   За 6 ч: {} / {}   ·   {}", hs.today, hs.hits_6h, hs.cap_6h, ip_txt);
+        c.text(&line2, F_SMALL, Rect::new(sr.x + 10.0, sr.y + 27.0, sr.w - 20.0, 16.0), Align::Center, false, DIM);
+        y += 56.0;
+
+        // ---------------------------------------------------------- заголовок списка + Очистить
+        let count = hs.entries.len();
+        c.text(&format!("Проверенные предметы ({count})"), F_SMALL, Rect::new(x0 + 12.0, y, w - 102.0, 20.0), Align::Left, false, DIM);
+        if count > 0 {
+            let cr = Rect::new(x0 + w - 78.0, y + 1.0, 68.0, 18.0);
+            let chot = active == Some(ItemId::ClearHelperHistory);
+            if chot {
+                c.fill(cr, 4.0, CARD_HOT);
+            }
+            c.text("Очистить", F_SMALL, cr, Align::Center, false, if chot { BAD } else { FAINT });
+            self.hits.push(Hit { rect: cr, id: ItemId::ClearHelperHistory, enabled: true, scrollable: false, content_y: 0.0 });
+        }
+
+        // ---------------------------------------------------------- прокручиваемый список
+        let list_y = self.list_top;
+        let list_h = self.list_h;
+        c.clip(Rect::new(x0, list_y, w, list_h));
+        if count == 0 {
+            c.text(
+                "Пока нет проверенных предметов.\nКак только задача завершится, здесь появятся цены и шаги.",
+                F_SMALL,
+                Rect::new(x0 + 18.0, list_y + 6.0, w - 36.0, list_h - 12.0),
+                Align::Center,
+                true,
+                FAINT,
+            );
+        } else {
+            let row_h = 34.0;
+            let mut cy = 0.0f32;
+            for (idx, e) in hs.entries.iter().enumerate() {
+                let ry = list_y + cy - self.scroll;
+                let r = Rect::new(x0 + 8.0, ry, w - 16.0, row_h - 2.0);
+                let visible = ry + row_h > list_y && ry < list_y + list_h;
+                let id = ItemId::HelperItem(idx);
+                let is_pin = self.helper_pin == Some(idx);
+                let hot = active == Some(id);
+                if visible {
+                    if hot || is_pin {
+                        c.fill(r, 6.0, if hot { CARD_HOT } else { Color(ch_accent.0, 0.12) });
+                    }
+                    if is_pin {
+                        c.stroke(r, 6.0, 1.0, Color(ch_accent.0, 0.45));
+                    }
+                    let dc = match e.status.as_str() {
+                        "ok" => GOOD,
+                        "rejected" => GOLD,
+                        _ => BAD,
+                    };
+                    c.dot(r.x + 11.0, r.y + r.h / 2.0, 3.0, dc);
+                    let primary = e
+                        .steps
+                        .iter()
+                        .find(|s| s.slot == "low" && !s.p25_price.is_empty())
+                        .or_else(|| e.steps.iter().find(|s| !s.p25_price.is_empty()))
+                        .map(|s| format!("≈ {}", s.p25_price))
+                        .unwrap_or_else(|| match e.status.as_str() {
+                            "backoff" => "пауза".into(),
+                            "rejected" => "откл.".into(),
+                            "error" => "ошибка".into(),
+                            _ => "—".into(),
+                        });
+                    let age_s = crate::helper::format_rel_age(e.ts, hs.now_unix);
+                    let age_w = 42.0;
+                    let price_w = 88.0;
+                    let title_w = (r.w - 24.0 - age_w - price_w).max(80.0);
+                    let lbl = if e.is_gem { format!("{} · гем", e.title) } else { e.title.clone() };
+                    c.text(&lbl, if hot || is_pin { Font { size: 12.0, bold: true } } else { F_ROW }, Rect::new(r.x + 22.0, r.y, title_w, r.h), Align::Left, false, if hot || is_pin { TEXT } else { DIM });
+                    c.text(&primary, F_SMALL, Rect::new(r.x + r.w - age_w - price_w - 6.0, r.y, price_w, r.h), Align::Right, false, if e.status == "ok" { TEXT } else { dc });
+                    c.text(&age_s, F_SMALL, Rect::new(r.x + r.w - age_w - 4.0, r.y, age_w, r.h), Align::Right, false, FAINT);
+                }
+                let clipped = Rect::new(r.x, r.y.max(list_y), r.w, (r.y + r.h).min(list_y + list_h) - r.y.max(list_y));
+                if clipped.h > 0.0 {
+                    self.hits.push(Hit { rect: clipped, id, enabled: true, scrollable: true, content_y: cy });
+                }
+                cy += row_h;
+            }
+        }
+        c.unclip();
+
+        if self.max_scroll > 0.0 {
+            let full_h = list_h + self.max_scroll;
+            let th = (list_h * list_h / full_h).max(20.0);
+            let ty = list_y + (self.scroll / self.max_scroll) * (list_h - th);
+            c.fill(Rect::new(x0 + w - 5.0, ty, 3.0, th), 1.5, Color(FAINT.0, 0.7));
+        }
+
+        // ---------------------------------------------------------- нижняя карточка деталей (hover / pin)
+        let dr = Rect::new(x0 + 10.0, list_y + list_h + 8.0, w - 20.0, 114.0);
+        c.fill(dr, 7.0, CARD);
+        c.stroke(dr, 7.0, 1.0, LINE);
+        let inspect_idx = match self.hover {
+            Some(ItemId::HelperItem(i)) => Some(i),
+            _ => match self.focus {
+                Some(ItemId::HelperItem(i)) => Some(i),
+                _ => self.helper_pin,
+            },
+        };
+        if let Some(e) = inspect_idx.and_then(|i| hs.entries.get(i)) {
+            let (badge, bcol) = match e.status.as_str() {
+                "ok" => ("принято", GOOD),
+                "rejected" => ("отклонено", GOLD),
+                "backoff" => ("пауза", BAD),
+                _ => ("ошибка", BAD),
+            };
+            let head = if !e.en_name.is_empty() && e.en_name != e.title {
+                format!("{} · {}", e.title, e.en_name)
+            } else {
+                e.title.clone()
+            };
+            c.text(&head, F_BADGE, Rect::new(dr.x + 10.0, dr.y + 7.0, dr.w - 122.0, 18.0), Align::Left, false, TEXT);
+            let age_s = crate::helper::format_rel_age(e.ts, hs.now_unix);
+            c.text(&format!("{badge} · {age_s}"), F_SMALL, Rect::new(dr.x + dr.w - 118.0, dr.y + 7.0, 108.0, 18.0), Align::Right, false, bcol);
+            c.line((dr.x + 10.0, dr.y + 28.0), (dr.x + dr.w - 10.0, dr.y + 28.0), 1.0, Color(LINE.0, 0.7));
+
+            let mut dy = dr.y + 33.0;
+            for s in e.steps.iter().take(3) {
+                let tag = if s.corrupted {
+                    format!("{} · оскв", s.slot)
+                } else if s.filters > 0 {
+                    format!("{} · ф{}", s.slot, s.filters)
+                } else {
+                    s.slot.clone()
+                };
+                let tr = Rect::new(dr.x + 10.0, dy + 1.0, 62.0, 16.0);
+                c.fill(tr, 4.0, Color(ch_accent.0, 0.14));
+                c.text(&tag, F_SMALL, tr, Align::Center, false, ch_accent);
+                let cnt = format!("лот. {} ({} прод.)", s.total, s.sellers);
+                c.text(&cnt, F_SMALL, Rect::new(dr.x + 78.0, dy, 128.0, 18.0), Align::Left, false, DIM);
+                let prices = if s.min_price.is_empty() {
+                    "нет лотов".into()
+                } else if s.min_price == s.max_price {
+                    format!("≈ {}", s.p25_price)
+                } else {
+                    format!("{} · {} · {}", s.min_price, s.p25_price, s.max_price)
+                };
+                c.text(&prices, F_SMALL, Rect::new(dr.x + 196.0, dy, dr.w - 206.0, 18.0), Align::Right, false, TEXT);
+                dy += 21.0;
+            }
+            if !e.note.is_empty() {
+                c.text(&e.note, F_SMALL, Rect::new(dr.x + 10.0, dr.y + dr.h - 22.0, dr.w - 20.0, 16.0), Align::Left, true, bcol);
+            } else if e.steps.is_empty() {
+                c.text("Шаги ещё не собраны.", F_SMALL, Rect::new(dr.x + 10.0, dy + 4.0, dr.w - 20.0, 18.0), Align::Left, false, FAINT);
+            } else {
+                let foot = if self.helper_pin == inspect_idx {
+                    if e.league.is_empty() {
+                        "Закреплено (кликни ещё раз, чтобы открепить)".to_string()
+                    } else {
+                        format!("{} · закреплено (клик — открепить)", e.league)
+                    }
+                } else if e.league.is_empty() {
+                    "цены: мин · p25 · макс  (клик закрепляет)".to_string()
+                } else {
+                    format!("{} · цены: мин · p25 · макс  (клик закрепляет)", e.league)
+                };
+                c.text(&foot, F_SMALL, Rect::new(dr.x + 10.0, dr.y + dr.h - 20.0, dr.w - 20.0, 14.0), Align::Center, false, FAINT);
+            }
+        } else {
+            let msg = if count == 0 {
+                "Подробности по каждому шагу (low / high / mid),\nчислу лотов и ценам появятся здесь."
+            } else {
+                "Наведи курсор на любой предмет выше,\nчтобы увидеть шаги, лоты, продавцов и цены."
+            };
+            c.text(msg, F_SMALL, Rect::new(dr.x + 16.0, dr.y + 30.0, dr.w - 32.0, 56.0), Align::Center, true, FAINT);
         }
     }
 
@@ -1152,12 +1448,35 @@ impl MenuInner {
                 self.focus = None;
                 MenuCmd::Redraw
             }
+            ItemId::OpenHelper => {
+                self.view = MenuView::Helper;
+                self.scroll = 0.0;
+                self.hover = None;
+                self.focus = None;
+                MenuCmd::Redraw
+            }
+            ItemId::HelperItem(idx) => {
+                self.helper_pin = if self.helper_pin == Some(idx) { None } else { Some(idx) };
+                MenuCmd::Redraw
+            }
+            ItemId::ClearHelperHistory => {
+                self.helper_pin = None;
+                self.snap.helper.entries.clear();
+                self.push_event(MenuEvent::Act(MenuAct::ClearHelperHistory));
+                MenuCmd::Redraw
+            }
             ItemId::Back => {
                 if self.view == MenuView::Keys { self.push_event(MenuEvent::KeysFocus); }
                 let back_to = if self.preferences() {
                     (self.work, self.mon_dpi, self.mon_h) = monitor_at(self.anchor);
                     ItemId::OpenPreferences
-                } else if self.view == MenuView::Display { ItemId::OpenDisplay } else { ItemId::OpenLeagues };
+                } else if self.view == MenuView::Display {
+                    ItemId::OpenDisplay
+                } else if self.view == MenuView::Helper {
+                    ItemId::OpenHelper
+                } else {
+                    ItemId::OpenLeagues
+                };
                 self.view = MenuView::Main;
                 self.scroll = 0.0;
                 self.hover = None;
@@ -1270,6 +1589,7 @@ impl MenuInner {
                 Some(ItemId::OpenLeagues) => self.activate(ItemId::OpenLeagues, shift),
                 Some(ItemId::OpenKeys) => self.activate(ItemId::OpenKeys, shift),
                 Some(ItemId::OpenDisplay) => self.activate(ItemId::OpenDisplay, shift),
+                Some(ItemId::OpenHelper) => self.activate(ItemId::OpenHelper, shift),
                 Some(ItemId::OpenPreferences) => self.activate(ItemId::OpenPreferences, shift),
                 Some(ItemId::SliderTrack(k)) => if self.step_slider(k, 1, shift) { MenuCmd::Redraw } else { MenuCmd::None },
                 Some(ItemId::Channel(Channel::Stable)) => if self.move_focus(1) { MenuCmd::Redraw } else { MenuCmd::None },
@@ -1280,7 +1600,7 @@ impl MenuInner {
                     if self.step_slider(k, -1, shift) { MenuCmd::Redraw } else { MenuCmd::None }
                 }
                 (MenuView::Settings | MenuView::Keys, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
-                (MenuView::Display, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
+                (MenuView::Display | MenuView::Helper, _) if vk == VK_BACK.0 as u32 => self.activate(ItemId::Back, shift),
                 (MenuView::Leagues, _) if !self.started_in_leagues => self.activate(ItemId::Back, shift),
                 (_, Some(ItemId::Channel(Channel::Beta))) if vk == VK_LEFT.0 as u32 => if self.move_focus(-1) { MenuCmd::Redraw } else { MenuCmd::None },
                 _ => MenuCmd::None,
@@ -2036,7 +2356,7 @@ unsafe extern "system" fn menu_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             let up = (wp.0 >> 16) as i16 > 0;
             let redraw = {
                 let Ok(mut i) = cell.try_borrow_mut() else { return LRESULT(0) };
-                if !i.is_open || i.view != MenuView::Leagues || i.max_scroll <= 0.0 {
+                if !i.is_open || !matches!(i.view, MenuView::Leagues | MenuView::Helper) || i.max_scroll <= 0.0 {
                     return LRESULT(0);
                 }
                 let old = i.scroll;

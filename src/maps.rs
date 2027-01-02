@@ -14,8 +14,13 @@ use crate::parse::{Item, Kind, Rarity};
 use std::fmt::Write;
 
 const MAGIC: &str = "P2MAP2";
+pub const MAGIC_SURFACE: &str = "P2MSURF1";
 /// Старше 36 часов якоря не используются.
 pub const EXPIRE: u64 = 36 * 3600;
+/// Пороги для сетки карт T15–T16 (`P2MSURF1`).
+pub const SURFACE_EXPIRE: u64 = 24 * 3600;
+const SURFACE_MAX_CAPS: [f32; 5] = [120.0, 55.0, 90.0, 55.0, 160.0];
+const SURFACE_READ_SLACK: [f32; 5] = [25.0, 15.0, 20.0, 15.0, 25.0];
 const HOUR: u64 = 3600;
 const FEW: u32 = 5;
 
@@ -117,6 +122,8 @@ pub struct MapEstimate {
     pub trust: u8,
     /// Показываем «≤ X» (ориентир чистых T1..T13 по полу чистой T14 Rare).
     pub ceiling: bool,
+    /// True — оценка из сетки рынка `P2MSURF1` (чип «По сетке рынка»).
+    pub from_surface: bool,
     /// Время использованного якоря (Unix сек).
     pub when: u64,
     /// Курс божественной сферы для отображения (`live_divine`, либо фоллбек `snap.divine_ex`).
@@ -310,8 +317,8 @@ pub fn estimate_map(store: &Store, league: &str, it: &Item, live_divine: f32, no
     if it.category != "Map" || it.mirrored || it.sanctified {
         return None;
     }
-    // Любая карта с зачарованием (Delirious) или очернением (Abyssal) всегда идёт в живой поиск.
-    if it.lines.iter().any(|l| matches!(l.kind, Kind::Enchant | Kind::Desecrated)) {
+    // Любая карта с зачарованием (Delirious), очернением (Abyssal) или нераскрытыми модами всегда идёт в живой поиск.
+    if it.unrevealed > 0 || it.lines.iter().any(|l| matches!(l.kind, Kind::Enchant | Kind::Desecrated)) {
         return None;
     }
     let rarity = MapRarity::from_item(it.rarity)?;
@@ -360,6 +367,7 @@ pub fn estimate_map(store: &Store, league: &str, it: &Item, live_divine: f32, no
             high: hi as f32,
             trust: if ceiling { 2 } else { trust },
             ceiling,
+            from_surface: false,
             when: a.when,
             divine: div_display,
         })
@@ -423,4 +431,176 @@ pub fn estimate_map(store: &Store, league: &str, it: &Item, live_divine: f32, no
         return finish(find(14, MapRarity::Rare, true, false)?, true);
     }
     finish(find(tier, MapRarity::Rare, true, it.corrupted)?, false)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceBucket {
+    pub league: String,
+    pub regime: String,
+    pub node_min: [u16; 5],
+    pub when: u64,
+    pub ex: f32,
+    pub low: f32,
+    pub high: f32,
+    pub subnets: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SurfaceStore {
+    pub league: String,
+    pub built_at: u64,
+    pub snap_div: f32,
+    pub buckets: Vec<SurfaceBucket>,
+}
+
+impl SurfaceStore {
+    pub fn load(text: &str) -> SurfaceStore {
+        let mut lines = text.lines();
+        if lines.next() != Some(MAGIC_SURFACE) {
+            return SurfaceStore::default();
+        }
+        let mut st = SurfaceStore::default();
+        for line in lines {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.first() == Some(&"M") && cols.len() >= 4 {
+                st.league = cols[1].to_string();
+                st.built_at = cols[2].parse().unwrap_or(0);
+                st.snap_div = finite(cols[3]).unwrap_or(0.0);
+            } else if cols.first() == Some(&"B") && cols.len() >= 9 {
+                let parts: Vec<&str> = cols[3].split(',').collect();
+                if parts.len() != 5 {
+                    continue;
+                }
+                let mut vec = [0u16; 5];
+                let mut ok = true;
+                for k in 0..5 {
+                    match parts[k].parse::<u16>() {
+                        Ok(v) => vec[k] = v,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let (Some(ex), Some(low), Some(high)) = (finite(cols[5]), finite(cols[6]), finite(cols[7])) else { continue };
+                if !(low > 0.0 && low <= ex && ex <= high) {
+                    continue;
+                }
+                st.buckets.push(SurfaceBucket {
+                    league: cols[1].to_string(),
+                    regime: cols[2].to_string(),
+                    node_min: vec,
+                    when: cols[4].parse().unwrap_or(0),
+                    ex,
+                    low,
+                    high,
+                    subnets: cols[8].parse().unwrap_or(0),
+                });
+            }
+        }
+        st
+    }
+
+    pub fn save(&self) -> String {
+        let mut s = format!("{MAGIC_SURFACE}\nM\t{}\t{}\t{:.3}\n", self.league, self.built_at, self.snap_div);
+        for b in &self.buckets {
+            let vec = b.node_min.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+            s.push_str(&format!(
+                "B\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\n",
+                b.league, b.regime, vec, b.when, b.ex, b.low, b.high, b.subnets
+            ));
+        }
+        s
+    }
+}
+
+/// Мгновенная оценка сочной карты T15–T16 по монотонной сетке рынка `P2MSURF1`.
+pub fn estimate_map_surface(store: &SurfaceStore, league: &str, it: &Item, live_divine: f32, now: u64) -> Option<MapEstimate> {
+    if it.category != "Map" || it.mirrored || it.sanctified || it.unidentified || it.unrevealed > 0 {
+        return None;
+    }
+    if it.lines.iter().any(|l| matches!(l.kind, Kind::Enchant | Kind::Desecrated)) {
+        return None;
+    }
+    if it.rarity != Rarity::Rare {
+        return None;
+    }
+    let tier = tier_of(it)?;
+    let regime = match (tier, it.corrupted) {
+        (15, false) => "t15_clean",
+        (15, true) => "t15_cor",
+        (16, true) => "t16_cor",
+        _ => return None,
+    };
+    if it.map.iter().all(|&v| v == 0.0) || (0..5).any(|k| !it.map[k].is_finite() || it.map[k] < 0.0 || it.map[k] > SURFACE_MAX_CAPS[k]) {
+        return None;
+    }
+    if store.league != league || store.snap_div <= 0.0 {
+        return None;
+    }
+    let snap_div = store.snap_div as f64;
+    let live_div = live_divine as f64;
+    let div_ratio = if live_div > 0.0 { live_div / snap_div } else { 1.0 };
+    let div_drift = (div_ratio - 1.0).abs();
+    if div_ratio <= 0.15 || div_drift > 0.35 {
+        return None;
+    }
+
+    let mut best: Option<((usize, u32), &SurfaceBucket)> = None;
+    for b in &store.buckets {
+        if b.league != league || b.regime != regime || b.subnets < 1 {
+            continue;
+        }
+        if !(b.low > 0.0 && b.low <= b.ex && b.ex <= b.high) {
+            continue;
+        }
+        let age = now.saturating_sub(b.when);
+        if age >= SURFACE_EXPIRE {
+            continue;
+        }
+        let spread = (b.high as f64) / (b.low as f64).max(1e-6);
+        if spread > 2.5 {
+            continue;
+        }
+        if (0..5).any(|k| (b.node_min[k] as f32) > it.map[k]) {
+            continue;
+        }
+        // Проверка близости по ВСЕМ 5 осям (активные <= SURFACE_READ_SLACK, неактивные <= FLOOR_CAPS).
+        let ok = (0..5).all(|k| {
+            if b.node_min[k] > 0 {
+                it.map[k] - (b.node_min[k] as f32) <= SURFACE_READ_SLACK[k]
+            } else {
+                it.map[k] <= DEFAULT_FLOOR_CAPS[k]
+            }
+        });
+        if !ok {
+            continue;
+        }
+        let rank = (b.node_min.iter().filter(|&&v| v > 0).count(), b.node_min.iter().map(|&v| v as u32).sum::<u32>());
+        if best.is_none_or(|(br, _)| rank > br) {
+            best = Some((rank, b));
+        }
+    }
+    let b = best?.1;
+    let use_ramp = live_div > 0.0 && div_ratio > 0.15;
+    let (ex, lo, hi) = if use_ramp {
+        (div_ramp(b.ex as f64, snap_div, live_div), div_ramp(b.low as f64, snap_div, live_div), div_ramp(b.high as f64, snap_div, live_div))
+    } else {
+        (b.ex as f64, b.low as f64, b.high as f64)
+    };
+    let age = now.saturating_sub(b.when);
+    let trust = if b.subnets >= 3 && age < 8 * HOUR && div_drift <= 0.20 && (hi / lo.max(1e-6)) <= 1.8 { 3 } else { 2 };
+    Some(MapEstimate {
+        ex: ex as f32,
+        low: lo as f32,
+        high: hi as f32,
+        trust,
+        ceiling: false,
+        from_surface: true,
+        when: b.when,
+        divine: if live_divine > 0.0 { live_divine } else { store.snap_div },
+    })
 }

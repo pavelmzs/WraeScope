@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod crowd;
 mod eval;
 mod exped;
 mod exped_atlas;
@@ -23,6 +24,7 @@ mod price;
 mod scan;
 mod settings;
 mod stay;
+mod tablets;
 mod tags;
 #[cfg(test)]
 mod tests;

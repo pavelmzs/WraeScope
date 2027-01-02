@@ -867,6 +867,11 @@ impl Client {
         self.search.is_learned() && self.fetch.is_learned() && self.search.has_window_at_least(3600)
     }
 
+    /// Узнали ли уже реальные лимиты `fetch` от `trade2`.
+    pub fn helper_fetch_learned(&self) -> bool {
+        self.fetch.is_learned()
+    }
+
     /// Текущее заполнение `(used, max)` длинного окна (`>= 1 ч`) поиска для адаптивной квоты и статуса трея.
     pub fn helper_long_usage(&self, now: Instant) -> Option<(usize, usize)> {
         self.search.long_window_usage(now)
@@ -885,6 +890,53 @@ impl Client {
     /// Проверка фазы `HelpFetch2` (лоты 11..20): проверяет ТОЛЬКО `fetch`, допуская наш 1 хит из `HelpFetch1`.
     pub fn helper_ready_fetch2(&self, now: Instant) -> bool {
         self.fetch.helper_fetch_ok(1, true, now)
+    }
+
+    /// Одноразовый лёгкий поиск для получения реальных заголовков `X-Rate-Limit-*` поиска `trade2`
+    /// без ожидания ручного `Alt+E`. Без ретраев и sleep.
+    pub fn helper_learn_search(&mut self, http: &dyn Http, league: &str, body: &str) -> Result<SearchBody, HelperErr> {
+        let now = Instant::now();
+        if self.search.is_blocked(now) || !self.search.wait(now).is_zero() {
+            return Err(HelperErr::NotReady);
+        }
+        self.search.hit(now);
+        let (host, prefix) = HOSTS[self.host];
+        let path = format!("{prefix}/search/poe2/{}", encode(league));
+        let r = http.send("POST", host, &path, Some(body)).map_err(|msg| HelperErr::Backoff { status: 0, retry_after: None, msg })?;
+        self.search.learn(&r, Instant::now());
+        if r.status == 429 || r.status == 403 || r.status >= 500 {
+            let ra = r.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.min(21_600));
+            return Err(HelperErr::Backoff { status: r.status, retry_after: ra, msg: format!("trade2 status {}", r.status) });
+        }
+        match serde_json::from_slice::<SearchBody>(&r.body) {
+            Ok(b) if b.error.is_none() && r.status == 200 => Ok(b),
+            Ok(b) => Err(HelperErr::Rejected(trouble(r.status, b.error))),
+            Err(_) => Err(HelperErr::Rejected(trouble(r.status, None))),
+        }
+    }
+
+    /// Одноразовая загрузка 1 лота для получения реальных заголовков `X-Rate-Limit-*` `/fetch`.
+    pub fn helper_learn_fetch(&mut self, http: &dyn Http, id: &str, query: &str) -> Result<(), HelperErr> {
+        if id.is_empty() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self.fetch.is_blocked(now) || !self.fetch.wait(now).is_zero() {
+            return Err(HelperErr::NotReady);
+        }
+        self.fetch.hit(now);
+        let (host, prefix) = HOSTS[self.host];
+        let path = format!("{prefix}/fetch/{id}?query={}", encode(query));
+        let r = http.send("GET", host, &path, None).map_err(|msg| HelperErr::Backoff { status: 0, retry_after: None, msg })?;
+        self.fetch.learn(&r, Instant::now());
+        if r.status == 429 || r.status == 403 || r.status >= 500 {
+            let ra = r.header("retry-after").and_then(|v| v.trim().parse::<u64>().ok()).map(|s| s.min(21_600));
+            return Err(HelperErr::Backoff { status: r.status, retry_after: ra, msg: format!("trade2 fetch status {}", r.status) });
+        }
+        if r.status != 200 {
+            return Err(HelperErr::Rejected(trouble(r.status, None)));
+        }
+        Ok(())
     }
 
     /// Изолированный 1-запросный поиск помощника: строго текущий хост, 0 ретраев, 0 sleep,

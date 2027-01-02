@@ -17,6 +17,9 @@ use serde_json::json;
 
 const MAGIC: &str = "P2UNIQ1";
 const MAGIC_V2: &str = "P2UNIQ2";
+pub const MAGIC_PROFILES: &str = "P2UPROF1";
+/// Профили старше 10 дней не используются (плавный откат на `P2UNIQ2`).
+pub const PROFILE_EXPIRE: u64 = 10 * 86_400;
 /// Старше этого цена уже не годится.
 pub const FRESH: u64 = 7 * 86400;
 /// Старше этого — показываем, но говорим сколько ей дней.
@@ -467,7 +470,131 @@ pub struct UniqueEstimate {
 
 /// Мгновенная примерная оценка уникального предмета (Итерация 6.1).
 /// Возвращает `None` при `varied`, случайных свойствах, отсутствии в кэше, `low == 0` или возрасте > 7 дн.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProfileRow {
+    pub league: String,
+    pub name: String,
+    pub updated_at: u64,
+    pub snap_div: f32,
+    pub q25_ex: f32,
+    pub q50_ex: f32,
+    pub q75_ex: f32,
+    pub q90_ex: f32,
+    pub cor_low_ex: f32,
+    pub sock_low_ex: f32,
+    pub subnets_min: u32,
+    pub weights: Vec<(String, f32)>,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Profiles {
+    pub league: String,
+    pub built_at: u64,
+    pub snap_div: f32,
+    pub rows: Vec<ProfileRow>,
+}
+
+impl Profiles {
+    pub fn load(text: &str) -> Profiles {
+        let mut lines = text.lines();
+        if lines.next() != Some(MAGIC_PROFILES) {
+            return Profiles::default();
+        }
+        let mut out = Profiles::default();
+        let pf = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        for line in lines {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.first() == Some(&"M") && cols.len() >= 4 {
+                out.league = cols[1].to_string();
+                out.built_at = cols[2].parse().unwrap_or(0);
+                out.snap_div = pf(cols[3]);
+            } else if cols.first() == Some(&"U") && cols.len() >= 13 {
+                let mut weights: Vec<(String, f32)> = Vec::new();
+                if !cols[11].is_empty() {
+                    for pair in cols[11].split(',') {
+                        if let Some((sid, w_s)) = pair.split_once('=') {
+                            let w = pf(w_s);
+                            if !sid.is_empty() && w > 0.0 && w <= 1.01 {
+                                weights.push((sid.to_string(), w));
+                            }
+                        }
+                    }
+                    weights.sort_by(|a, b| b.1.total_cmp(&a.1));
+                }
+                out.rows.push(ProfileRow {
+                    league: cols[1].to_string(),
+                    name: cols[2].to_string(),
+                    updated_at: cols[3].parse().unwrap_or(0),
+                    snap_div: out.snap_div,
+                    q25_ex: pf(cols[4]),
+                    q50_ex: pf(cols[5]),
+                    q75_ex: pf(cols[6]),
+                    q90_ex: pf(cols[7]),
+                    cor_low_ex: pf(cols[8]),
+                    sock_low_ex: pf(cols[9]),
+                    subnets_min: cols[10].parse().unwrap_or(0),
+                    weights,
+                    flags: cols[12].parse().unwrap_or(0),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn save(&self) -> String {
+        let mut s = format!("{MAGIC_PROFILES}\nM\t{}\t{}\t{:.3}\n", self.league, self.built_at, self.snap_div);
+        for r in &self.rows {
+            let w_csv = r.weights.iter().map(|(k, w)| format!("{k}={w:.2}")).collect::<Vec<_>>().join(",");
+            s.push_str(&format!(
+                "U\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\n",
+                r.league, r.name, r.updated_at, r.q25_ex, r.q50_ex, r.q75_ex, r.q90_ex, r.cor_low_ex, r.sock_low_ex, r.subnets_min, w_csv, r.flags
+            ));
+        }
+        s
+    }
+
+    pub fn get(&self, league: &str, name: &str, now: u64) -> Option<&ProfileRow> {
+        self.rows
+            .iter()
+            .find(|r| r.league == league && r.name == name && r.updated_at > 0 && now.saturating_sub(r.updated_at) <= PROFILE_EXPIRE)
+    }
+}
+
+/// Интерполяция квантильной кривой строго по оси `u_k` (`0 -> q25 -> q50 -> q75 -> q90`).
+fn interp_profile_uk(u_k: f64, pts: &[(f64, f64)]) -> Option<f64> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let u = u_k.clamp(0.0, 1.0);
+    if u <= pts[0].0 {
+        return Some(pts[0].1);
+    }
+    for w in pts.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if u <= x1 {
+            let t = if x1 > x0 { (u - x0) / (x1 - x0) } else { 0.0 };
+            return Some(y0 + (y1 - y0) * t);
+        }
+    }
+    Some(pts[pts.len() - 1].1)
+}
+
 pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, it: &Item, live_divine: f32, now: u64) -> Option<UniqueEstimate> {
+    estimate_unique_with_profiles(pack, quotes, None, league, plan, it, live_divine, now)
+}
+
+pub fn estimate_unique_with_profiles(
+    pack: &Pack,
+    quotes: &Quotes,
+    profiles: Option<&Profiles>,
+    league: &str,
+    plan: &Plan,
+    it: &Item,
+    live_divine: f32,
+    now: u64,
+) -> Option<UniqueEstimate> {
     if it.rarity != Rarity::Unique || it.unrevealed > 0 {
         return None;
     }
@@ -661,8 +788,67 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         bool,
     );
 
+    let prof = profiles.and_then(|ps| ps.get(league, name, now));
+    let prof_scale = |val_ex: f32| -> f64 {
+        let v = val_ex as f64;
+        if !(v.is_finite() && v > 0.0) {
+            return 0.0;
+        }
+        let pd = prof.map_or(0.0, |p| p.snap_div as f64);
+        if pd > 0.0 && live_div > 0.0 && (live_div / pd) > 0.15 {
+            crate::maps::div_ramp(v, pd, live_div)
+        } else {
+            v
+        }
+    };
+    let clean_base_state = it.detailed
+        && !it.unidentified
+        && !it.double_corrupted
+        && !it.sanctified
+        && !it.mirrored
+        && !it.exceptional
+        && !over_rolled
+        && !high_quality
+        && !high_skill
+        && !vaal_enchant;
+    let prof_cor_ok = clean_base_state && it.corrupted && exp_sock.is_some_and(|u| it.sockets <= u);
+    let prof_sock_ok = clean_base_state && it.corrupted && exp_sock.is_some_and(|u| it.sockets == u + 1);
+    let prof_cor_ex = if prof_cor_ok { prof.map_or(0.0, |p| prof_scale(p.cor_low_ex)) } else { 0.0 };
+    let prof_sock_ex = if prof_sock_ok { prof.map_or(0.0, |p| prof_scale(p.sock_low_ex)) } else { 0.0 };
+
+    // Ветка 1a: подтверждённый пол простого осквернения или ваал `+1` гнезда из `P2UPROF1`
+    if prof_cor_ex > 0.0 && !vaal_only {
+        push_chip(55, "Осквернено", "Corrupted");
+        push_chip(48, "По профилю", "From profile");
+        ex = prof_cor_ex;
+        disp_lo = prof_cor_ex;
+        disp_hi = high.max(prof_cor_ex);
+        prefix = "≈ ";
+        is_range = false;
+        disp_hi_plus = false;
+        trust = 2;
+        est_snap = prof_cor_ex;
+        roll_pct_out = None;
+        roll_max_out = None;
+        spike_out = false;
+    } else if prof_sock_ex > 0.0 && !vaal_only {
+        push_chip(76, "+1 гнездо", "+1 socket");
+        push_chip(48, "По профилю", "From profile");
+        let roll_est = profile.map_or(low, |pr| pr.2);
+        let p_best = roll_est.max(prof_sock_ex);
+        ex = p_best;
+        disp_lo = p_best;
+        disp_hi = high.max(p_best);
+        prefix = "≈ ";
+        is_range = false;
+        disp_hi_plus = false;
+        trust = 2;
+        est_snap = p_best;
+        roll_pct_out = profile.map(|pr| pr.4);
+        roll_max_out = profile.map(|pr| pr.5);
+        spike_out = false;
     // Ветка 1: опасное спец-состояние или рискованное осквернение
-    if danger_spec || (it.corrupted && !vaal_only && (!plain_corrupted || high > low * 1.3 || high >= exp_thresh)) {
+    } else if danger_spec || (it.corrupted && !vaal_only && (!plain_corrupted || high > low * 1.3 || high >= exp_thresh)) {
         if it.corrupted && !it.detailed && !vaal_only && !danger_spec {
             if it.unidentified {
                 push_chip(55, "Осквернено", "Corrupted");
@@ -750,8 +936,31 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
         roll_max_out = None;
         spike_out = false;
     } else {
-        // Ветка 5: роллозависимый уник с профилем роллов
-        let (u_k, has_spike, p_uk, p_uk_snap, roll_pct, roll_max_pct) = profile.unwrap();
+        // Ветка 5: роллозависимый уник с профилем роллов (и приоритетом кривой `P2UPROF1` по оси `u_k`)
+        let (u_k, has_spike, mut p_uk, p_uk_snap, roll_pct, roll_max_pct) = profile.unwrap();
+        let mut used_profile_curve = false;
+        if let Some(pr) = prof {
+            let mut pts: Vec<(f64, f64)> = vec![(0.0, low)];
+            let cap_ceil = |v: f64| if ceiling_cut { v.min(high) } else { v };
+            let mut prev_y = low;
+            for (x_q, raw_y) in [(0.25, pr.q25_ex), (0.50, pr.q50_ex), (0.75, pr.q75_ex), (0.90, pr.q90_ex)] {
+                let sy = prof_scale(raw_y);
+                if sy > 0.0 {
+                    let cy = cap_ceil(sy).max(prev_y);
+                    pts.push((x_q, cy));
+                    prev_y = cy;
+                }
+            }
+            if pts.len() >= 2 {
+                if let Some(v) = interp_profile_uk(u_k, &pts) {
+                    p_uk = v;
+                    used_profile_curve = true;
+                }
+            }
+        }
+        if used_profile_curve {
+            push_chip(45, "По профилю", "From profile");
+        }
         roll_pct_out = Some(roll_pct);
         roll_max_out = Some(roll_max_pct);
         spike_out = has_spike;
@@ -781,10 +990,11 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
                 disp_hi_plus = false;
                 trust = if ceiling_cut || high >= exp_thresh || high > low * 2.5 || vaal_only { 1 } else { 2 };
             } else if u_k >= 0.85 {
-                // 5b
-                ex = high;
-                disp_lo = high;
-                disp_hi = high;
+                // 5b (при наличии профиля `P2UPROF1` используем точку `q90` по кривой `u_k`)
+                let top_p = if used_profile_curve { p_uk } else { high };
+                ex = top_p;
+                disp_lo = top_p;
+                disp_hi = top_p;
                 is_range = false;
                 disp_hi_plus = false;
                 prefix = "≈ ";
@@ -854,6 +1064,9 @@ pub fn estimate_unique(pack: &Pack, quotes: &Quotes, league: &str, plan: &Plan, 
     if total > 0 && total < 5 {
         trust = 1;
         push_chip(85, &format!("Мало лотов ({total})"), &format!("Few lots ({total})"));
+    }
+    if prof.is_some_and(|p| p.subnets_min < 3) {
+        trust = trust.min(2);
     }
     if !clean {
         trust = if high > low * 3.0 || high >= exp_thresh { 1 } else { trust.min(2) };

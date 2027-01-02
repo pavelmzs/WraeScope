@@ -151,6 +151,7 @@ pub enum Hunt {
 pub enum Approx {
     Map(crate::maps::MapEstimate),
     Unique(crate::uniq::UniqueEstimate),
+    Tablet(crate::tablets::TabletEstimate),
 }
 
 impl Approx {
@@ -158,12 +159,13 @@ impl Approx {
         match self {
             Self::Map(e) => e.trust,
             Self::Unique(e) => e.trust,
+            Self::Tablet(e) => e.trust,
         }
     }
 
     pub fn card_height(&self, hk: f32) -> f32 {
         let base = match self {
-            Self::Map(_) => 78.0,
+            Self::Map(_) | Self::Tablet(_) => 78.0,
             Self::Unique(e) => {
                 if e.roll_pct.is_some() || !e.chips.is_empty() {
                     96.0
@@ -1561,6 +1563,7 @@ impl Panel {
             State::Approx(_) if r.w < 430.0 => if ru { "Фильтры изменены — нажми «Искать»" } else { "Filters changed — press Search" },
             State::Approx(Approx::Map(_)) => if ru { "Фильтры изменены — примерная оценка карты. Нажми «Искать»" } else { "Filters changed — estimated map price. Press Search" },
             State::Approx(Approx::Unique(_)) => if ru { "Фильтры изменены — примерная оценка уника. Нажми «Искать»" } else { "Filters changed — estimated unique price. Press Search" },
+            State::Approx(Approx::Tablet(_)) => if ru { "Фильтры изменены — примерная оценка плитки. Нажми «Искать»" } else { "Filters changed — estimated tablet price. Press Search" },
             _ => if ru { "Это цена по прежним условиям. Нажми «Искать»" } else { "This price is for the previous filters. Press Search" },
         };
         c.text(msg, st.label(), Rect::new(r.x + 14.0, r.y + (3.0 * hk).round(), r.w - 28.0, (16.0 * hk).round()), Align::Center, false, GOLD);
@@ -1634,11 +1637,14 @@ impl Panel {
                 let aged = e.when > 0 && age >= 12 * 3600;
                 let head = if e.when > 0 {
                     format!(
-                        "{}  ·  {} {}",
+                        "{}{}  ·  {} {}",
                         t("Примерная цена", "Estimated price"),
+                        if e.from_surface { t(" · По сетке рынка", " · Market grid") } else { "" },
                         if aged { t("старые данные от", "old data from") } else { t("данные за", "as of") },
                         clock(e.when, self.now)
                     )
+                } else if e.from_surface {
+                    t("Примерная цена · По сетке рынка", "Estimated price · Market grid").to_string()
                 } else {
                     t("Примерная цена", "Estimated price").to_string()
                 };
@@ -1669,6 +1675,43 @@ impl Panel {
                     bits.extend([Bit::Text(&hi, f_small, TEXT), Bit::Coin(hu, csz), Bit::Text(&conf, f_small, DIM), Bit::Text(word, f_label, col)]);
                     flow(c, st, row, &bits);
                 }
+            }
+            State::Approx(Approx::Tablet(e)) => {
+                let age = self.now.saturating_sub(e.when);
+                let aged = e.when > 0 && age >= 24 * 3600;
+                let tag = if e.is_pair { t(" · Пара модов", " · Mod pair") } else { t(" · По сетке рынка", " · Market grid") };
+                let head = if e.when > 0 {
+                    format!(
+                        "{}{tag}  ·  {} {}",
+                        t("Примерная цена", "Estimated price"),
+                        if aged { t("старые данные от", "old data from") } else { t("данные за", "as of") },
+                        clock(e.when, self.now)
+                    )
+                } else {
+                    format!("{}{tag}", t("Примерная цена", "Estimated price"))
+                };
+                line(c, 5.0, 16.0, &head, f_label, if aged { BAD } else { DIM });
+                self.big(c, r, e.ex, e.divine, "≈ ");
+                let (word, col) = match e.trust {
+                    3 => (t("высокая", "high"), GOOD),
+                    2 => (t("средняя", "medium"), GOLD),
+                    _ => (t("низкая", "low"), BAD),
+                };
+                let conf = format!("      {} ", t("Надёжность:", "Confidence:"));
+                let row = Rect::new(r.x, r.y + (56.0 * hk).round(), r.w, (16.0 * hk).round());
+                let csz = (18.0 * hk).round();
+                let ((lo, lu), (hi, hu)) = pretty_pair(e.low, e.high, e.divine);
+                let range_lbl = format!("{} ", t("Диапазон:", "Range:"));
+                let mut bits = vec![Bit::Text(&range_lbl, f_small, DIM)];
+                if (&lo, lu) != (&hi, hu) {
+                    bits.push(Bit::Text(&lo, f_small, TEXT));
+                    if lu != hu {
+                        bits.push(Bit::Coin(lu, csz));
+                    }
+                    bits.push(Bit::Text(" – ", f_small, DIM));
+                }
+                bits.extend([Bit::Text(&hi, f_small, TEXT), Bit::Coin(hu, csz), Bit::Text(&conf, f_small, DIM), Bit::Text(word, f_label, col)]);
+                flow(c, st, row, &bits);
             }
             State::Approx(Approx::Unique(e)) => {
                 let wide = r.w >= 430.0;

@@ -5191,11 +5191,14 @@ fn maps_honest_hybrid_floors_and_live_fallback() {
     let st_old = crate::maps::Store::load(&golden_map_p2map2(now - 20 * 3600));
     assert!(crate::maps::estimate_map(&st_old, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, false, [0.0; 5]), 300.0, now).is_none());
 
-    // Enchant / Desecrated / mirrored / sanctified -> None на ВСЕХ тирах включая T10 и T15 unid
+    // Enchant / Desecrated / unrevealed / mirrored / sanctified -> None на ВСЕХ тирах включая T10 и T15 unid
     for tier in [10u8, 15] {
         let mut ench = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
         ench.lines.push(crate::parse::Line { text: "30% Delirious".into(), kind: Kind::Enchant, tier: None, suffix: None, mod_id: 0, found: None });
         assert!(crate::maps::estimate_map(&st, "L", &ench, 300.0, now).is_none());
+        let mut unrev = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
+        unrev.unrevealed = 1;
+        assert!(crate::maps::estimate_map(&st, "L", &unrev, 300.0, now).is_none());
         let mut mir = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
         mir.mirrored = true;
         assert!(crate::maps::estimate_map(&st, "L", &mir, 300.0, now).is_none());
@@ -5218,6 +5221,239 @@ fn maps_honest_hybrid_floors_and_live_fallback() {
     assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, true, false, [0.0; 5]), 450.0, now).is_none());
     // Fallback divine при live_divine == 0
     assert!((crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Normal, false, false, [0.0; 5]), 0.0, now).unwrap().divine - 300.0).abs() < 1e-3);
+}
+
+#[test]
+fn stage3_tablet_uses_helper_p5_and_crowd_queue() {
+    use crate::crowd::{clean_slice, Domain, ObsEntry, ObsItem, ObserveQueue, QUEUE_MAX};
+    use crate::helper::{build_trade_query, extract_lots, validate_task, FilterSpec, HelperState, StepSpec, TaskSpec, PROTO};
+    use std::time::{Duration, Instant};
+
+    let pack = Pack::load();
+    assert_eq!(PROTO, 2);
+
+    // 1. tablet_uses EN/RU + Precursor Tablet alias
+    assert_eq!(crate::parse::parse_tablet_uses("17 uses remaining"), Some((17, None)));
+    assert_eq!(crate::parse::parse_tablet_uses("Uses remaining: 10/12"), Some((10, Some(12))));
+    assert_eq!(crate::parse::parse_tablet_uses("Осталось применений: 8"), Some((8, None)));
+    assert_eq!(crate::parse::parse_tablet_uses("Осталось зарядов - 10"), Some((10, None)));
+    assert_eq!(crate::parse::parse_tablet_uses("10 uses remaining"), Some((10, None)));
+    let now = 1_760_000_000u64;
+    let ru_tab = parse(&pack, "Класс предмета: Плитки\nРедкость: Редкий\nПотусторонний ордер\nЗаражённая плитка\n--------\nУровень предмета: 80\n--------\n{ Собственное свойство }\nДобавляет Заражение на карту\nОсталось зарядов - 10\n").unwrap();
+    assert_eq!(ru_tab.category, "TowerAugment");
+    assert_eq!(ru_tab.base_en, "Irradiated Tablet");
+    assert_eq!(ru_tab.tablet_uses, Some(10));
+    assert!(!ru_tab.corrupted);
+    let ru_plan = plan(&pack, &ru_tab, 0.1, None);
+    let mut t_found = crate::trade::Found::default();
+    t_found.total = 20;
+    t_found.list = (0..6).map(|i| Listing {
+        amount: 5.0 + i as f32, currency: "exalted".into(), ex: Some(5.0 + i as f32),
+        seller: format!("t{i}"), indexed: now - 3600, ..Default::default()
+    }).collect();
+    // Плитка без явного фильтра corrupted в query всё равно принимается observe_from_search
+    // и фильтрует лоты строго по l.item.corrupted == it.corrupted!
+    let t_obs = crate::crowd::observe_from_search("L", "L", "L", 346.0, &ru_plan, &ru_tab, &Shop::default(), &t_found, None, now);
+    assert!(t_obs.is_some());
+
+    // Карта T15 без ручного фильтра corrupted в query тоже принимается observe_from_search
+    // и отсеивает чужое состояние по l.item.corrupted == it.corrupted!
+    let m15 = fake_map_item(&pack, 15, Rarity::Rare, false, false, [60.0, 0.0, 0.0, 0.0, 80.0]);
+    let m_plan = plan(&pack, &m15, 0.1, None);
+    let m_obs = crate::crowd::observe_from_search("L", "L", "L", 346.0, &m_plan, &m15, &Shop::default(), &t_found, None, now);
+    assert!(m_obs.is_some());
+    assert_eq!(m_obs.unwrap().domain, Domain::Map);
+    let tab_text = samples(EN).into_iter().find(|(n, _)| *n == "TwoLineOneImplicitItem").unwrap().1;
+    let tab = parse(&pack, tab_text).unwrap();
+    assert_eq!(tab.category, "TowerAugment");
+    assert_eq!(tab.base_en, "Delirium Tablet");
+    assert_eq!(tab.tablet_uses, Some(17));
+
+    // 2. HelperState p5_hits_unix 50% cap (18 at 300/6h -> cap=36; 36 at 600/6h -> cap=72)
+    let mut hs = HelperState::default();
+    for i in (0..17).rev() {
+        hs.record_p5_hit(now - i * 10);
+    }
+    assert!(hs.can_allow_p5(36, now));
+    hs.record_p5_hit(now);
+    assert!(!hs.can_allow_p5(36, now));
+    assert!(hs.can_allow_p5(72, now));
+    hs.prune(now + 22_000);
+    assert_eq!(hs.p5_hits_in_6h(now + 22_000), 0);
+
+    // 3. P5 validation matrix & query builders
+    let valid_stat = "explicit.stat_3299347043";
+    let p5_sock = TaskSpec {
+        lease_id: "lease-p5-1".into(),
+        expires_in: 180,
+        league: "L".into(),
+        kind: "unique".into(),
+        name: "p5u:p5_sock:base:Aurseize".into(),
+        item_name: Some("Aurseize".into()),
+        item_type: None,
+        map_tier: None,
+        rarity: None,
+        steps: vec![StepSpec { slot: "p5_sock".into(), corrupted: Some(true), sockets_min: Some(2), ..Default::default() }],
+    };
+    assert!(validate_task(&pack, &p5_sock, "L", "L").is_ok());
+    let q_sock: serde_json::Value = serde_json::from_str(&build_trade_query(&p5_sock, &p5_sock.steps[0])).unwrap();
+    assert_eq!(q_sock["query"]["name"], "Aurseize");
+    assert_eq!(q_sock["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"], 2);
+
+    // T16 clean map MUST be rejected
+    let p5_map_bad = TaskSpec {
+        lease_id: "lease-p5-m".into(),
+        expires_in: 180,
+        league: "L".into(),
+        kind: "map".into(),
+        name: "p5m:t16_clean|55:0:0:0:0".into(),
+        item_name: None,
+        item_type: None,
+        map_tier: Some(16),
+        rarity: None,
+        steps: vec![StepSpec { slot: "p5_map".into(), corrupted: Some(false), map_filters: Some([55, 0, 0, 0, 0]), ..Default::default() }],
+    };
+    assert!(validate_task(&pack, &p5_map_bad, "L", "L").is_err());
+
+    // Tablet: uses_min=1 rejected; uses_min=2 + static bool mod without min/max accepted!
+    let p5_tab_bool = TaskSpec {
+        lease_id: "lease-p5-t".into(),
+        expires_in: 180,
+        league: "L".into(),
+        kind: "tablet".into(),
+        name: "p5t:s|Ritual Tablet|rare|0|explicit.stat_120737942|bool|t0".into(),
+        item_name: None,
+        item_type: Some("Ritual Tablet".into()),
+        map_tier: None,
+        rarity: Some("rare".into()),
+        steps: vec![StepSpec {
+            slot: "p5_tablet".into(),
+            corrupted: Some(false),
+            uses_min: Some(2),
+            filters: vec![FilterSpec { id: "explicit.stat_120737942".into(), min: None, max: None }],
+            count_min: 1,
+            ..Default::default()
+        }],
+    };
+    assert!(validate_task(&pack, &p5_tab_bool, "L", "L").is_ok());
+    let mut p5_tab_used = p5_tab_bool.clone();
+    p5_tab_used.steps[0].uses_min = Some(1);
+    assert!(validate_task(&pack, &p5_tab_used, "L", "L").is_err());
+    let mut p5_tab_nonbool = p5_tab_bool.clone();
+    p5_tab_nonbool.steps[0].filters[0].id = valid_stat.into();
+    assert!(validate_task(&pack, &p5_tab_nonbool, "L", "L").is_err());
+
+    // 4. CompactLot fl bits 16 & 32
+    let raw = vec![serde_json::json!({
+        "listing": {"indexed": "2026-12-30T01:00:00Z", "account": {"name": "X"}, "price": {"amount": 5.0, "currency": "exalted"}},
+        "item": {"identified": false, "desecratedMods": [{"description": "+10 life"}], "sockets": [{}]}
+    })];
+    let lots = extract_lots(&raw, "lease-1");
+    assert_eq!(lots[0].fl & (16 | 32), 16 | 32);
+
+    let raw_ident_missing = vec![serde_json::json!({
+        "listing": {"indexed": "2026-12-30T01:00:00Z", "account": {"name": "Y"}, "price": {"amount": 5.0, "currency": "exalted"}},
+        "item": {"sockets": [{}]}
+    })];
+    assert_eq!(extract_lots(&raw_ident_missing, "lease-1")[0].fl & 32, 0);
+
+    // 5. crowd::clean_slice strips single sniper (< 0.25x)
+    let inp = vec![
+        Listing { ex: Some(1.0), seller: "s0".into(), ..Default::default() },
+        Listing { ex: Some(20.0), seller: "s1".into(), ..Default::default() },
+        Listing { ex: Some(21.0), seller: "s2".into(), ..Default::default() },
+        Listing { ex: Some(22.0), seller: "s3".into(), ..Default::default() },
+    ];
+    let cleaned = clean_slice(inp, 360.0);
+    assert_eq!(cleaned.len(), 3);
+    assert_eq!(cleaned[0].seller, "s1");
+
+    // 6. ObserveQueue dedup, cap <= 64, 403/429/5xx backoff, clear()
+    let mut oq = ObserveQueue::new();
+    let mk = |k: String| ObsEntry {
+        domain: Domain::Map,
+        league: "L".into(),
+        bucket_key: k.clone(),
+        client_div: 360.0,
+        item: ObsItem::Tablet { bucket_key: k, price_ex: 2.0, sellers: 5, total: 12 },
+    };
+    assert!(oq.push(mk("k0".into())));
+    assert!(!oq.push(mk("k0".into()))); // dedup!
+    for i in 1..80 {
+        oq.push(mk(format!("k{i}")));
+    }
+    assert_eq!(oq.len(), QUEUE_MAX);
+    let t0 = Instant::now();
+    assert!(oq.take_batch(t0).is_some());
+    oq.on_result(Some(403), None, t0);
+    assert!(oq.take_batch(t0 + Duration::from_secs(120)).is_none()); // 30m cooldown
+    oq.clear();
+    assert!(oq.is_empty());
+}
+
+#[test]
+fn stage4_profiles_map_surface_and_tablet_surface() {
+    let pack = Pack::load();
+    let now = 1_760_000_000u64;
+
+    // 1. P2UPROF1 roundtrip + 10-day TTL + cor_low / sock_low
+    let raw_prof = format!(
+        "P2UPROF1\nM\tL\t{now}\t360.000\nU\tL\tAurseize\t{now}\t20.000\t45.000\t80.000\t120.000\t18.000\t55.000\t3\texplicit.stat_100=0.72,explicit.stat_101=0.28\t31\n"
+    );
+    let ps = crate::uniq::Profiles::load(&raw_prof);
+    let ps2 = crate::uniq::Profiles::load(&ps.save());
+    assert_eq!(ps, ps2);
+    assert!(ps.get("L", "Aurseize", now + 100).is_some());
+    assert!(ps.get("L", "Aurseize", now + 11 * 86_400).is_none());
+    let row = ps.get("L", "Aurseize", now).unwrap();
+    assert_eq!(row.weights[0].0, "explicit.stat_100");
+    assert!((row.weights[0].1 - 0.72).abs() < 1e-3);
+
+    // 2. P2MSURF1 roundtrip + 5-axis proximity + FLOOR_CAPS + 24h TTL + spread <= 2.5
+    let raw_ms = format!(
+        "P2MSURF1\nM\tL\t{now}\t360.000\nB\tL\tt15_cor\t55,0,0,0,0\t{now}\t18.000\t14.000\t22.000\t3\n"
+    );
+    let ms = crate::maps::SurfaceStore::load(&raw_ms);
+    let ms2 = crate::maps::SurfaceStore::load(&ms.save());
+    assert_eq!(ms, ms2);
+    let ok_map = fake_map_item(&pack, 15, Rarity::Rare, false, true, [60.0, 10.0, 10.0, 10.0, 90.0]);
+    let est = crate::maps::estimate_map_surface(&ms, "L", &ok_map, 360.0, now + 3600).unwrap();
+    assert!(est.from_surface && est.trust >= 2 && (est.ex - 18.0).abs() < 1e-2);
+    // Inactive bonus > FLOOR_CAPS[4] (115) -> None
+    let bad_bonus = fake_map_item(&pack, 15, Rarity::Rare, false, true, [60.0, 10.0, 10.0, 10.0, 120.0]);
+    assert!(crate::maps::estimate_map_surface(&ms, "L", &bad_bonus, 360.0, now + 3600).is_none());
+    // Stale >= 24h -> None
+    assert!(crate::maps::estimate_map_surface(&ms, "L", &ok_map, 360.0, now + 25 * 3600).is_none());
+    // Unrevealed -> None
+    let mut unrev = ok_map.clone();
+    unrev.unrevealed = 1;
+    assert!(crate::maps::estimate_map_surface(&ms, "L", &unrev, 360.0, now + 3600).is_none());
+
+    // 3. P2TSURF1 roundtrip + inverted floor rule + fresh uses_min >= 2
+    let raw_ts = format!(
+        "P2TSURF1\nM\tL\t{now}\t360.000\n\
+         F\tL\tDelirium Tablet\trare\t0\t{now}\t3.000\t2.000\t4.000\t3\n\
+         S\tL\tRitual Tablet\trare\t0\texplicit.stat_120737942\tbool\t0\t{now}\t15.000\t12.000\t18.000\t3\n\
+         P\tL\tRitual Tablet\trare\t0\texplicit.stat_120737942+explicit.stat_4219853180\tbool,ge\t0,40\t{now}\t45.000\t40.000\t52.000\t3\n"
+    );
+    let ts = crate::tablets::SurfaceStore::load(&raw_ts);
+    let ts2 = crate::tablets::SurfaceStore::load(&ts.save());
+    assert_eq!(ts, ts2);
+
+    let tab_text = samples(EN).into_iter().find(|(n, _)| *n == "TwoLineOneImplicitItem").unwrap().1;
+    let mut tab = parse(&pack, tab_text).unwrap();
+    // Has an unknown mod -> inverted floor rule MUST return None (live search)!
+    assert!(crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).is_none());
+    // Empty/filler-only affixes on corrupted tablet do NOT match uncorrupted floor F -> None
+    tab.lines.retain(|l| !l.kind.is_affix());
+    assert!(crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).is_none());
+    // Clean (uncorrupted) fresh tablet matches floor F!
+    tab.corrupted = false;
+    let f_est = crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).unwrap();
+    assert!(!f_est.is_pair && (f_est.ex - 3.0).abs() < 1e-2);
+    // Used tablet (uses=1) -> None!
+    tab.tablet_uses = Some(1);
+    assert!(crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).is_none());
 }
 
 #[test]
@@ -6245,15 +6481,19 @@ fn stage3_helper_validation_query_lots_and_state() {
         league: "Dawn of the Hunt".into(),
         kind: kind.into(),
         name: name.into(),
+        item_name: None,
         item_type: item_type.map(str::to_string),
+        map_tier: None,
+        rarity: None,
         steps,
     };
-    let low_step = StepSpec { slot: "low".into(), corrupted: Some(false), filters: vec![], count_min: 0 };
+    let low_step = StepSpec { slot: "low".into(), corrupted: Some(false), filters: vec![], count_min: 0, ..Default::default() };
     let high_step = StepSpec {
         slot: "high".into(),
         corrupted: Some(false),
         filters: vec![FilterSpec { id: valid_stat.into(), min: Some(50.0), max: None }],
         count_min: 1,
+        ..Default::default()
     };
 
     // Валидные задачи: уник, Grand Spectrum с type, камень
@@ -6281,6 +6521,7 @@ fn stage3_helper_validation_query_lots_and_state() {
         corrupted: Some(false),
         filters: vec![FilterSpec { id: valid_stat.into(), min: None, max: Some(-10.0) }],
         count_min: 1,
+        ..Default::default()
     };
     assert!(validate_task(&pack, &mk_task("unique", "Aurseize", None, vec![low_step.clone(), mid_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
     assert!(validate_step(&pack, &mid_step, false, true).is_ok());
@@ -6291,6 +6532,7 @@ fn stage3_helper_validation_query_lots_and_state() {
         corrupted: None,
         filters: vec![FilterSpec { id: "explicit.stat_999999999".into(), min: Some(1.0), max: None }],
         count_min: 1,
+        ..Default::default()
     };
     assert!(validate_step(&pack, &bad_stat, false, false).is_err());
     let bad_minmax = StepSpec {
@@ -6298,6 +6540,7 @@ fn stage3_helper_validation_query_lots_and_state() {
         corrupted: None,
         filters: vec![FilterSpec { id: valid_stat.into(), min: Some(100.0), max: Some(50.0) }],
         count_min: 1,
+        ..Default::default()
     };
     assert!(validate_step(&pack, &bad_minmax, false, false).is_err());
 
@@ -6318,6 +6561,7 @@ fn stage3_helper_validation_query_lots_and_state() {
             FilterSpec { id: "explicit.stat_1570770415".into(), min: None, max: Some(-5.0) },
         ],
         count_min: 1,
+        ..Default::default()
     };
     let q_cnt: serde_json::Value = serde_json::from_str(&build_trade_query(&t_uniq, &count_step)).unwrap();
     assert_eq!(q_cnt["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "true");
@@ -6327,7 +6571,7 @@ fn stage3_helper_validation_query_lots_and_state() {
 
     let q_none_cor: serde_json::Value = serde_json::from_str(&build_trade_query(
         &t_uniq,
-        &StepSpec { slot: "low".into(), corrupted: None, filters: vec![], count_min: 0 },
+        &StepSpec { slot: "low".into(), corrupted: None, filters: vec![], count_min: 0, ..Default::default() },
     ))
     .unwrap();
     assert!(q_none_cor["query"]["filters"]["misc_filters"]["filters"].get("corrupted").is_none());
@@ -6398,6 +6642,65 @@ fn stage3_helper_validation_query_lots_and_state() {
     st.record_success(now + WINDOW_6H + 10);
     assert_eq!(st.backoff_step, 0);
     assert_eq!(st.today(now + WINDOW_6H + 10), 1);
+
+    // Лёгкий тест лимитов и 2× медленный стартовый режим до первого Alt+E игрока
+    let pq: serde_json::Value = serde_json::from_str(&build_limit_probe_query()).unwrap();
+    assert_eq!(pq["query"]["status"]["option"], "securable");
+    assert_eq!(pq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
+    assert_eq!(step_gap_secs(false), STEP_GAP_SECS * 2);
+    assert_eq!(step_gap_secs(true), STEP_GAP_SECS);
+    assert_eq!(task_delay_secs(None, false), MIN_TASK_DELAY_SECS * 2);
+    assert_eq!(task_delay_secs(None, true), MIN_TASK_DELAY_SECS);
+    assert_eq!(task_delay_secs(Some(420), false), 840);
+    assert_eq!(task_delay_secs(Some(420), true), 420);
+    assert_eq!(task_delay_secs(Some(2500), false), 3600);
+
+    // Журнал помощника для меню: summarize_step, ограничение MAX_HISTORY, совместимость JSON без поля history
+    let old_st: HelperState = serde_json::from_str(r#"{"enabled":true,"client_id":"abcdefgh1234"}"#).unwrap();
+    assert!(old_st.history.is_empty());
+    let sum_step = StepSpec {
+        slot: "low".into(),
+        corrupted: Some(false),
+        sockets_min: None,
+        sockets_max: None,
+        uses_min: None,
+        map_filters: None,
+        filters: vec![],
+        count_min: 0,
+    };
+    let sum_rep = StepReport {
+        slot: "low".into(),
+        total: 42,
+        fetched: 3,
+        lots: vec![
+            CompactLot { a: 10.0, c: "exalted".into(), t: 100, s: "a".into(), sk: 0, fl: 0 },
+            CompactLot { a: 5.0, c: "exalted".into(), t: 100, s: "a".into(), sk: 0, fl: 0 },
+            CompactLot { a: 25.0, c: "exalted".into(), t: 100, s: "b".into(), sk: 0, fl: 0 },
+        ],
+    };
+    let si = summarize_step(None, &pack, &sum_step, &sum_rep);
+    assert_eq!((si.total, si.fetched, si.sellers), (42, 3, 2));
+    assert_eq!((si.min_price.as_str(), si.p25_price.as_str(), si.max_price.as_str()), ("5 ex", "10 ex", "25 ex"));
+    assert_eq!(format_rel_age(1000, 1020), "только что");
+    assert_eq!(format_rel_age(1000, 1300), "5м");
+    assert_eq!(format_rel_age(1000, 8200), "2ч");
+    assert_eq!(format_rel_age(1000, 100_000), "1д");
+    let mut hist_st = HelperState::default();
+    for i in 0..(MAX_HISTORY + 5) {
+        hist_st.push_history(HelperLogEntry {
+            ts: 1000 + i as u64,
+            name: format!("Item{i}"),
+            kind: "unique".into(),
+            league: "L".into(),
+            status: "ok".into(),
+            note: String::new(),
+            steps: vec![si.clone()],
+        });
+    }
+    assert_eq!(hist_st.history.len(), MAX_HISTORY);
+    assert_eq!(hist_st.history[0].name, format!("Item{}", MAX_HISTORY + 4));
+    hist_st.clear_history();
+    assert!(hist_st.history.is_empty());
 
     st.save(&dir);
     let loaded = HelperState::load(&dir);
