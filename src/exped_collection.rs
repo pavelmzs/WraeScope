@@ -129,6 +129,11 @@ pub struct ScanDiag {
     pub shift: Option<(f32, f32)>,
     pub matched: Option<u32>,
     pub outcome: &'static str,
+    pub slots: usize,
+    pub crowns: Vec<usize>,
+    pub empty: Vec<usize>,
+    pub unknown: Vec<usize>,
+    pub locked: Option<usize>,
     pub runes: Vec<String>,
     pub pending: Vec<u32>,
 }
@@ -214,7 +219,7 @@ impl Candidate {
                 .stone
                 .runes
                 .iter()
-                .any(|s| matches!(s.kind, SlotKind::Known(_)))
+                .any(|s| matches!(s.kind, SlotKind::Known(_)) || s.has_crown)
     }
 }
 
@@ -780,6 +785,7 @@ impl Session {
                         .is_some_and(|s| s.kind == SlotKind::Known(*h))
             })
         });
+        next.stone.locked_slot = rec.locked.map(|(i, _)| i);
         if same_mode {
             // Unverified manual overrides, slot-count changes, or far moves clear stale `other_mode`.
             if reroll && (!spatial_confirmed || slot_changed || far_same_mode) {
@@ -934,9 +940,11 @@ impl Session {
                 next.pos.master_xy = Some((next.pos.x - dx * 13., next.pos.y - dy * 11.));
             }
             let id = self.alloc_seq();
+            let lock = next.lock();
+            next.stone.locked_slot = lock.map(|(i, _)| i);
             self.collection.records.push(Record {
                 id,
-                locked: next.lock(),
+                locked: lock,
                 pos: next.pos,
                 other_mode: None,
                 observed: Instant::now(),
@@ -1243,6 +1251,11 @@ impl ExpedState {
         if let Some(next) =
             target.and_then(|i| read_with_anchor(f, db, &shapes[i], anchors[i].clone()?))
         {
+            diag.slots = next.stone.runes.len();
+            diag.crowns = next.stone.crown_slots();
+            diag.empty = next.stone.empty_slots();
+            diag.unknown = next.stone.unknown_slots();
+            diag.locked = next.stone.locked_slot_1based();
             diag.runes = format_runes(&next.stone, db);
             diag.pending = s.collection.pending.keys().copied().collect();
             if let Some(tid) = target_override {
@@ -2657,5 +2670,97 @@ mod tests {
         assert!(anchors[1].distance(anchors.last().unwrap()).unwrap() < 85.);
         let (x, y) = maps[3].shift_to(&maps[4]).unwrap();
         assert!((x + 38.).abs() < 3. && (y - 60.).abs() < 3.);
+    }
+
+    #[test]
+    fn empty_crown_and_eight_slot_survive_view_replace_and_undo() {
+        let mut st = state();
+        // 1. Полностью пустой реликт с пустой короной на слоте #2 (0 известных рун) обязан приниматься!
+        let all_empty_crown = Candidate {
+            pos: Anchor::fixture(0., 0., 4),
+            stone: StoneEntry::new(
+                vec![
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                    SlotRune { kind: SlotKind::Empty, has_crown: true },
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                ],
+                false,
+                false,
+            ),
+        };
+        let (id1, outcome1, _, _) = st.active.as_mut().unwrap().accept(all_empty_crown, Action::Scan, true);
+        assert_eq!((id1, outcome1), (Some(1), "added"));
+        let v1 = st.view();
+        assert_eq!(v1.crowns.empty_crowns, 1);
+        assert_eq!(v1.crowns.total_crowns, 1);
+        let MineKind::Normal(s1) = &v1.mines[0].kind else { panic!() };
+        assert_eq!(s1[0].crown_slots(), vec![2]);
+        assert_eq!(s1[0].empty_slots(), vec![1, 2, 3, 4]);
+
+        // 2. 8-слотовый камень: пустая корона на #3 + фиксированная руна с короной на #6
+        let eight_pre = Candidate {
+            pos: Anchor::fixture(450., 0., 8),
+            stone: StoneEntry::new(
+                vec![
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                    SlotRune { kind: SlotKind::Empty, has_crown: true },
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                    SlotRune { kind: SlotKind::Known(66), has_crown: true },
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                    SlotRune { kind: SlotKind::Empty, has_crown: false },
+                ],
+                true,
+                false,
+            ),
+        };
+        let (id2, outcome2, _, _) = st.active.as_mut().unwrap().accept(eight_pre.clone(), Action::ForceNew, true);
+        assert_eq!((id2, outcome2), (Some(2), "added"));
+        let v2 = st.view();
+        assert_eq!(v2.crowns.empty_crowns, 2);
+        assert_eq!(v2.crowns.known, vec![(66, 1)]);
+        let MineKind::Normal(s2) = &v2.mines[1].kind else { panic!() };
+        assert_eq!(s2[0].crown_slots(), vec![3, 6]);
+        assert_eq!(s2[0].locked_slot_1based(), Some(6));
+
+        // 3. Обновление (выбор рецепта на #2) сохраняет порядок 1..8, обе короны и фиксированный слот #6
+        let eight_filled = Candidate {
+            pos: Anchor::fixture(450., 0., 8),
+            stone: StoneEntry::new(
+                vec![
+                    SlotRune { kind: SlotKind::Known(11), has_crown: false },
+                    SlotRune { kind: SlotKind::Known(22), has_crown: false },
+                    SlotRune { kind: SlotKind::Known(33), has_crown: true },
+                    SlotRune { kind: SlotKind::Known(44), has_crown: false },
+                    SlotRune { kind: SlotKind::Known(55), has_crown: false },
+                    SlotRune { kind: SlotKind::Known(66), has_crown: true },
+                    SlotRune { kind: SlotKind::Known(77), has_crown: false },
+                    SlotRune { kind: SlotKind::Known(88), has_crown: false },
+                ],
+                true,
+                false,
+            ),
+        };
+        let (id2u, outcome2u, _, _) = st.active.as_mut().unwrap().accept(eight_filled, Action::Scan, true);
+        assert_eq!((id2u, outcome2u), (Some(2), "updated"));
+        let v3 = st.view();
+        assert_eq!(v3.crowns.empty_crowns, 1); // осталась только пустая корона на #1
+        assert_eq!(v3.crowns.known, vec![(33, 1), (66, 1)]);
+        let MineKind::Normal(s2u) = &v3.mines[1].kind else { panic!() };
+        assert_eq!(s2u[0].crown_slots(), vec![3, 6]);
+        assert_eq!(s2u[0].locked_slot_1based(), Some(6));
+        assert!(!s2u[0].is_incomplete());
+
+        // 4. Undo возвращает пустую корону на #3 и исходный порядок слотов 1..8!
+        st.revert(false);
+        let v4 = st.view();
+        assert_eq!(v4.crowns.empty_crowns, 2);
+        assert_eq!(v4.crowns.known, vec![(66, 1)]);
+        let MineKind::Normal(s2_back) = &v4.mines[1].kind else { panic!() };
+        assert_eq!(s2_back[0].runes, eight_pre.stone.runes);
+        assert_eq!(s2_back[0].crown_slots(), vec![3, 6]);
+        assert_eq!(s2_back[0].locked_slot_1based(), Some(6));
     }
 }

@@ -18,6 +18,8 @@ use std::collections::VecDeque;
 
 /// Калибровочная высота эталонных скриншотов.
 const REF_H: f32 = 1124.0;
+/// Единый калибровочный шаг слотов рун на табличке (`0.0518 * H`) для `2..=10` слотов.
+const PLAQUE_SLOT_PITCH: f32 = 0.0518;
 
 /// Заимствованный кадр BGRA (без копирования).
 #[derive(Clone, Copy)]
@@ -530,6 +532,12 @@ pub struct DetectedPlaque {
     pub slots: Vec<DetectedSlot>,
 }
 
+/// Является ли пиксель частью бледно-золотой короны над слотом.
+#[inline]
+fn is_crown_gold_px(r: u8, g: u8, b: u8) -> bool {
+    r > 160 && g > 130 && (r as i32 - b as i32) > 65 && r as i32 >= g as i32 - 5
+}
+
 /// Проверка бледно-золотой короны в точном окне `[top - 0.004*H .. top + 0.010*H, cx ± 0.011*H]`.
 /// (Калибровка `H=1124`: `SS1 #2=90`, `SS2 #2=91`, `SS5R #2=84`, `SS5L #1=76`, все остальные `0`.)
 pub fn detect_crown(frame: &Frame, slot_cx: usize, plaque_top: usize, game_h: usize) -> bool {
@@ -547,7 +555,7 @@ pub fn detect_crown(frame: &Frame, slot_cx: usize, plaque_top: usize, game_h: us
     for y in y0..y1 {
         for x in x0..x1 {
             let (r, g, b) = frame.rgb(x, y);
-            if r > 160 && g > 130 && (r as i32 - b as i32) > 65 && r as i32 >= g as i32 - 5 {
+            if is_crown_gold_px(r, g, b) {
                 gold += 1;
             }
         }
@@ -617,7 +625,7 @@ fn is_empty_slot(buf: &[f32; TEMPLATE_LEN]) -> bool {
         }
     }
     let mean = if cnt > 0.0 { sum / cnt } else { 0.0 };
-    mean < 58.0 && (max_in < 118.0 || bright_in <= 2)
+    mean < 58.0 && (max_in < 118.0 || bright_in <= 2 || (mean < 50.0 && bright_in <= 4))
 }
 
 /// Классифицирует один слот руны по базе `ExpedDb` (`max(R, G, B)` + `icons::alike`).
@@ -817,7 +825,7 @@ pub fn parse_plaque_slots(
     game_h: usize,
     db: &ExpedDb,
 ) -> Option<DetectedPlaque> {
-    let pitch = 0.0518 * game_h as f32;
+    let pitch = PLAQUE_SLOT_PITCH * game_h as f32;
     let width = right.saturating_sub(left) as f32;
     if width < pitch * 0.8 {
         return None;
@@ -864,14 +872,31 @@ pub fn parse_plaque_slots(
             let med_dy = dys[dys.len() / 2];
             if med_dx.abs() >= 1.5 || med_dy.abs() >= 1.5 {
                 let scale = game_h as f32 / REF_H;
+                let mut empty_probe = [0.0f32; TEMPLATE_LEN];
                 for sl in &mut slots {
+                    let shifted_cx_f = (sl.cx as f32 + med_dx * scale).clamp(0.0, (frame.w - 1) as f32);
+                    let shifted_cy_f = (sl.cy as f32 + med_dy * scale).clamp(0.0, (frame.h - 1) as f32);
+                    let shifted_cx = shifted_cx_f.round() as usize;
+                    if matches!(sl.rune, RuneMatch::Empty) {
+                        if med_dx.abs() >= 2.0 {
+                            sl.has_crown |= detect_crown(frame, shifted_cx, top, game_h);
+                        }
+                        continue;
+                    }
                     if !matches!(sl.rune, RuneMatch::Unknown { .. }) {
+                        continue;
+                    }
+                    sl.has_crown |= detect_crown(frame, shifted_cx, top, game_h);
+                    sample_slot_maxrgb(frame, shifted_cx_f, shifted_cy_f, 18.0 * scale, &mut empty_probe);
+                    if is_empty_slot(&empty_probe) {
+                        sl.cx = shifted_cx;
+                        sl.rune = RuneMatch::Empty;
                         continue;
                     }
                     let (retry_m, _, _) = match_rune_slot_retry(
                         frame,
-                        sl.cx as f32 + med_dx * scale,
-                        sl.cy as f32 + med_dy * scale,
+                        shifted_cx_f,
+                        shifted_cy_f,
                         game_h,
                         db,
                         &[-4.5, -2.25, 0.0, 2.25, 4.5],
@@ -880,6 +905,7 @@ pub fn parse_plaque_slots(
                         0.35,
                     );
                     if matches!(retry_m, RuneMatch::Known { .. }) {
+                        sl.cx = shifted_cx;
                         sl.rune = retry_m;
                     }
                 }
@@ -982,7 +1008,7 @@ fn find_plaques_geom_inner(
 ) -> Vec<PlaqueGeom> {
     let h = frame.h;
     let k = h as f32 / REF_H;
-    let pitch = 0.0528 * h as f32;
+    let pitch = PLAQUE_SLOT_PITCH * h as f32;
     let min_run = (pitch * 1.6) as usize;
     let max_run = (pitch * 11.2) as usize;
     let dy50 = (50.0 * k).round() as usize;
@@ -992,7 +1018,10 @@ fn find_plaques_geom_inner(
     // это полностью исключает «прилипание» светлого песка/снега (как на two_f1!) И тёмной земли сбоку!
     let is_plaque_col = |xx: usize, yy: usize| -> bool {
         if !border_px(frame, xx, yy) {
-            return false;
+            let (r, g, b) = frame.rgb(xx, yy);
+            if !is_crown_gold_px(r, g, b) {
+                return false;
+            }
         }
         let y0 = (yy + dy50).min(h - 1);
         let y1 = (yy + dy52).min(h - 1);
@@ -2525,7 +2554,7 @@ mod tests {
             }
             im
         };
-        let cases: &[(&str, usize, usize, usize, &[Option<&str>])] = &[
+        let cases: &[(&str, usize, usize, usize, &[Option<&str>], &[usize])] = &[
             (
                 "1798838199617_194736e8.png",
                 967,
@@ -2537,6 +2566,7 @@ mod tests {
                     Some("RemnantRuneFire"),
                     Some("RemnantRuneRebirth"),
                 ],
+                &[1, 2],
             ),
             (
                 "1798831771988_f697007d.png",
@@ -2551,6 +2581,7 @@ mod tests {
                     Some("RemnantRuneOpulent"),
                     Some("RemnantRuneBloodletting"),
                 ],
+                &[1],
             ),
             (
                 "1798831751459_5c0e1c8e.png",
@@ -2565,6 +2596,7 @@ mod tests {
                     Some("RemnantRuneWisdom"),
                     Some("RemnantRareRunePower"),
                 ],
+                &[3, 5],
             ),
             (
                 "1798831776422_762a9579.png",
@@ -2578,6 +2610,7 @@ mod tests {
                     Some("RemnantRuneArcane"),
                     Some("RemnantRuneRebirth"),
                 ],
+                &[3],
             ),
             (
                 "1798829696753_dbb5adb5.png",
@@ -2594,19 +2627,32 @@ mod tests {
                     Some("RemnantRuneBloodletting"),
                     Some("RemnantRuneRebirth"),
                 ],
+                &[4],
             ),
         ];
-        for &(name, tx, ty, n, expected) in cases {
+        for &(name, tx, ty, n, expected, exp_crowns) in cases {
             let im = load(name);
             let f = Frame { w: im.w, h: im.h, bgra: &im.px };
-            let pitch = 0.0518 * im.h as f32;
-            let half_w = (n as f32 * pitch * 0.5).round() as usize;
-            let left = tx.saturating_sub(half_w);
-            let right = (tx + half_w).min(im.w);
-            let bottom = (ty as f32 + 0.0516 * im.h as f32).round() as usize;
-            let parsed = parse_plaque_slots(&f, left, right, ty, bottom, im.h, &db)
-                .unwrap_or_else(|| panic!("parse_plaque_slots failed on {name}"));
+            // Проверяем ПОЛНЫЙ путь (`find_plaques_geom` + `fill_plaque_slots`), а не только ручные координаты!
+            let shapes = find_plaques_geom(&f, &[]);
+            let geom = shapes
+                .iter()
+                .find(|p| {
+                    let cx = (p.left + p.right) / 2;
+                    cx.abs_diff(tx) <= 35 && p.top.abs_diff(ty) <= 15
+                })
+                .unwrap_or_else(|| panic!("find_plaques_geom missed target on {name} (shapes={shapes:?})"));
+            assert_eq!(geom.slot_count, n, "{name} geom.slot_count");
+            let parsed = fill_plaque_slots(&f, geom, &db)
+                .unwrap_or_else(|| panic!("fill_plaque_slots failed on {name}"));
             assert_eq!(parsed.slots.len(), expected.len(), "{name}");
+            let got_crowns: Vec<usize> = parsed
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.has_crown.then_some(i + 1))
+                .collect();
+            assert_eq!(got_crowns, exp_crowns, "{name} crowns mismatch");
             for (i, (slot, exp)) in parsed.slots.iter().zip(expected.iter()).enumerate() {
                 match (exp, &slot.rune) {
                     (Some(code), RuneMatch::Known { code_hash, score, gap }) => {
@@ -2615,6 +2661,141 @@ mod tests {
                     }
                     (None, RuneMatch::Unknown { .. }) => {}
                     (exp, got) => panic!("{name} slot #{}: exp {exp:?}, got {got:?}", i + 1),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_crowned_and_eight_to_ten_slot_plaques_across_resolutions() {
+        let (db, _) = load_bytes(None);
+        let fire = db.get_by_code("RemnantRuneFire").unwrap();
+        let draw_plaque = |w: usize, h: usize, slots: usize, crowns: &[usize], known_slot: usize, unk_slot: Option<usize>| {
+            // Реалистичный средний фон карты (~56 яркости), чтобы нижний буртик не сливался с чёрной канавкой
+            let mut bgra = [52u8, 56, 58, 255].repeat(w * h);
+            let mut set = |x: usize, y: usize, r: u8, g: u8, b: u8| {
+                if x < w && y < h {
+                    let i = (y * w + x) * 4;
+                    bgra[i] = b;
+                    bgra[i + 1] = g;
+                    bgra[i + 2] = r;
+                    bgra[i + 3] = 255;
+                }
+            };
+            let k = h as f32 / REF_H;
+            let pitch = PLAQUE_SLOT_PITCH * h as f32;
+            let side_trim = (0.008 * h as f32).round();
+            let inner_w = slots as f32 * pitch;
+            let cx_mid = w as f32 * 0.5;
+            let raw_l = (cx_mid - inner_w * 0.5 - side_trim).round() as usize;
+            let raw_r = (cx_mid + inner_w * 0.5 + side_trim).round() as usize;
+            let top = (h as f32 * 0.30).round() as usize;
+            let dy_groove = (51.0 * k).round() as usize;
+            let bev_off = (2.0 * k).round().max(1.0) as usize;
+
+            // Внутренний тёмный фон таблички
+            for y in top..=(top + dy_groove + bev_off + 2) {
+                for x in raw_l..=raw_r {
+                    set(x, y, 16, 16, 18);
+                }
+            }
+            // Верхняя металлическая кромка толщиной 3 px
+            for dy in 0..3usize {
+                for x in raw_l..=raw_r {
+                    set(x, top + dy, 145, 138, 128);
+                }
+            }
+            // Нижний металлический буртик под тёмной канавкой
+            for dy in 0..2usize {
+                for x in raw_l..=raw_r {
+                    set(x, top + dy_groove + bev_off + dy, 130, 122, 114);
+                }
+            }
+            let cy = (top as f32 + 0.0258 * h as f32).round() as usize;
+            for i in 0..slots {
+                let slot_num = i + 1;
+                let cx = (cx_mid + (i as f32 - (slots as f32 - 1.0) * 0.5) * pitch).round() as usize;
+                // Золотая корона сверху слота (работает и на пустом, и на заполненном, и на `?`)
+                if crowns.contains(&slot_num) {
+                    let y0 = top.saturating_sub((0.003 * h as f32).round() as usize);
+                    let y1 = top + (0.008 * h as f32).round() as usize;
+                    let hx = (0.009 * h as f32).round().max(3.0) as usize;
+                    for y in y0..=y1 {
+                        for x in cx.saturating_sub(hx)..=(cx + hx) {
+                            set(x, y, 225, 190, 85);
+                        }
+                    }
+                }
+                if slot_num == known_slot {
+                    // Рисуем реальный шаблон `RemnantRuneFire` в масштабе `20*k`
+                    let half = 20.0 * k;
+                    let x0 = (cx as f32 - half).floor().max(0.0) as usize;
+                    let x1 = (cx as f32 + half).ceil().min(w as f32) as usize;
+                    let y0 = (cy as f32 - half).floor().max(0.0) as usize;
+                    let y1 = (cy as f32 + half).ceil().min(h as f32) as usize;
+                    for y in y0..y1 {
+                        let ty = (((y as f32 - (cy as f32 - half)) / (2.0 * half)) * TEMPLATE_SIZE as f32)
+                            .floor()
+                            .clamp(0.0, (TEMPLATE_SIZE - 1) as f32) as usize;
+                        for x in x0..x1 {
+                            let tx = (((x as f32 - (cx as f32 - half)) / (2.0 * half)) * TEMPLATE_SIZE as f32)
+                                .floor()
+                                .clamp(0.0, (TEMPLATE_SIZE - 1) as f32) as usize;
+                            let tv = fire.template[ty * TEMPLATE_SIZE + tx];
+                            if tv > 10 {
+                                let v = (80 + tv as i32 * 2).clamp(0, 255) as u8;
+                                set(x, y, (v / 3).max(20), ((v as u16 * 3 / 4) as u8).max(30), v);
+                            }
+                        }
+                    }
+                } else if unk_slot == Some(slot_num) {
+                    // Перекрытие (например, яркая полоска ХП по центру) -> должно стать Unknown, НЕ теряя корону!
+                    let hx = (12.0 * k).round().max(4.0) as usize;
+                    let hy = (4.0 * k).round().max(2.0) as usize;
+                    for y in cy.saturating_sub(hy)..=(cy + hy) {
+                        for x in cx.saturating_sub(hx)..=(cx + hx) {
+                            set(x, y, 40, 200, 50);
+                        }
+                    }
+                }
+            }
+            bgra
+        };
+
+        for &(w, h, slots) in &[
+            (1280usize, 720usize, 8usize),
+            (1920, 1080, 8),
+            (2560, 1440, 9),
+            (3840, 2160, 10),
+        ] {
+            // Короны: #2 (пустая!), #5 (заполненная Fire!), #7 (? с перекрытием!)
+            let bgra = draw_plaque(w, h, slots, &[2, 5, 7], 5, Some(7));
+            let f = Frame { w, h, bgra: &bgra };
+            let pls = find_plaques_geom(&f, &[]);
+            assert_eq!(pls.len(), 1, "{w}x{h} slots={slots}: expected 1 plaque, got {pls:?}");
+            assert_eq!(pls[0].slot_count, slots, "{w}x{h} slot_count");
+            let parsed = fill_plaque_slots(&f, &pls[0], &db).expect("fill_plaque_slots");
+            assert_eq!(parsed.slots.len(), slots, "{w}x{h} parsed.slots.len");
+            assert_eq!(parsed.powered, slots >= 7);
+            for (i, sl) in parsed.slots.iter().enumerate() {
+                let s = i + 1;
+                assert_eq!(sl.has_crown, matches!(s, 2 | 5 | 7), "{w}x{h} slot #{s} crown");
+                match s {
+                    5 => assert!(
+                        matches!(sl.rune, RuneMatch::Known { code_hash, .. } if code_hash == fire.code_hash),
+                        "{w}x{h} slot #5 expected Fire, got {:?}",
+                        sl.rune
+                    ),
+                    7 => assert!(
+                        matches!(sl.rune, RuneMatch::Unknown { .. }),
+                        "{w}x{h} slot #7 expected Unknown, got {:?}",
+                        sl.rune
+                    ),
+                    _ => assert!(
+                        matches!(sl.rune, RuneMatch::Empty),
+                        "{w}x{h} slot #{s} expected Empty, got {:?}",
+                        sl.rune
+                    ),
                 }
             }
         }

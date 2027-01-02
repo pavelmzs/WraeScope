@@ -987,8 +987,21 @@ fn worker_loop(
                         action,
                         ru,
                     );
+                    let fmt_list = |v: &[usize]| -> String {
+                        let inner: Vec<String> = v.iter().map(usize::to_string).collect();
+                        format!("[{}]", inner.join(","))
+                    };
+                    let unk_part = if diag.unknown.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" unk={}", fmt_list(&diag.unknown))
+                    };
+                    let lock_part = diag
+                        .locked
+                        .map(|l| format!(" lock={l}"))
+                        .unwrap_or_default();
                     let line = format!(
-                        "exped3 scan #{scan_seq} action={action:?} target={:?} plaques={} tab={} ink={} marks={}/{} raw={}/{} cap={} master={} tier={} shift={:?} matched={:?} pending={:?} outcome={} runes=[{}]",
+                        "exped3 scan #{scan_seq} action={action:?} target={:?} plaques={} tab={} ink={} marks={}/{} raw={}/{} cap={} master={} tier={} shift={:?} matched={:?} pending={:?} outcome={} slots={} crowns={} empty={}{}{} runes=[{}]",
                         diag.target,
                         diag.plaques,
                         diag.tab,
@@ -1004,6 +1017,11 @@ fn worker_loop(
                         diag.matched,
                         diag.pending,
                         diag.outcome,
+                        diag.slots,
+                        fmt_list(&diag.crowns),
+                        fmt_list(&diag.empty),
+                        unk_part,
+                        lock_part,
                         diag.runes.join(",")
                     );
                     log(&line);
@@ -1038,6 +1056,11 @@ fn worker_loop(
                                     "matched": diag.matched,
                                     "pending": diag.pending,
                                     "outcome": diag.outcome,
+                                    "slots": diag.slots,
+                                    "crowns": diag.crowns,
+                                    "empty": diag.empty,
+                                    "unknown": diag.unknown,
+                                    "locked": diag.locked,
                                     "runes": diag.runes,
                                     "cursor": [x - game_rect.left, y - game_rect.top],
                                     "w": shot.w,

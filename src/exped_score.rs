@@ -486,4 +486,44 @@ mod tests {
         assert!(!Relic::from_slots(&db, &[known, known, empty]).incomplete);
         check(&[], (0, 0, "D", 0, 0, 0));
     }
+
+    #[test]
+    fn empty_crowns_and_eight_slot_partial_never_fake_score_or_1000() {
+        let (db, _) = load_bytes(None);
+        let empty = SlotRune { kind: SlotKind::Empty, has_crown: false };
+        let empty_crown = SlotRune { kind: SlotKind::Empty, has_crown: true };
+        let unk_crown = SlotRune { kind: SlotKind::Unknown, has_crown: true };
+        let r1 = SlotRune { kind: SlotKind::Known(db.get_by_code("RemnantRuneOpulent").unwrap().code_hash), has_crown: false };
+        let r2 = SlotRune { kind: SlotKind::Known(db.get_by_code("RemnantRareRuneBond").unwrap().code_hash), has_crown: true };
+
+        // Полностью пустой реликт с пустой короной -> 0 баллов, incomplete, has_waves=false
+        let all_empty = evaluate(&[Relic::from_slots(&db, &[empty, empty_crown, empty, empty])]);
+        assert!(all_empty.incomplete && !all_empty.has_waves);
+        assert_eq!((all_empty.x100, all_empty.loot_score, all_empty.danger_score), (0, 0, 0));
+
+        // 8-слотовый камень с 2 коронами (пустая на #3 + заполненная на #6) -> incomplete, без фейкового балла
+        let eight_partial = evaluate(&[Relic::from_slots(
+            &db,
+            &[empty, empty, empty_crown, empty, empty, r2, empty, empty],
+        )]);
+        assert!(eight_partial.incomplete && !eight_partial.has_waves);
+        assert_eq!((eight_partial.x100, eight_partial.loot_score, eight_partial.danger_score), (0, 0, 0));
+
+        // 8-слотовый камень с 2 заполненными рунами + пустой короной в хвосте -> incomplete и < 1000 даже поверх идеальной цепи B
+        let mut b = chain(&db, B);
+        b.push(Relic::from_slots(
+            &db,
+            &[r1, r2, empty, empty, empty, empty_crown, empty, empty],
+        ));
+        let with_empty_crown = evaluate(&b);
+        assert!(with_empty_crown.incomplete);
+        assert!(with_empty_crown.loot_score < 1000);
+
+        // `?` с короной в цепочке B тоже даёт incomplete и запрещает 1000
+        let mut b2 = chain(&db, B);
+        b2.push(Relic::from_slots(&db, &[unk_crown, r1, r2]));
+        let with_unk_crown = evaluate(&b2);
+        assert!(with_unk_crown.incomplete);
+        assert!(with_unk_crown.loot_score < 1000);
+    }
 }

@@ -194,9 +194,14 @@ enum BtnId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HoverRune {
     Tool(BtnId),
-    Known(u64, bool /*powered*/),
-    Unknown(bool /*has_crown*/),
-    Empty(bool /*has_crown*/),
+    Known { hash: u64, powered: bool, slot: Option<u8>, locked: bool },
+    Unknown { has_crown: bool, slot: Option<u8> },
+    Empty { has_crown: bool, slot: Option<u8> },
+}
+
+fn draw_crown_cap(c: &Canvas, x: f32, y: f32, size: f32, scale: f32, color: Color) {
+    c.fill(Rect::new(x + size * 0.5 - 5.5 * scale, y - 2.0 * scale, 11.0 * scale, 2.8 * scale), 1.4 * scale, color);
+    c.fill(Rect::new(x + size * 0.5 - 1.5 * scale, y - 3.6 * scale, 3.0 * scale, 2.0 * scale), 1.0 * scale, color);
 }
 
 struct Strip {
@@ -859,7 +864,7 @@ impl ExpedOverlay {
                     if let Some(def) = self.db.get_by_hash(hash) {
                         c.image(&def.sprite, x + 2.0 * scale, y + 2.0 * scale, size - 4.0 * scale, 1.0);
                     }
-                    c.fill(Rect::new(x + size / 2.0 - 5.0 * scale, y - 2.0 * scale, 10.0 * scale, 3.0 * scale), 1.5, border);
+                    draw_crown_cap(&c, x, y, size, scale, border);
                     if n > 1 {
                         if mini { next += Strip::BADGE * scale; }
                         let bw = if n < 10 { 12.0 } else { 17.0 } * scale;
@@ -868,15 +873,28 @@ impl ExpedOverlay {
                         c.fill(badge, 4.0 * scale, DUP_RED);
                         c.text(&n.to_string(), Font { size: 9.5 * scale, ..F_BADGE }, badge, Align::Center, false, Color(0xffffff, 1.0));
                     }
-                    HoverRune::Known(hash, false)
+                    HoverRune::Known { hash, powered: false, slot: None, locked: false }
                 } else {
-                    let (rune, label) = if i == view.crowns.known.len() && view.crowns.unknown_crowns > 0 {
-                        (HoverRune::Unknown(true), format!("? {}", view.crowns.unknown_crowns))
+                    let is_unk = i == view.crowns.known.len() && view.crowns.unknown_crowns > 0;
+                    let (rune, label, fill_col, txt_col) = if is_unk {
+                        (
+                            HoverRune::Unknown { has_crown: true, slot: None },
+                            format!("?{}", view.crowns.unknown_crowns),
+                            Color(0x251E14, 0.96),
+                            WARN_AMBER,
+                        )
                     } else {
-                        (HoverRune::Empty(true), format!("○ {}", view.crowns.empty_crowns))
+                        (
+                            HoverRune::Empty { has_crown: true, slot: None },
+                            format!("○{}", view.crowns.empty_crowns),
+                            Color(0x2B2313, 0.96),
+                            GOLD,
+                        )
                     };
-                    c.stroke(tile, 4.0, 1.0, DIM);
-                    c.text(&label, F_BADGE, tile, Align::Center, false, TEXT);
+                    c.fill(tile, 4.0 * scale, fill_col);
+                    c.stroke(tile, 4.0 * scale, (1.4 * scale).max(1.0), GOLD);
+                    draw_crown_cap(&c, x, y, size, scale, GOLD);
+                    c.text(&label, Font { size: (9.5 * scale).max(8.0), ..F_BADGE }, tile, Align::Center, false, txt_col);
                     rune
                 };
                 self.hits_rune.push(HitRune { rect: tile, rune, has_crown: true, from_summary: true });
@@ -934,7 +952,7 @@ impl ExpedOverlay {
             c.push_clip(list_r);
 
             let hovered_sum_hash = match self.hover_rune {
-                Some((HoverRune::Known(h, _), _, true, _)) => Some(h),
+                Some((HoverRune::Known { hash, .. }, _, true, _)) => Some(hash),
                 _ => None,
             };
 
@@ -1036,22 +1054,49 @@ impl ExpedOverlay {
                                 let mut rx = rr.x + 42.0;
                                 let ry = rr.y + 6.0;
                                 let gap = if st.runes.len() >= 10 { 4.0 } else { GAP };
-                                for sl in &st.runes {
+                                for (slot_idx, sl) in st.runes.iter().enumerate() {
+                                    let slot_num = Some((slot_idx + 1) as u8);
+                                    let is_locked = st.locked_slot == Some(slot_idx);
                                     let sr = Rect::new(rx, ry, ICON_SZ, ICON_SZ);
                                     let is_dup_crown = !grey && sl.has_crown && matches!(sl.kind, SlotKind::Known(h) if view.dup_hashes.contains(&h));
+                                    let is_empty_crown = !grey && sl.has_crown && sl.kind == SlotKind::Empty;
+                                    let is_unk_crown = !grey && sl.has_crown && sl.kind == SlotKind::Unknown;
                                     let bd = if grey {
                                         FAINT
                                     } else if is_dup_crown {
                                         DUP_RED
                                     } else if sl.has_crown {
                                         GOLD
+                                    } else if sl.kind == SlotKind::Empty {
+                                        Color(0x292E39, 1.0)
                                     } else {
                                         LINE
                                     };
-                                    c.fill(sr, 4.0, Color(0x121418, 0.9));
-                                    c.stroke(sr, 4.0, if is_dup_crown { 1.8 } else { 1.0 }, bd);
+                                    let fill_col = if is_empty_crown {
+                                        Color(0x2B2313, 0.96)
+                                    } else if is_unk_crown {
+                                        Color(0x251E14, 0.94)
+                                    } else if sl.kind == SlotKind::Empty {
+                                        Color(0x111317, 0.72)
+                                    } else {
+                                        Color(0x121418, 0.9)
+                                    };
+                                    let stroke_w = if is_dup_crown {
+                                        1.8
+                                    } else if is_empty_crown {
+                                        1.6
+                                    } else if sl.has_crown && !grey {
+                                        1.4
+                                    } else {
+                                        1.0
+                                    };
+                                    c.fill(sr, 4.0, fill_col);
+                                    c.stroke(sr, 4.0, stroke_w, bd);
                                     if sl.has_crown && !grey {
-                                        c.fill(Rect::new(rx + ICON_SZ * 0.5 - 5.0, ry - 2.0, 10.0, 3.0), 1.5, bd);
+                                        draw_crown_cap(&c, rx, ry, ICON_SZ, 1.0, bd);
+                                    }
+                                    if is_locked && !grey && matches!(sl.kind, SlotKind::Known(_)) {
+                                        c.fill(Rect::new(rx + ICON_SZ * 0.5 - 4.0, ry + ICON_SZ - 1.0, 8.0, 2.0), 1.0, RUNE_TEAL);
                                     }
                                     let hv = match sl.kind {
                                         SlotKind::Known(h) => {
@@ -1059,15 +1104,21 @@ impl ExpedOverlay {
                                                 let spr = if grey { &def.sprite_grey } else { &def.sprite };
                                                 c.image(spr, sr.x + 1.0, sr.y + 1.0, sr.w - 2.0, if grey { 0.85 } else { 1.0 });
                                             }
-                                            HoverRune::Known(h, st.powered)
+                                            HoverRune::Known { hash: h, powered: st.powered, slot: slot_num, locked: is_locked }
                                         }
                                         SlotKind::Unknown => {
                                             c.text("?", F_BADGE, sr, Align::Center, false, if grey { FAINT } else { WARN_AMBER });
-                                            HoverRune::Unknown(sl.has_crown)
+                                            HoverRune::Unknown { has_crown: sl.has_crown, slot: slot_num }
                                         }
                                         SlotKind::Empty => {
-                                            c.text("○", F_SMALL, sr, Align::Center, false, FAINT);
-                                            HoverRune::Empty(sl.has_crown)
+                                            if is_empty_crown {
+                                                let ring = Rect::new(sr.x + 7.5, sr.y + 7.5, sr.w - 15.0, sr.h - 15.0);
+                                                c.stroke(ring, ring.w * 0.5, 1.6, GOLD);
+                                            } else {
+                                                let ring = Rect::new(sr.x + 9.5, sr.y + 9.5, sr.w - 19.0, sr.h - 19.0);
+                                                c.stroke(ring, ring.w * 0.5, 1.1, FAINT);
+                                            }
+                                            HoverRune::Empty { has_crown: sl.has_crown, slot: slot_num }
                                         }
                                     };
                                     if sr.y + sr.h >= list_r.y && sr.y <= list_r.y + list_r.h {
@@ -1182,7 +1233,7 @@ impl ExpedOverlay {
 
         let (title, badge, blocks): (String, Option<String>, Vec<(String, String, Color)>) = match hv {
             HoverRune::Tool(id) => (self.tool_label(id, ru).unwrap_or_default().into(), None, vec![]),
-            HoverRune::Known(h, powered) => {
+            HoverRune::Known { hash: h, powered, slot, locked } => {
                 if let Some(def) = self.db.get_by_hash(h) {
                     let mut b = vec![
                         (
@@ -1200,32 +1251,56 @@ impl ExpedOverlay {
                     if !pl.is_empty() {
                         b.push((if ru { "Игрок" } else { "Player" }.into(), pl.into(), RUNE_TEAL));
                     }
-                    let bd = if has_crown {
-                        Some(if ru { "Золотая корона (переносится)" } else { "Gold crown (carried)" }.into())
-                    } else {
-                        None
+                    let bd = match (has_crown, locked) {
+                        (true, true) => Some(if ru { "Золотая корона · Фиксированная руна" } else { "Gold crown · Fixed rune" }.into()),
+                        (true, false) => Some(if ru { "Золотая корона (переносится)" } else { "Gold crown (carried)" }.into()),
+                        (false, true) => Some(if ru { "Фиксированная руна" } else { "Fixed rune" }.into()),
+                        (false, false) => None,
                     };
-                    (def.name(ru).into(), bd, b)
+                    let name = match slot {
+                        Some(s) => format!("#{s} · {}", def.name(ru)),
+                        None => def.name(ru).into(),
+                    };
+                    (name, bd, b)
                 } else {
                     ("?".into(), None, vec![])
                 }
             }
-            HoverRune::Unknown(hc) => (
-                if ru { "Не распознана" } else { "Unrecognized rune" }.into(),
-                if hc { Some(if ru { "Золотая корона" } else { "Gold crown" }.into()) } else { None },
+            HoverRune::Unknown { has_crown: hc, slot } => (
+                match slot {
+                    Some(s) => if ru { format!("Слот #{s} · Не распознана") } else { format!("Slot #{s} · Unrecognized rune") },
+                    None => if ru { "Нераспознанные короны" } else { "Unrecognized crowns" }.into(),
+                },
+                if hc { Some(if ru { "Золотая корона (переносится)" } else { "Gold crown (carried)" }.into()) } else { None },
                 vec![(
                     String::new(),
-                    if ru { "Возможно перекрыта эффектом или курсором." } else { "May be occluded by VFX or cursor." }.into(),
+                    if hc {
+                        if ru { "Корона сохранена. Повторите снимок без перекрытия." } else { "Crown preserved. Rescan without occlusion." }
+                    } else if ru {
+                        "Возможно перекрыта эффектом или курсором."
+                    } else {
+                        "May be occluded by VFX or cursor."
+                    }.into(),
                     DIM,
                 )],
             ),
-            HoverRune::Empty(hc) => (
-                if ru { "Пустой слот" } else { "Empty slot" }.into(),
-                if hc { Some(if ru { "Золотая корона" } else { "Gold crown" }.into()) } else { None },
+            HoverRune::Empty { has_crown: hc, slot } => (
+                match (slot, hc) {
+                    (Some(s), true) => if ru { format!("Слот #{s} · Пустой (корона)") } else { format!("Slot #{s} · Empty (crown)") },
+                    (Some(s), false) => if ru { format!("Слот #{s} · Пустой слот") } else { format!("Slot #{s} · Empty slot") },
+                    (None, _) => if ru { "Пустые слоты с короной" } else { "Empty crown slots" }.into(),
+                },
+                if hc { Some(if ru { "Золотая корона (переносится)" } else { "Gold crown (carried)" }.into()) } else { None },
                 vec![(
                     String::new(),
-                    if ru { "Рецепт ещё не выбран на ремнанте." } else { "Recipe not yet selected on remnant." }.into(),
-                    DIM,
+                    if hc {
+                        if ru { "Сюда встанет переносимая руна при выборе рецепта." } else { "The rune placed here by a recipe will carry over." }
+                    } else if ru {
+                        "Рецепт ещё не выбран на ремнанте."
+                    } else {
+                        "Recipe not yet selected on remnant."
+                    }.into(),
+                    if hc { TEXT } else { DIM },
                 )],
             ),
         };
@@ -1633,4 +1708,52 @@ fn expedition_panel_modes() {
     v.crowns = Default::default();
     panel.draw_panel();
     assert!(panel.hits_btn.iter().any(|b| b.id == BtnId::Undo && b.enabled));
+}
+
+#[cfg(test)]
+#[test]
+fn expedition_panel_renders_empty_and_unknown_crowns_left_to_right() {
+    use crate::exped::{ExpedState, Mine, SlotRune, StoneEntry};
+    let (db, _) = crate::exped_db::load_bytes(None);
+    let known_h = db.runes[0].code_hash;
+    let mut view = ExpedState::new().view();
+    view.mode = ExpedMode::Armed;
+    view.mine_count = 1;
+    view.crowns.known.push((known_h, 1));
+    view.crowns.empty_crowns = 1;
+    view.crowns.unknown_crowns = 1;
+    view.crowns.total_crowns = 3;
+    let slots = vec![
+        SlotRune { kind: SlotKind::Empty, has_crown: false },
+        SlotRune { kind: SlotKind::Empty, has_crown: true },
+        SlotRune { kind: SlotKind::Known(known_h), has_crown: true },
+        SlotRune { kind: SlotKind::Unknown, has_crown: true },
+    ];
+    let st = StoneEntry::new(slots, false, false);
+    view.mines.push(Mine { seq: 1, kind: MineKind::Normal(vec![st]) });
+
+    let cfg = ExpedCfg { lang: ExpedLang::Ru, ..Default::default() };
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut panel = ExpedOverlay::new(Arc::new(db), cfg, DisplayCfg::default(), Box::new(move |cmd| { let _ = tx.send(cmd); }));
+    panel.layout.area = (0, 0, 1920, 1080);
+    panel.collapsed = false;
+    panel.score = Some(score::evaluate_mines(&panel.db, &view.mines));
+    panel.view = Some(view);
+    panel.draw_panel();
+
+    let row_hits: Vec<_> = panel.hits_rune.iter().filter(|h| !h.from_summary).collect();
+    assert_eq!(row_hits.len(), 4);
+    for w in row_hits.windows(2) {
+        assert!(w[0].rect.x < w[1].rect.x, "slots must be ordered left-to-right");
+    }
+    assert_eq!(row_hits[0].rune, HoverRune::Empty { has_crown: false, slot: Some(1) });
+    assert_eq!(row_hits[1].rune, HoverRune::Empty { has_crown: true, slot: Some(2) });
+    assert!(row_hits[1].has_crown);
+    assert_eq!(row_hits[2].rune, HoverRune::Known { hash: known_h, powered: false, slot: Some(3), locked: false });
+    assert!(row_hits[2].has_crown);
+    assert_eq!(row_hits[3].rune, HoverRune::Unknown { has_crown: true, slot: Some(4) });
+    assert!(row_hits[3].has_crown);
+
+    let sum_hits: Vec<_> = panel.hits_rune.iter().filter(|h| h.from_summary).collect();
+    assert_eq!(sum_hits.len(), 3); // known + unknown_crowns + empty_crowns
 }

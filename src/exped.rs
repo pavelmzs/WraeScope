@@ -91,20 +91,37 @@ pub struct StoneEntry {
     /// `None`, если хотя бы один слот `Unknown` — авто-дедуп `DuplicateGrey` запрещён!
     pub sig: Option<StoneSig>,
     pub by_ellipse_fallback: bool,
+    /// 0-based индекс известной фиксированной (заблокированной) руны до выбора рецепта.
+    pub locked_slot: Option<usize>,
     /// Ручной переключатель на самой записи камня (не сбрасывается при добавлении копий).
     pub manual_override: Option<bool>,
     /// Автоматически определён как 1-в-1 повтор более раннего активного камня.
     pub is_auto_dup: bool,
 }
 
+fn infer_locked_slot(runes: &[SlotRune]) -> Option<usize> {
+    let mut known_idx = None;
+    let mut has_empty = false;
+    for (i, sl) in runes.iter().enumerate() {
+        match sl.kind {
+            SlotKind::Empty => has_empty = true,
+            SlotKind::Known(_) if known_idx.is_none() => known_idx = Some(i),
+            _ => return None,
+        }
+    }
+    has_empty.then_some(known_idx).flatten()
+}
+
 impl StoneEntry {
     pub fn new(runes: Vec<SlotRune>, powered: bool, by_ellipse_fallback: bool) -> Self {
         let sig = build_sig(&runes, powered);
+        let locked_slot = infer_locked_slot(&runes);
         Self {
             runes,
             powered,
             sig,
             by_ellipse_fallback,
+            locked_slot,
             manual_override: None,
             is_auto_dup: false,
         }
@@ -118,6 +135,71 @@ impl StoneEntry {
     #[inline]
     pub fn is_grey_dup(&self) -> bool {
         !self.effective_active()
+    }
+
+    /// 1-based индексы всех слотов с золотой короной (включая пустые и `?`), слева направо.
+    pub fn crown_slots(&self) -> Vec<usize> {
+        self.runes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.has_crown.then_some(i + 1))
+            .collect()
+    }
+
+    /// 1-based индексы всех пустых слотов (`Empty`), слева направо.
+    pub fn empty_slots(&self) -> Vec<usize> {
+        self.runes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.kind == SlotKind::Empty).then_some(i + 1))
+            .collect()
+    }
+
+    /// 1-based индексы всех нераспознанных слотов (`?`), слева направо.
+    pub fn unknown_slots(&self) -> Vec<usize> {
+        self.runes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (s.kind == SlotKind::Unknown).then_some(i + 1))
+            .collect()
+    }
+
+    /// 1-based индекс известной фиксированной (заблокированной) руны.
+    pub fn locked_slot_1based(&self) -> Option<usize> {
+        self.locked_slot
+            .filter(|&i| i < self.runes.len())
+            .map(|i| i + 1)
+    }
+
+    /// Неполный реликт: невалидное число слотов, есть `?`, есть пустая корона,
+    /// `< 2` непустых слотов или пустой слот перед заполненным.
+    pub fn is_incomplete(&self) -> bool {
+        if !(2..=10).contains(&self.runes.len()) {
+            return true;
+        }
+        if self
+            .runes
+            .iter()
+            .any(|s| s.kind == SlotKind::Unknown || (s.has_crown && s.kind == SlotKind::Empty))
+        {
+            return true;
+        }
+        let non_empty = self
+            .runes
+            .iter()
+            .filter(|s| s.kind != SlotKind::Empty)
+            .count();
+        if non_empty < 2 {
+            return true;
+        }
+        let last_non_empty = self
+            .runes
+            .iter()
+            .rposition(|s| s.kind != SlotKind::Empty)
+            .unwrap();
+        self.runes[..=last_non_empty]
+            .iter()
+            .any(|s| s.kind == SlotKind::Empty)
     }
 }
 
@@ -353,9 +435,14 @@ impl ExpedState {
             };
             for st in stones {
                 if st.sig == Some(old_sig) {
+                    let prev_lock = st.locked_slot.and_then(|li| match (st.runes.get(li), new_runes.get(li)) {
+                        (Some(a), Some(b)) if matches!(a.kind, SlotKind::Known(_)) && a.kind == b.kind => Some(li),
+                        _ => None,
+                    });
                     st.runes = new_runes.to_vec();
                     st.powered = powered;
                     st.sig = Some(new_sig);
+                    st.locked_slot = infer_locked_slot(&st.runes).or(prev_lock);
                     updated = true;
                 }
             }
@@ -811,9 +898,14 @@ impl ExpedState {
         for &(mi, si, _) in &matches {
             if let MineKind::Normal(stones) = &mut s.mines[mi].kind {
                 let st = &mut stones[si];
+                let prev_lock = st.locked_slot.and_then(|li| match (st.runes.get(li), runes.get(li)) {
+                    (Some(a), Some(b)) if matches!(a.kind, SlotKind::Known(_)) && a.kind == b.kind => Some(li),
+                    _ => None,
+                });
                 st.runes = runes.to_vec();
                 st.powered = powered;
                 st.sig = new_sig;
+                st.locked_slot = infer_locked_slot(&st.runes).or(prev_lock);
             }
         }
         s.last_touched_sec = now_sec;
@@ -1291,5 +1383,67 @@ mod tests {
         assert!(!v4.crowns.known.iter().any(|&(h, _)| h == 100));
         assert!(v4.crowns.known.iter().any(|&(h, c)| h == 200 && c == 1));
         assert!(v4.crowns.known.iter().any(|&(h, c)| h == 202 && c == 1));
+    }
+
+    #[test]
+    fn stone_entry_preserves_slot_order_empty_crowns_unknown_crowns_and_lock() {
+        // 8-слотовый камень: 2 короны (слот #3 пустой с короной, слот #6 заполненный с короной) + 1 фиксированная руна (#6)
+        let eight = stone(
+            &[
+                (SlotKind::Empty, false),
+                (SlotKind::Empty, false),
+                (SlotKind::Empty, true),
+                (SlotKind::Empty, false),
+                (SlotKind::Empty, false),
+                (SlotKind::Known(600), true),
+                (SlotKind::Empty, false),
+                (SlotKind::Empty, false),
+            ],
+            true,
+        );
+        assert_eq!(eight.runes.len(), 8);
+        assert_eq!(eight.crown_slots(), vec![3, 6]);
+        assert_eq!(eight.empty_slots(), vec![1, 2, 3, 4, 5, 7, 8]);
+        assert!(eight.unknown_slots().is_empty());
+        assert_eq!(eight.locked_slot_1based(), Some(6));
+        assert!(eight.is_incomplete());
+        assert_eq!(eight.sig.unwrap().crown_mask, (1 << 2) | (1 << 5));
+
+        // `?` с короной не теряет корону и индекс слота
+        let unk = stone(
+            &[
+                (SlotKind::Known(10), false),
+                (SlotKind::Unknown, true),
+                (SlotKind::Empty, true),
+                (SlotKind::Known(20), false),
+            ],
+            false,
+        );
+        assert_eq!(unk.crown_slots(), vec![2, 3]);
+        assert_eq!(unk.empty_slots(), vec![3]);
+        assert_eq!(unk.unknown_slots(), vec![2]);
+        assert_eq!(unk.locked_slot_1based(), None);
+        assert!(unk.is_incomplete());
+        assert!(unk.sig.is_none());
+
+        // Прогон через ExpedState::view() сохраняет порядок слотов и счётчики корон
+        let mut st = ExpedState::new();
+        st.on_zone_event(ZoneEvent::Entered(z("ExpeditionLogBook_Tundra", 77)), 10);
+        st.toggle(10);
+        st.on_counter_poll(15, 11);
+        st.on_click_resolved(14, vec![ResolvedMine::Stones(vec![eight.clone()])], false, 12);
+        st.on_click_resolved(13, vec![ResolvedMine::Stones(vec![unk.clone()])], false, 13);
+        let v = st.view();
+        assert_eq!(v.crowns.known, vec![(600, 1)]);
+        assert_eq!(v.crowns.empty_crowns, 2);
+        assert_eq!(v.crowns.unknown_crowns, 1);
+        assert_eq!(v.crowns.total_crowns, 4);
+        let MineKind::Normal(s0) = &v.mines[0].kind else { panic!() };
+        assert_eq!(s0[0].runes, eight.runes);
+        assert_eq!(s0[0].crown_slots(), vec![3, 6]);
+        assert_eq!(s0[0].locked_slot_1based(), Some(6));
+        let MineKind::Normal(s1) = &v.mines[1].kind else { panic!() };
+        assert_eq!(s1[0].runes, unk.runes);
+        assert_eq!(s1[0].crown_slots(), vec![2, 3]);
     }
 }
