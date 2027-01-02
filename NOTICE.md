@@ -1,3 +1,7 @@
+WraeMap 2.1.1 — Required Notice: Copyright © 2027 pavelmzs. [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/). Условия использования названия и логотипа приведены в [лицензии WraeMap](https://github.com/pavelmzs/WraeScope/blob/beta/crates/wraemap/LICENSE).
+
+---
+
 Шаблоны строк, русские имена и ID статов trade2 (`data/pack.bin`), а также тестовые предметы (`src/samples_*.txt`)
 взяты из проекта Exiled Exchange 2: https://github.com/Kvan7/Exiled-Exchange-2
 

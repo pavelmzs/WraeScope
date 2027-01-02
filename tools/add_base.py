@@ -6,7 +6,7 @@
 Русские слова взяты из repoe-fork/poe2, коды из trade2. Повторный запуск ничего не меняет.
 build_data.py вызывает его сам.
 """
-import json, re
+import json, re, struct
 
 from add_uniques import ROOT, fnv, norm, read, write
 
@@ -22,9 +22,20 @@ def run():
     extra = json.loads((ROOT / "tools/base_extra.json").read_text("utf8"))
     line = lambda off: text[off:text.index(b"\n", off)].decode("utf8").split("\t")
 
+    seen = {}
+    pos = 0
+    while pos < len(text):
+        end = text.index(b"\n", pos) + 1
+        seen.setdefault(bytes(text[pos:end]), pos)
+        pos = end
+
     def put(*cols):
+        raw_line = ("\t".join(str(c).replace("\t", " ").replace("\n", "\\n") for c in cols) + "\n").encode("utf8")
+        if raw_line in seen:
+            return seen[raw_line]
         off = len(text)
-        text.extend(("\t".join(str(c).replace("\n", "\\n") for c in cols) + "\n").encode("utf8"))
+        text.extend(raw_line)
+        seen[raw_line] = off
         return off
 
     # ---------------------------------------------------------------- вещи
@@ -92,9 +103,27 @@ def run():
         at = put(st[0], st[1], ru, st[3])
         match = [(m[0], at, *m[2:]) if m[1] == off else m for m in match]
 
-    if (len(match), len(rows)) != was or fresh:
+    # ---------------------------------------------------------------- metadata -> имя (для почасовой биржи GGG)
+    n_tier, n_meta, conds = counts
+    tier_bytes = tail[:n_tier * 16]
+    meta_bytes = tail[n_tier * 16:]
+    assert len(meta_bytes) == n_meta * 16, f"неожиданный хвост pack.bin после meta: {len(meta_bytes)} != {n_meta * 16}"
+    meta = {h: off for h, off, _ in (struct.unpack_from("<QII", meta_bytes, i * 16) for i in range(n_meta))}
+    meta_added = 0
+    for k, name in sorted(extra.get("meta", {}).items()):
+        h = fnv(k)
+        cur = meta.get(h)
+        if cur is not None and line(cur)[0] == name:
+            continue
+        meta[h] = put(name)
+        meta_added += 1
+    if meta_added:
+        tail = tier_bytes + b"".join(struct.pack("<QII", h, off, 0) for h, off in sorted(meta.items()))
+        counts = (n_tier, len(meta), conds)
+
+    if (len(match), len(rows)) != was or fresh or meta_added:
         write(text, match, rows, tail, counts)
-    print(f"дописано или исправлено: вещей {fresh}, свойств {new}, слов {words}")
+    print(f"дописано или исправлено: вещей {fresh}, свойств {new}, слов {words}, metadata {meta_added}")
 
 
 if __name__ == "__main__":

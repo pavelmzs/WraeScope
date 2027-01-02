@@ -315,6 +315,15 @@ for b in bases:
 meta = {}
 for k, v in js(SITE / "cache_metadata.json")["by_meta"].items():
     meta[fnv(k)] = put(v["name"])
+if (SITE / "item_names.json").is_file():
+    known_en = {norm(ref) for _, ref in known}
+    for k, name in js(SITE / "item_names.json").items():
+        if not isinstance(name, str) or not name or k.startswith("Metadata/Items/Gem/"):
+            continue
+        if "[DNT" in name or "UNUSED" in name or name.startswith("Coming Soon"):
+            continue
+        if norm(name) in known_en or name.startswith("Thaumaturgic Flux (Level ") or fnv(k) in meta:
+            meta[fnv(k)] = put(name)
 for b in bases:
     meta.setdefault(fnv(b["id"]), put(b["name"]))
 

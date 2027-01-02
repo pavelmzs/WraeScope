@@ -7,6 +7,94 @@ fn samples(s: &'static str) -> Vec<(&'static str, &'static str)> {
 const EN: &str = include_str!("samples_en.txt");
 const RU: &str = include_str!("samples_ru.txt");
 
+fn check_unrevealed(pack: &Pack, text: &str, count: u8) -> Item {
+    let it = parse(pack, text).unwrap();
+    assert_eq!(it.unrevealed, count);
+    let p = plan(pack, &it, 0.1, None);
+    for level in 0..=2 {
+        let q = p.query(&it, &Shop::default(), level);
+        let mut seen = 0;
+        for group in q["query"]["stats"].as_array().unwrap() {
+            for f in group["filters"].as_array().unwrap() {
+                assert_ne!(f["id"], "pseudo.pseudo_number_of_desecrated_mods");
+                if f["id"] == "pseudo.pseudo_number_of_unrevealed_mods" {
+                    assert_eq!(group["type"], "and");
+                    assert_eq!(f["value"], serde_json::json!({"min": count}));
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, usize::from(count > 0), "{q}");
+    }
+    it
+}
+
+#[test]
+fn unrevealed_lot_shows_own_count_or_search_minimum() {
+    use crate::lot::Lot;
+    let jewel = Lot::read(&serde_json::json!({
+        "veiledMods": [{"image":"a"}, {"image":"b"}, {"image":"c"}, {"image":"d"}, {"image":"e"}]
+    }));
+    assert_eq!(jewel.unrevealed_label(4).as_deref(), Some("5"));
+    let partial = Lot::read(&serde_json::json!({
+        "explicitMods": [{"flags":{"veiled":true}}, {"description":"Desecrated Suffix"}],
+        "veiledMods": [{}, {}],
+        "desecratedMods": [{"description":"+12 to Strength", "flags":{"desecrated":true}}]
+    }));
+    assert_eq!(partial.unrevealed_label(2).as_deref(), Some("2"));
+    assert_eq!(partial.mods.len(), 1);
+    assert_eq!(partial.mods[0].text, "+12 to Strength");
+    let plain = Lot::read(&serde_json::json!({"desecratedMods": [{"description":"+12 to Strength"}]}));
+    assert_eq!(plain.unrevealed_label(0), None);
+    assert_eq!(Lot::default().unrevealed_label(4).as_deref(), Some("≥4"));
+}
+
+#[test]
+fn unrevealed_heart_counts_and_excludes_unique_prices() {
+    use crate::uniq::{estimate_unique, sight, Quote, QuoteV2, Quotes};
+    let pack = Pack::load();
+    let mut quotes = Quotes::default();
+    let v2 = QuoteV2 { checked: 10000, snap_div: 300.0, total: 30, sellers: 10, clean: true, ..Default::default() };
+    quotes.put("L", "Heart of the Well", Quote { low: 1.0, high: 1.0, when: 10000, v2: Some(v2), ..Default::default() });
+    let mut found = crate::trade::Found::default();
+    found.total = 6;
+    found.list = (1..=6).map(|n| Listing { ex: Some(n as f32), amount: n as f32, currency: "exalted".into(), seller: n.to_string(), ..Default::default() }).collect();
+    let ordinary = parse(&pack, "Item Class: Jewels\nRarity: Unique\nHeart of the Well\nDiamond\n--------\nItem Level: 73\n").unwrap();
+    let p = plan(&pack, &ordinary, 0.1, None);
+    assert!(estimate_unique(&pack, &quotes, "L", &p, &ordinary, 300.0, 10100).is_some());
+    assert!(sight(&p, &ordinary, &Shop::default(), &found, None).is_some());
+    for source in [EN, RU] {
+        let five = samples(source).into_iter().find(|(n, _)| *n == "HeartOfTheWell").unwrap().1;
+        check_unrevealed(&pack, five, 5);
+        let four = five[..five.rfind('{').unwrap()].replace("Veiled", "");
+        let localized = four.replace("Desecrated Prefix", "Очернённый префикс").replace("Desecrated Suffix", "Очерненный суффикс");
+        for text in [four, localized] {
+            let it = check_unrevealed(&pack, &text, 4);
+            assert_eq!(it.unique_en.as_deref(), Some("Heart of the Well"));
+            assert!(!it.unidentified);
+            let p = plan(&pack, &it, 0.1, None);
+            assert!(estimate_unique(&pack, &quotes, "L", &p, &it, 300.0, 10100).is_none());
+            assert!(sight(&p, &it, &Shop::default(), &found, None).is_none());
+        }
+    }
+}
+
+#[test]
+fn unrevealed_partial_keeps_revealed_stats() {
+    let pack = Pack::load();
+    let base = "Item Class: Jewels\nRarity: Unique\nHeart of the Well\nDiamond\n--------\nItem Level: 80\n--------\n";
+    let revealed = "{ Desecrated Unique Modifier }\n+12 to Strength\n{ Desecrated Unique Modifier }\n+15 to Dexterity\n";
+    let pending = "{ Prefix Modifier \"\" }\nDesecrated Prefix\n{ Suffix Modifier \"\" }\nDesecrated Suffix\n";
+    let partial = check_unrevealed(&pack, &format!("{base}{revealed}{pending}"), 2);
+    let full = check_unrevealed(&pack, &format!("{base}{revealed}"), 0);
+    let query = |it: &Item| plan(&pack, it, 0.1, None).query(it, &Shop::default(), 0);
+    let q = query(&partial);
+    let filters = q["query"]["stats"][0]["filters"].as_array().unwrap();
+    assert_eq!(filters.iter().filter(|f| f["id"].as_str().unwrap().starts_with("explicit.")).count(), 2, "{q}");
+    assert_eq!(query(&full)["query"]["stats"][0]["filters"][0]["id"], "pseudo.pseudo_total_attributes");
+    check_unrevealed(&pack, &format!("{base}Desecrated Prefix\nDesecrated Suffix\n"), 2);
+}
+
 fn draw(pl: &Plan) {
     for r in &pl.rows {
         let t = r.tier.map_or(String::new(), |t| format!("{}{}", match r.suffix { Some(true) => "S", Some(false) => "P", _ => "T" }, t.0));
@@ -126,6 +214,7 @@ fn limiter_never_exceeds() {
 fn market_from_site_and_cache() {
     let p = Pack::load();
     let m = Market::from_site(r#"{"league":"L","latest_epoch":1798059600,"items":[{"id":"x","name":"Divine Orb","category":"currency","icon":"","price_ex":327.77,"price_div":1.0,"total_vol_ex":1,"max_stock_ex":2},{"id":"y","name":"Chaos Orb","price_ex":13.85}]}"#.as_bytes()).unwrap();
+    assert!(!m.fallback);
     assert_eq!(m.to_ex(&p, 2.0, "divine"), Some(655.54));
     assert_eq!(m.to_ex(&p, 3.0, "exalted"), Some(3.0));
     let c = Market::from_bytes(&m.to_bytes()).unwrap();
@@ -145,6 +234,36 @@ fn ggg_hour() {
     let m = Market::from_ggg(&p, &raw, "Conquerors of Wraeclast", 1797883200).unwrap();
     println!("товаров {} див {} хаос {} осквернение {:?}", m.len(), m.divine, m.chaos, m.get("Vaal Orb"));
     assert!(m.len() > 300 && m.divine > 50.0 && m.divine < 2000.0);
+}
+
+#[test]
+fn ggg_fallback_maps_lesser_runes_and_sets_flag() {
+    let p = Pack::load();
+    assert_eq!(p.meta_name("Metadata/Items/SoulCores/RuneDexterityLesser"), Some("Lesser Adept Rune"));
+    assert_eq!(p.meta_name("Metadata/Items/SoulCores/RuneColdLesser"), Some("Lesser Glacial Rune"));
+    assert_eq!(p.meta_name("Metadata/Items/SoulCores/RuneOfTheAncients16"), Some("Rune of Liberation"));
+    assert_eq!(p.meta_name("Metadata/Items/Currency/CurrencySetKalguuranSkillGemLevel6"), Some("Thaumaturgic Flux (Level 6)"));
+
+    let raw = br#"{"markets":[
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/Currency/CurrencyModValues":10,"Metadata/Items/Currency/CurrencyAddModToRare":3800}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/SoulCores/RuneDexterityLesser":10,"Metadata/Items/Currency/CurrencyAddModToRare":78}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/SoulCores/RuneColdLesser":10,"Metadata/Items/Currency/CurrencyAddModToRare":73}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/Pinnacle/BurningMonolithKeyUber1":3,"Metadata/Items/Currency/CurrencyAddModToRare":300}},
+        {"league":"Conquerors of Wraeclast","volume_traded":{"Metadata/Items/Pinnacle/PinnacleKeyUber1":3,"Metadata/Items/Currency/CurrencyAddModToRare":300}}
+    ]}"#;
+    // Лига матчится без учёта регистра; два алиаса одного имени суммируются (3 + 3 >= THIN_HOUR -> не thin).
+    let m = Market::from_ggg(&p, raw, "conquerors of wraeclast", 1798567200).unwrap();
+    assert!(m.fallback);
+    assert!((m.get("Lesser Adept Rune").unwrap() - 7.8).abs() < 0.01);
+    assert!((m.get("Lesser Glacial Rune").unwrap() - 7.3).abs() < 0.01);
+    assert!((m.get("Primary Calamity Fragment").unwrap() - 100.0).abs() < 0.01);
+    assert!(!m.thin("Primary Calamity Fragment"));
+
+    // Кэш P2M1 сохраняет совместимость со Stable и читается обратно без флага fallback.
+    let cached = Market::from_bytes(&m.to_bytes()).unwrap();
+    assert!(!cached.fallback);
+    assert!((cached.get("Lesser Adept Rune").unwrap() - 7.8).abs() < 0.01);
+    assert!((cached.get("Lesser Glacial Rune").unwrap() - 7.3).abs() < 0.01);
 }
 
 const SWORDS: &str = include_str!("swords.json");
@@ -1240,6 +1359,10 @@ fn query_is_what_the_window_shows() {
             assert_eq!(f("trade_filters", "indexed")["option"].as_str().unwrap_or(""), shop.listed);
             let stats: Vec<&serde_json::Value> = q["stats"].as_array().unwrap().iter().flat_map(|g| g["filters"].as_array().unwrap()).collect();
             let (mut want, mut nums, mut pairs) = (0, 0, 0);
+            if it.unrevealed > 0 {
+                want += 1;
+                assert!(stats.iter().any(|s| s["id"] == "pseudo.pseudo_number_of_unrevealed_mods" && s["value"]["min"] == it.unrevealed));
+            }
             for r in &pl.rows {
                 match &r.target {
                     Target::Num(g, k) => {
@@ -2644,6 +2767,89 @@ fn settings_survive_any_notepad() {
 }
 
 #[test]
+fn display_scaling_auto_adaptation_and_settings_roundtrip() {
+    use crate::settings::{auto_base_scale, effective_dpi, effective_scale, Config, DisplayCfg};
+
+    // 1. Автоадаптация: база 1080p, без двойного умножения с системным DPI Windows
+    let approx = |a: f32, b: f32| (a - b).abs() < 0.005;
+    // FullHD 1080p при 100% DPI -> 1.0 (как раньше)
+    assert!(approx(auto_base_scale(96, 1080, true), 1.0));
+    // FullHD 1080p при 125% DPI (ноутбук) -> уважает DPI Windows 1.25
+    assert!(approx(auto_base_scale(120, 1080, true), 1.25));
+    // 2K 1440p при 100% DPI -> автоадаптация 1440/1080 ≈ 1.333
+    assert!(approx(auto_base_scale(96, 1440, true), 1440.0 / 1080.0));
+    // 2K 1440p при 125% DPI -> не двоит (1.25*1.333=1.67), берёт max = 1.333
+    assert!(approx(auto_base_scale(120, 1440, true), 1440.0 / 1080.0));
+    // 2K 1440p при 150% DPI -> уважает более высокий DPI Windows = 1.50
+    assert!(approx(auto_base_scale(144, 1440, true), 1.50));
+    // 4K 2160p при 100% и 150% DPI -> 2.0 без удвоения
+    assert!(approx(auto_base_scale(96, 2160, true), 2.0));
+    assert!(approx(auto_base_scale(144, 2160, true), 2.0));
+    // Маленький экран 900p при 100% DPI -> слегка компактнее (0.833), 720p -> не мельче 0.80
+    assert!(approx(auto_base_scale(96, 900, true), 900.0 / 1080.0));
+    assert!(approx(auto_base_scale(96, 720, true), 0.80));
+    // С выключенной автоадаптацией -> строго системный DPI Windows
+    assert!(approx(auto_base_scale(96, 1440, false), 1.0));
+    assert!(approx(auto_base_scale(120, 1440, false), 1.25));
+
+    // Итоговый масштаб и DPI: автобаза × ручной множитель
+    assert!(approx(effective_scale(96, 1440, true, 1.15), (1440.0 / 1080.0) * 1.15));
+    assert!(approx(effective_dpi(96, 1440, true, 1.0), 96.0 * (1440.0 / 1080.0)));
+    // Защита от экстремальных перекосов
+    assert!(approx(effective_scale(192, 2160, true, 2.0), 3.0));
+
+    // 2. Разбор и запись settings.ini: проценты, запятые, граничные значения и совместимость со старым ini
+    let raw = "\
+        auto_scale = нет\n\
+        scale = 125%\n\
+        font_scale = 1,25\n\
+        panel_width = 115 %\n\
+        menu_scale = 0,95\n\
+        marks_scale = 140%\n";
+    let parsed = Config::parse(raw);
+    let d = parsed.display();
+    assert_eq!(
+        d,
+        DisplayCfg {
+            auto_scale: false,
+            scale: 1.25,
+            font_scale: 1.25,
+            panel_width: 1.15,
+            menu_scale: 0.95,
+            marks_scale: 1.40,
+        }
+    );
+    assert!(!d.is_default());
+    assert!(DisplayCfg::default().is_default());
+
+    let text = parsed.text();
+    assert!(text.contains("auto_scale = нет"));
+    assert!(text.contains("scale = 1.25"));
+    assert!(text.contains("font_scale = 1.25"));
+    assert!(text.contains("panel_width = 1.15"));
+    assert!(text.contains("menu_scale = 0.95"));
+    assert!(text.contains("marks_scale = 1.4"));
+    assert_eq!(Config::parse(&text), parsed);
+
+    // Ограничение диапазонов (clamp)
+    let clamped = Config::parse("scale = 99\nfont_scale = 0.1\npanel_width = 500%\nmenu_scale = 0.1\nmarks_scale = 9\n");
+    assert_eq!(clamped.scale, 2.0);
+    assert_eq!(clamped.font_scale, 0.8);
+    assert_eq!(clamped.panel_width, 1.5);
+    assert_eq!(clamped.menu_scale, 0.7);
+    assert_eq!(clamped.marks_scale, 2.0);
+
+    // Совместимость со Stable settings.ini без новых ключей: все новые поля берут значения по умолчанию
+    let legacy = Config::parse("hotkey = Alt+E\nscale = 1.1\n");
+    assert!(legacy.auto_scale);
+    assert_eq!(legacy.scale, 1.1);
+    assert_eq!(legacy.font_scale, 1.0);
+    assert_eq!(legacy.panel_width, 1.0);
+    assert_eq!(legacy.menu_scale, 1.0);
+    assert_eq!(legacy.marks_scale, 1.0);
+}
+
+#[test]
 fn odd_uniques_use_their_own_stat() {
     let pack = Pack::load();
     for (name, base, line, id) in [
@@ -2978,6 +3184,10 @@ fn extra_base_is_complete() {
         let (a, b): (Vec<_>, Vec<_>) = (p.stats(&crate::pack::norm(&s(&x, "text"))).collect(), p.stats(&crate::pack::norm(&s(&x, "as"))).collect());
         assert!(!a.is_empty() && a.iter().all(|m| b.iter().any(|n| m.off == n.off)), "{}", s(&x, "text"));
     }
+    for (k, v) in extra["meta"].as_object().unwrap() {
+        let name = v.as_str().unwrap();
+        assert_eq!(p.meta_name(k), Some(name), "meta {k}");
+    }
     // прежнее имя товара и прежний код биржи по-прежнему ведут к нему
     assert_eq!(p.item(Ns::Item, "Алая медь").unwrap().tag, "sanguar-resin");
     assert_eq!(p.item(Ns::Item, "tag:crimson-copper").unwrap().en, "Sanguar Resin");
@@ -3059,6 +3269,7 @@ Adds 999 Quantum Frogs
 { Desecrated Suffix Modifier \"of Amanamu\" (Tier: 1) — Elemental, Fire, Chaos, Resistance }
 +17(13-17)% to Fire and Chaos Resistances";
     let it = parse(&p, mixed).unwrap();
+    assert_eq!(it.unrevealed, 1);
     assert_eq!((it.prefixes, it.suffixes), (Some(2), Some(2)));
     let pl = plan(&p, &it, 0.1, None);
     assert_eq!(pl.slots.map(|s| (s.open_p(), s.open_s())), Some((1, 1)));
@@ -4980,11 +5191,14 @@ fn maps_honest_hybrid_floors_and_live_fallback() {
     let st_old = crate::maps::Store::load(&golden_map_p2map2(now - 20 * 3600));
     assert!(crate::maps::estimate_map(&st_old, "L", &fake_map_item(&pack, 10, Rarity::Rare, false, false, [0.0; 5]), 300.0, now).is_none());
 
-    // Enchant / Desecrated / mirrored / sanctified -> None на ВСЕХ тирах включая T10 и T15 unid
+    // Enchant / Desecrated / unrevealed / mirrored / sanctified -> None на ВСЕХ тирах включая T10 и T15 unid
     for tier in [10u8, 15] {
         let mut ench = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
         ench.lines.push(crate::parse::Line { text: "30% Delirious".into(), kind: Kind::Enchant, tier: None, suffix: None, mod_id: 0, found: None });
         assert!(crate::maps::estimate_map(&st, "L", &ench, 300.0, now).is_none());
+        let mut unrev = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
+        unrev.unrevealed = 1;
+        assert!(crate::maps::estimate_map(&st, "L", &unrev, 300.0, now).is_none());
         let mut mir = fake_map_item(&pack, tier, Rarity::Rare, tier == 15, false, [0.0; 5]);
         mir.mirrored = true;
         assert!(crate::maps::estimate_map(&st, "L", &mir, 300.0, now).is_none());
@@ -5007,6 +5221,239 @@ fn maps_honest_hybrid_floors_and_live_fallback() {
     assert!(crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Rare, true, false, [0.0; 5]), 450.0, now).is_none());
     // Fallback divine при live_divine == 0
     assert!((crate::maps::estimate_map(&st, "L", &fake_map_item(&pack, 15, Rarity::Normal, false, false, [0.0; 5]), 0.0, now).unwrap().divine - 300.0).abs() < 1e-3);
+}
+
+#[test]
+fn stage3_tablet_uses_helper_p5_and_crowd_queue() {
+    use crate::crowd::{clean_slice, Domain, ObsEntry, ObsItem, ObserveQueue, QUEUE_MAX};
+    use crate::helper::{build_trade_query, extract_lots, validate_task, FilterSpec, HelperState, StepSpec, TaskSpec, PROTO};
+    use std::time::{Duration, Instant};
+
+    let pack = Pack::load();
+    assert_eq!(PROTO, 2);
+
+    // 1. tablet_uses EN/RU + Precursor Tablet alias
+    assert_eq!(crate::parse::parse_tablet_uses("17 uses remaining"), Some((17, None)));
+    assert_eq!(crate::parse::parse_tablet_uses("Uses remaining: 10/12"), Some((10, Some(12))));
+    assert_eq!(crate::parse::parse_tablet_uses("Осталось применений: 8"), Some((8, None)));
+    assert_eq!(crate::parse::parse_tablet_uses("Осталось зарядов - 10"), Some((10, None)));
+    assert_eq!(crate::parse::parse_tablet_uses("10 uses remaining"), Some((10, None)));
+    let now = 1_760_000_000u64;
+    let ru_tab = parse(&pack, "Класс предмета: Плитки\nРедкость: Редкий\nПотусторонний ордер\nЗаражённая плитка\n--------\nУровень предмета: 80\n--------\n{ Собственное свойство }\nДобавляет Заражение на карту\nОсталось зарядов - 10\n").unwrap();
+    assert_eq!(ru_tab.category, "TowerAugment");
+    assert_eq!(ru_tab.base_en, "Irradiated Tablet");
+    assert_eq!(ru_tab.tablet_uses, Some(10));
+    assert!(!ru_tab.corrupted);
+    let ru_plan = plan(&pack, &ru_tab, 0.1, None);
+    let mut t_found = crate::trade::Found::default();
+    t_found.total = 20;
+    t_found.list = (0..6).map(|i| Listing {
+        amount: 5.0 + i as f32, currency: "exalted".into(), ex: Some(5.0 + i as f32),
+        seller: format!("t{i}"), indexed: now - 3600, ..Default::default()
+    }).collect();
+    // Плитка без явного фильтра corrupted в query всё равно принимается observe_from_search
+    // и фильтрует лоты строго по l.item.corrupted == it.corrupted!
+    let t_obs = crate::crowd::observe_from_search("L", "L", "L", 346.0, &ru_plan, &ru_tab, &Shop::default(), &t_found, None, now);
+    assert!(t_obs.is_some());
+
+    // Карта T15 без ручного фильтра corrupted в query тоже принимается observe_from_search
+    // и отсеивает чужое состояние по l.item.corrupted == it.corrupted!
+    let m15 = fake_map_item(&pack, 15, Rarity::Rare, false, false, [60.0, 0.0, 0.0, 0.0, 80.0]);
+    let m_plan = plan(&pack, &m15, 0.1, None);
+    let m_obs = crate::crowd::observe_from_search("L", "L", "L", 346.0, &m_plan, &m15, &Shop::default(), &t_found, None, now);
+    assert!(m_obs.is_some());
+    assert_eq!(m_obs.unwrap().domain, Domain::Map);
+    let tab_text = samples(EN).into_iter().find(|(n, _)| *n == "TwoLineOneImplicitItem").unwrap().1;
+    let tab = parse(&pack, tab_text).unwrap();
+    assert_eq!(tab.category, "TowerAugment");
+    assert_eq!(tab.base_en, "Delirium Tablet");
+    assert_eq!(tab.tablet_uses, Some(17));
+
+    // 2. HelperState p5_hits_unix 50% cap (18 at 300/6h -> cap=36; 36 at 600/6h -> cap=72)
+    let mut hs = HelperState::default();
+    for i in (0..17).rev() {
+        hs.record_p5_hit(now - i * 10);
+    }
+    assert!(hs.can_allow_p5(36, now));
+    hs.record_p5_hit(now);
+    assert!(!hs.can_allow_p5(36, now));
+    assert!(hs.can_allow_p5(72, now));
+    hs.prune(now + 22_000);
+    assert_eq!(hs.p5_hits_in_6h(now + 22_000), 0);
+
+    // 3. P5 validation matrix & query builders
+    let valid_stat = "explicit.stat_3299347043";
+    let p5_sock = TaskSpec {
+        lease_id: "lease-p5-1".into(),
+        expires_in: 180,
+        league: "L".into(),
+        kind: "unique".into(),
+        name: "p5u:p5_sock:base:Aurseize".into(),
+        item_name: Some("Aurseize".into()),
+        item_type: None,
+        map_tier: None,
+        rarity: None,
+        steps: vec![StepSpec { slot: "p5_sock".into(), corrupted: Some(true), sockets_min: Some(2), ..Default::default() }],
+    };
+    assert!(validate_task(&pack, &p5_sock, "L", "L").is_ok());
+    let q_sock: serde_json::Value = serde_json::from_str(&build_trade_query(&p5_sock, &p5_sock.steps[0])).unwrap();
+    assert_eq!(q_sock["query"]["name"], "Aurseize");
+    assert_eq!(q_sock["query"]["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"], 2);
+
+    // T16 clean map MUST be rejected
+    let p5_map_bad = TaskSpec {
+        lease_id: "lease-p5-m".into(),
+        expires_in: 180,
+        league: "L".into(),
+        kind: "map".into(),
+        name: "p5m:t16_clean|55:0:0:0:0".into(),
+        item_name: None,
+        item_type: None,
+        map_tier: Some(16),
+        rarity: None,
+        steps: vec![StepSpec { slot: "p5_map".into(), corrupted: Some(false), map_filters: Some([55, 0, 0, 0, 0]), ..Default::default() }],
+    };
+    assert!(validate_task(&pack, &p5_map_bad, "L", "L").is_err());
+
+    // Tablet: uses_min=1 rejected; uses_min=2 + static bool mod without min/max accepted!
+    let p5_tab_bool = TaskSpec {
+        lease_id: "lease-p5-t".into(),
+        expires_in: 180,
+        league: "L".into(),
+        kind: "tablet".into(),
+        name: "p5t:s|Ritual Tablet|rare|0|explicit.stat_120737942|bool|t0".into(),
+        item_name: None,
+        item_type: Some("Ritual Tablet".into()),
+        map_tier: None,
+        rarity: Some("rare".into()),
+        steps: vec![StepSpec {
+            slot: "p5_tablet".into(),
+            corrupted: Some(false),
+            uses_min: Some(2),
+            filters: vec![FilterSpec { id: "explicit.stat_120737942".into(), min: None, max: None }],
+            count_min: 1,
+            ..Default::default()
+        }],
+    };
+    assert!(validate_task(&pack, &p5_tab_bool, "L", "L").is_ok());
+    let mut p5_tab_used = p5_tab_bool.clone();
+    p5_tab_used.steps[0].uses_min = Some(1);
+    assert!(validate_task(&pack, &p5_tab_used, "L", "L").is_err());
+    let mut p5_tab_nonbool = p5_tab_bool.clone();
+    p5_tab_nonbool.steps[0].filters[0].id = valid_stat.into();
+    assert!(validate_task(&pack, &p5_tab_nonbool, "L", "L").is_err());
+
+    // 4. CompactLot fl bits 16 & 32
+    let raw = vec![serde_json::json!({
+        "listing": {"indexed": "2026-12-30T01:00:00Z", "account": {"name": "X"}, "price": {"amount": 5.0, "currency": "exalted"}},
+        "item": {"identified": false, "desecratedMods": [{"description": "+10 life"}], "sockets": [{}]}
+    })];
+    let lots = extract_lots(&raw, "lease-1");
+    assert_eq!(lots[0].fl & (16 | 32), 16 | 32);
+
+    let raw_ident_missing = vec![serde_json::json!({
+        "listing": {"indexed": "2026-12-30T01:00:00Z", "account": {"name": "Y"}, "price": {"amount": 5.0, "currency": "exalted"}},
+        "item": {"sockets": [{}]}
+    })];
+    assert_eq!(extract_lots(&raw_ident_missing, "lease-1")[0].fl & 32, 0);
+
+    // 5. crowd::clean_slice strips single sniper (< 0.25x)
+    let inp = vec![
+        Listing { ex: Some(1.0), seller: "s0".into(), ..Default::default() },
+        Listing { ex: Some(20.0), seller: "s1".into(), ..Default::default() },
+        Listing { ex: Some(21.0), seller: "s2".into(), ..Default::default() },
+        Listing { ex: Some(22.0), seller: "s3".into(), ..Default::default() },
+    ];
+    let cleaned = clean_slice(inp, 360.0);
+    assert_eq!(cleaned.len(), 3);
+    assert_eq!(cleaned[0].seller, "s1");
+
+    // 6. ObserveQueue dedup, cap <= 64, 403/429/5xx backoff, clear()
+    let mut oq = ObserveQueue::new();
+    let mk = |k: String| ObsEntry {
+        domain: Domain::Map,
+        league: "L".into(),
+        bucket_key: k.clone(),
+        client_div: 360.0,
+        item: ObsItem::Tablet { bucket_key: k, price_ex: 2.0, sellers: 5, total: 12 },
+    };
+    assert!(oq.push(mk("k0".into())));
+    assert!(!oq.push(mk("k0".into()))); // dedup!
+    for i in 1..80 {
+        oq.push(mk(format!("k{i}")));
+    }
+    assert_eq!(oq.len(), QUEUE_MAX);
+    let t0 = Instant::now();
+    assert!(oq.take_batch(t0).is_some());
+    oq.on_result(Some(403), None, t0);
+    assert!(oq.take_batch(t0 + Duration::from_secs(120)).is_none()); // 30m cooldown
+    oq.clear();
+    assert!(oq.is_empty());
+}
+
+#[test]
+fn stage4_profiles_map_surface_and_tablet_surface() {
+    let pack = Pack::load();
+    let now = 1_760_000_000u64;
+
+    // 1. P2UPROF1 roundtrip + 10-day TTL + cor_low / sock_low
+    let raw_prof = format!(
+        "P2UPROF1\nM\tL\t{now}\t360.000\nU\tL\tAurseize\t{now}\t20.000\t45.000\t80.000\t120.000\t18.000\t55.000\t3\texplicit.stat_100=0.72,explicit.stat_101=0.28\t31\n"
+    );
+    let ps = crate::uniq::Profiles::load(&raw_prof);
+    let ps2 = crate::uniq::Profiles::load(&ps.save());
+    assert_eq!(ps, ps2);
+    assert!(ps.get("L", "Aurseize", now + 100).is_some());
+    assert!(ps.get("L", "Aurseize", now + 11 * 86_400).is_none());
+    let row = ps.get("L", "Aurseize", now).unwrap();
+    assert_eq!(row.weights[0].0, "explicit.stat_100");
+    assert!((row.weights[0].1 - 0.72).abs() < 1e-3);
+
+    // 2. P2MSURF1 roundtrip + 5-axis proximity + FLOOR_CAPS + 24h TTL + spread <= 2.5
+    let raw_ms = format!(
+        "P2MSURF1\nM\tL\t{now}\t360.000\nB\tL\tt15_cor\t55,0,0,0,0\t{now}\t18.000\t14.000\t22.000\t3\n"
+    );
+    let ms = crate::maps::SurfaceStore::load(&raw_ms);
+    let ms2 = crate::maps::SurfaceStore::load(&ms.save());
+    assert_eq!(ms, ms2);
+    let ok_map = fake_map_item(&pack, 15, Rarity::Rare, false, true, [60.0, 10.0, 10.0, 10.0, 90.0]);
+    let est = crate::maps::estimate_map_surface(&ms, "L", &ok_map, 360.0, now + 3600).unwrap();
+    assert!(est.from_surface && est.trust >= 2 && (est.ex - 18.0).abs() < 1e-2);
+    // Inactive bonus > FLOOR_CAPS[4] (115) -> None
+    let bad_bonus = fake_map_item(&pack, 15, Rarity::Rare, false, true, [60.0, 10.0, 10.0, 10.0, 120.0]);
+    assert!(crate::maps::estimate_map_surface(&ms, "L", &bad_bonus, 360.0, now + 3600).is_none());
+    // Stale >= 24h -> None
+    assert!(crate::maps::estimate_map_surface(&ms, "L", &ok_map, 360.0, now + 25 * 3600).is_none());
+    // Unrevealed -> None
+    let mut unrev = ok_map.clone();
+    unrev.unrevealed = 1;
+    assert!(crate::maps::estimate_map_surface(&ms, "L", &unrev, 360.0, now + 3600).is_none());
+
+    // 3. P2TSURF1 roundtrip + inverted floor rule + fresh uses_min >= 2
+    let raw_ts = format!(
+        "P2TSURF1\nM\tL\t{now}\t360.000\n\
+         F\tL\tDelirium Tablet\trare\t0\t{now}\t3.000\t2.000\t4.000\t3\n\
+         S\tL\tRitual Tablet\trare\t0\texplicit.stat_120737942\tbool\t0\t{now}\t15.000\t12.000\t18.000\t3\n\
+         P\tL\tRitual Tablet\trare\t0\texplicit.stat_120737942+explicit.stat_4219853180\tbool,ge\t0,40\t{now}\t45.000\t40.000\t52.000\t3\n"
+    );
+    let ts = crate::tablets::SurfaceStore::load(&raw_ts);
+    let ts2 = crate::tablets::SurfaceStore::load(&ts.save());
+    assert_eq!(ts, ts2);
+
+    let tab_text = samples(EN).into_iter().find(|(n, _)| *n == "TwoLineOneImplicitItem").unwrap().1;
+    let mut tab = parse(&pack, tab_text).unwrap();
+    // Has an unknown mod -> inverted floor rule MUST return None (live search)!
+    assert!(crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).is_none());
+    // Empty/filler-only affixes on corrupted tablet do NOT match uncorrupted floor F -> None
+    tab.lines.retain(|l| !l.kind.is_affix());
+    assert!(crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).is_none());
+    // Clean (uncorrupted) fresh tablet matches floor F!
+    tab.corrupted = false;
+    let f_est = crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).unwrap();
+    assert!(!f_est.is_pair && (f_est.ex - 3.0).abs() < 1e-2);
+    // Used tablet (uses=1) -> None!
+    tab.tablet_uses = Some(1);
+    assert!(crate::tablets::estimate_tablet(&pack, &ts, "L", &tab, 360.0, now + 600).is_none());
 }
 
 #[test]
@@ -5179,19 +5626,19 @@ fn uniq_v2_estimate_matrix_guards() {
     // high_missing NEVER gets trust 3 (forces trust 1 + chip)
     let qs_miss = make_q(5.0, 5.0, true, 30, true);
     let e_miss = estimate_unique(&pack, &qs_miss, "L", &pl, &det, 300.0, 10100).unwrap();
-    assert_eq!((e_miss.trust, e_miss.prefix), (1, "≥ "));
+    assert_eq!((e_miss.trust, e_miss.prefix), (1, "≈ "));
     assert!(!e_miss.chips.is_empty());
     // Double corrupted forces trust 1 + chip
     let mut dc = det.clone();
     dc.corrupted = true;
     dc.double_corrupted = true;
     let e_dc = estimate_unique(&pack, &qs, "L", &pl, &dc, 300.0, 10100).unwrap();
-    assert_eq!((e_dc.trust, e_dc.prefix), (1, "≥ "));
+    assert_eq!((e_dc.trust, e_dc.prefix), (1, "≈ "));
     // Extra socket forces trust 1 + chip
     let mut sock = det.clone();
     sock.sockets = 1;
     let e_sock = estimate_unique(&pack, &qs, "L", &pl, &sock, 300.0, 10100).unwrap();
-    assert_eq!((e_sock.trust, e_sock.prefix), (1, "≥ "));
+    assert_eq!((e_sock.trust, e_sock.prefix), (1, "≈ "));
     // Wide unique without detailed shows range with trust 1
     let qs_wide = make_q(20.0, 400.0, false, 40, true);
     let e_wide = estimate_unique(&pack, &qs_wide, "L", &pl, &base_it, 300.0, 10100).unwrap();
@@ -5579,4 +6026,927 @@ fn unique_pricing_stage1_math_liquidity_and_parser() {
     let life_line = parsed_dash.lines.iter().find(|l| l.text.contains("maximum Life")).unwrap().found.as_ref().unwrap();
     assert_eq!(life_line.value, Some(1234.0));
     assert!(!life_line.decimal, "comma thousands separator must not set decimal=true");
+}
+
+#[test]
+fn unique_1div_wall_effective_ceiling_ritual_and_learn() {
+    use crate::icons::Seen;
+    use crate::price::Market;
+    use crate::tags::ritual as ritual_tags;
+    use crate::uniq::{effective_ceiling, estimate_unique, rewards, Quote, QuoteV2, Quotes, Sight};
+
+    let pack = Pack::load();
+    let mk_q = |low: f32, mid: f32, high: f32, snap_div: f32, has_mid: bool, noisy: bool, stale: bool| Quote {
+        low,
+        high,
+        varied: false,
+        when: 10_000,
+        draft: false,
+        v2: Some(QuoteV2 {
+            checked: 10_000,
+            snap_div,
+            mid,
+            total: 1000,
+            sellers: 10,
+            want: 2,
+            usual_sockets: 1,
+            has_mid,
+            clean: true,
+            high_noisy: noisy,
+            high_stale: stale,
+            ..Default::default()
+        }),
+    };
+
+    let assert_ceil = |q: &Quote, snap_div: f64, exp_hi: f64, exp_cut: bool| {
+        let (hi, cut) = effective_ceiling(q, snap_div);
+        assert!(
+            (hi - exp_hi).abs() < 0.02 && cut == exp_cut,
+            "got ({hi}, {cut}), expected ({exp_hi}, {exp_cut})"
+        );
+    };
+
+    // 1. False-positive protection: real roll-dependent uniques MUST NOT be cut.
+    let surrender = mk_q(2.0, 349.9, 349.9, 349.9, true, true, true);
+    assert_ceil(&surrender, 349.9, 349.9, false);
+    let covenant = mk_q(2.0, 370.4, 370.4, 370.4, true, true, true);
+    assert_ceil(&covenant, 370.4, 370.4, false);
+    let acuity = mk_q(15.0, 337.1, 382.8, 382.8, true, true, true);
+    assert_ceil(&acuity, 382.8, 382.8, false);
+    let spinehail = mk_q(1.0, 200.0, 359.0, 359.0, true, true, true);
+    assert_ceil(&spinehail, 359.0, 359.0, false);
+    let alkem = mk_q(1.0, 1.0, 531.1, 354.1, true, true, true);
+    assert_ceil(&alkem, 354.1, 531.1, false);
+    let flat_stale = mk_q(1.0, 0.0, 1.0, 360.0, false, true, true);
+    assert_ceil(&flat_stale, 360.0, 1.0, false);
+    let noisy_only = mk_q(1.0, 0.0, 382.8, 382.8, false, true, false);
+    assert_ceil(&noisy_only, 382.8, 382.8, false);
+
+    // 2. True-positive suppression: Path 2 (raw 1 div) and Path 1 (server-suppressed high == mid).
+    let aurseize_raw = mk_q(1.0, 7.5, 379.0, 379.0, true, false, false);
+    assert_ceil(&aurseize_raw, 379.0, 7.5, true);
+    let aurseize_srv = mk_q(1.0, 7.5, 7.5, 379.0, true, true, true);
+    assert_ceil(&aurseize_srv, 379.0, 7.5, true);
+    let crown_raw = mk_q(1.0, 1.0, 369.0, 369.0, true, false, false);
+    assert_ceil(&crown_raw, 369.0, 1.0, true);
+    let ako_stale = mk_q(1.0, 0.0, 378.4, 378.4, false, true, true);
+    assert_ceil(&ako_stale, 378.4, 1.0, true);
+
+    // 3. estimate_unique: divine drift invariance (0.7x and 1.5x), roll bar preserved, Branches 2/3/4/5a/5 & unidentified.
+    let aur_det = parse(
+        &pack,
+        "Item Class: Gloves\nRarity: Unique\nAurseize\nLayered Gauntlets\n--------\nItem Level: 80\n--------\n{ Unique Modifier }\n55(40-60)% increased Armour and Evasion\n46(40-50)% increased Rarity of Items found\n",
+    )
+    .unwrap();
+    let aur_plan = plan(&pack, &aur_det, 0.1, None);
+    let mut qs = Quotes::default();
+    qs.put("L", "Aurseize", aurseize_raw.clone());
+    qs.put("L", "Ako's Answer", ako_stale.clone());
+    qs.put("L", "Atziri's Acuity", acuity.clone());
+
+    for live_div in [265.0f32, 379.0, 570.0] {
+        let e = estimate_unique(&pack, &qs, "L", &aur_plan, &aur_det, live_div, 10_100).unwrap();
+        assert!(e.market_ceiling_cut, "ceiling_cut must survive divine drift live_div={live_div}");
+        assert!(e.roll_pct.is_some(), "roll bar must stay visible when ceiling_cut with mid");
+        assert!(e.market_high < 12.0 && e.ex <= 12.0, "price must stay capped near mid, got ex={} mhi={}", e.ex, e.market_high);
+        assert_eq!((e.prefix, e.is_range, e.trust), ("≈ ", false, 1));
+    }
+
+    // Branch 5a (has_spike: u_max=0.75, u_k=0.50) -> clean range without "≥ " or "+".
+    let aur_spike = parse(
+        &pack,
+        "Item Class: Gloves\nRarity: Unique\nAurseize\nLayered Gauntlets\n--------\nItem Level: 80\n--------\n{ Unique Modifier }\n55(40-60)% increased Armour and Evasion\n45(40-50)% increased Rarity of Items found\n",
+    )
+    .unwrap();
+    let aur_spike_plan = plan(&pack, &aur_spike, 0.1, None);
+    let e_spike = estimate_unique(&pack, &qs, "L", &aur_spike_plan, &aur_spike, 379.0, 10_100).unwrap();
+    assert_eq!((e_spike.prefix, e_spike.is_range, e_spike.disp_hi_plus, e_spike.trust), ("", true, false, 1));
+
+    // Ctrl+C (!detailed) on Aurseize -> Branch 4 clean range `1 – 7,5 ex` (disp_hi_plus = false).
+    let mut aur_brief = aur_det.clone();
+    aur_brief.detailed = false;
+    let e_brief = estimate_unique(&pack, &qs, "L", &aur_plan, &aur_brief, 379.0, 10_100).unwrap();
+    assert!(e_brief.is_range && !e_brief.disp_hi_plus && e_brief.market_ceiling_cut && e_brief.high < 8.0);
+
+    // Unidentified with ceiling_cut (both Path 2 raw and Path 1 server-suppressed) -> None.
+    let mut aur_unid = aur_det.clone();
+    aur_unid.unidentified = true;
+    assert!(estimate_unique(&pack, &qs, "L", &aur_plan, &aur_unid, 379.0, 10_100).is_none());
+    let mut qs_srv = Quotes::default();
+    qs_srv.put("L", "Aurseize", aurseize_srv);
+    assert!(estimate_unique(&pack, &qs_srv, "L", &aur_plan, &aur_unid, 379.0, 10_100).is_none());
+
+    // Item-state chip (double_corrupted) must outrank "1 div wall" chip.
+    let mut aur_dc = aur_det.clone();
+    aur_dc.corrupted = true;
+    aur_dc.double_corrupted = true;
+    let e_dc = estimate_unique(&pack, &qs, "L", &aur_plan, &aur_dc, 379.0, 10_100).unwrap();
+    assert!(e_dc.chips[0].contains("Double") || e_dc.chips[0].contains("Осквернено"), "chips={:?}", e_dc.chips);
+
+    // Branch 3 & Branch 2 skip on cut flat unique (Ako's Answer: low=1, eff_high=1).
+    let ako_it = parse(&pack, "Item Class: Shields\nRarity: Unique\nAko's Answer\nSplintered Tower Shield\n--------\nItem Level: 80\n").unwrap();
+    let ako_plan = plan(&pack, &ako_it, 0.1, None);
+    let mut ako_det = ako_it.clone();
+    ako_det.detailed = true;
+    let e_ako = estimate_unique(&pack, &qs, "L", &ako_plan, &ako_det, 378.4, 10_100).unwrap();
+    assert_eq!((e_ako.prefix, e_ako.trust, e_ako.is_range, e_ako.market_ceiling_cut), ("≈ ", 1, false, true));
+    let mut ako_cor = ako_det.clone();
+    ako_cor.corrupted = true;
+    let e_ako_cor = estimate_unique(&pack, &qs, "L", &ako_plan, &ako_cor, 378.4, 10_100).unwrap();
+    assert_eq!((e_ako_cor.prefix, e_ako_cor.trust), ("≈ ", 1));
+    assert!(e_ako_cor.chips.iter().any(|c| c.contains("Corrupted") || c.contains("Осквернено")));
+
+    // 4. Ritual rewards(): worth() ranking & tags::ritual() formatting.
+    let mkt_json = br#"{"league":"L","latest_epoch":10000,"items":[{"name":"Divine Orb","price_ex":379.0},{"name":"Chaos Orb","price_ex":15.0}]}"#;
+    let mkt = Market::from_site(mkt_json).unwrap();
+    let seen = vec![
+        Seen { col: 0, row: 0, w: 1, h: 1, names: vec!["Aurseize".into()] },
+        Seen { col: 1, row: 0, w: 1, h: 1, names: vec!["Ako's Answer".into()] },
+        Seen { col: 2, row: 0, w: 1, h: 1, names: vec!["Chaos Orb".into()] },
+    ];
+    let r = rewards(&pack, &mkt, &qs, "L", &seen, 10_100);
+    // Chaos Orb (15 ex) MUST outrank cut Aurseize (sqrt(1*7.5)=2.74 ex) and Ako's Answer (1 ex)!
+    assert_eq!(r[0].guesses[0].name, pack.item(crate::pack::Ns::Item, "Chaos Orb").unwrap().ru);
+    let g_aur = r.iter().find(|x| x.at.0 == 0).unwrap().guesses[0].clone();
+    let g_ako = r.iter().find(|x| x.at.0 == 1).unwrap().guesses[0].clone();
+    assert!(g_aur.ceiling_cut && !g_aur.noisy && g_aur.price == Some((1.0, 7.5)));
+    assert!(g_ako.ceiling_cut && g_ako.stale && !g_ako.noisy && g_ako.price == Some((1.0, 1.0)));
+
+    let tags = ritual_tags(&r, &[], &mkt, (0.0, 0.0, 64.0));
+    let t_aur = tags.iter().find(|t| t.on.0 == 0.0).unwrap();
+    let t_ako = tags.iter().find(|t| t.on.0 == 64.0).unwrap();
+    assert_eq!(t_aur.lines, vec![("1–7,5".into(), "ex")]);
+    assert_eq!(t_ako.lines, vec![("1".into(), "ex")]);
+
+    // 5. Quotes::learn() guard against high_stale quotes (never resurrect 1 ex – 1 div!).
+    let mut ql = Quotes::default();
+    ql.put("L", "Ako's Answer", ako_stale.clone());
+    // Rolled sight -> ignored
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 500.0, rolled: true, clean: true }, 10_200);
+    assert_eq!(ql.get("L", "Ako's Answer", 10_200).unwrap().high, 378.4);
+    assert!(ql.get("L", "Ako's Answer", 10_200).unwrap().v2.as_ref().unwrap().high_stale);
+    // Clean unrolled < 48h -> ignored
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 50.0, rolled: false, clean: true }, 10_000 + 24 * 3600);
+    assert_eq!(ql.get("L", "Ako's Answer", 10_000 + 24 * 3600).unwrap().low, 1.0);
+    // Clean unrolled >= 48h with NO floor spike (still 1 ex) -> keeps v2 & high_stale intact!
+    let t49 = 10_000 + 49 * 3600;
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 1.0, rolled: false, clean: true }, t49);
+    let q_no_spike = ql.get("L", "Ako's Answer", t49).unwrap();
+    assert!(q_no_spike.v2.as_ref().is_some_and(|v| v.high_stale && v.clean));
+    // Clean unrolled >= 48h WITH real floor spike (50 ex) -> draft from 50 ex, never 50 – 378 ex!
+    ql.learn("L", &Sight { name: "Ako's Answer".into(), price: 50.0, rolled: false, clean: true }, t49);
+    let q_spike = ql.get("L", "Ako's Answer", t49).unwrap();
+    assert_eq!((q_spike.low, q_spike.high, q_spike.draft), (50.0, 50.0, true));
+    assert!(q_spike.v2.is_none());
+}
+
+#[test]
+fn stage3_pack_has_stat_id_and_syntax() {
+    use crate::helper::valid_stat_id_syntax;
+    let pack = Pack::load();
+    // Реальные stat ID из пакета (explicit, implicit, pseudo) и с опцией `|<num>`
+    assert!(pack.has_stat_id("explicit.stat_1570770415"));
+    assert!(pack.has_stat_id("explicit.stat_1570770415|42"));
+    assert!(pack.has_stat_id("explicit.stat_3299347043"));
+    assert!(!pack.has_stat_id("explicit.stat_999999999999"));
+    assert!(!pack.has_stat_id("explicit.stat_abc"));
+    assert!(!pack.has_stat_id(""));
+
+    assert!(valid_stat_id_syntax("explicit.stat_12345"));
+    assert!(valid_stat_id_syntax("implicit.stat_12345|7"));
+    assert!(valid_stat_id_syntax("enchant.stat_99"));
+    assert!(valid_stat_id_syntax("pseudo.pseudo_total_life"));
+    assert!(!valid_stat_id_syntax("crafted.stat_12345"));
+    assert!(!valid_stat_id_syntax("explicit.stat_12345|abc"));
+    assert!(!valid_stat_id_syntax("explicit.stat_"));
+    assert!(!valid_stat_id_syntax("pseudo.pseudo_BAD"));
+}
+
+#[test]
+fn stage3_limiter_signed_i64_multirule_and_phases() {
+    let origin = Instant::now();
+    // 1. Uptime 5 с + foreign() в окне 21600 с (500/600): не ломает короткие окна игрока (10/60/300 с), но блокирует помощника.
+    let mut lim = Limiter::new(&[(5, 10), (15, 60), (30, 300), (600, 21600)]);
+    let t5 = origin + Duration::from_secs(5);
+    let hdr_500 = Resp {
+        status: 200,
+        headers: vec![
+            ("x-rate-limit-rules".into(), "Ip".into()),
+            ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+            ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,500:21600:0".into()),
+        ],
+        body: vec![],
+    };
+    lim.learn(&hdr_500, t5);
+    assert!(lim.is_learned() && lim.has_window_at_least(3600));
+    // Игрок по Alt+E должен проходить мгновенно: 500 чужих хитов из прошлого не застряли в origin!
+    assert_eq!(lim.wait(t5), Duration::ZERO);
+    assert!(lim.can_fit(1, t5));
+    // А помощнику нельзя: 500/600 > 50%.
+    assert!(!lim.helper_search_ok(1, t5));
+    assert_eq!(lim.long_window_usage(t5), Some((500, 600)));
+
+    // 1b. Новое урезанное окно GGG 300/6ч: порог <= 50% (148+2=150 ок, 149+2=151 стоп, 235/300 стоп).
+    let mut lim300 = Limiter::new(&[(5, 10), (15, 60), (30, 300), (600, 21600)]);
+    lim300.learn(
+        &Resp {
+            status: 200,
+            headers: vec![
+                ("x-rate-limit-rules".into(), "Ip".into()),
+                ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,300:21600:3600".into()),
+                ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,148:21600:0".into()),
+            ],
+            body: vec![],
+        },
+        t5,
+    );
+    assert_eq!(lim300.long_window_usage(t5), Some((148, 300)));
+    assert!(lim300.helper_search_ok(2, t5));
+    assert!(!lim300.helper_search_ok(3, t5));
+    lim300.learn(
+        &Resp {
+            status: 200,
+            headers: vec![
+                ("x-rate-limit-rules".into(), "Ip".into()),
+                ("x-rate-limit-ip".into(), "5:10:60,15:60:300,30:300:1800,300:21600:3600".into()),
+                ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,235:21600:0".into()),
+            ],
+            body: vec![],
+        },
+        t5,
+    );
+    assert_eq!(lim300.long_window_usage(t5), Some((235, 300)));
+    assert!(!lim300.helper_search_ok(1, t5));
+
+    // 2. Мульти-правила `Ip,Account`: отдельные RuleBucket без двойного учёта.
+    let mut multi = Limiter::new(&[(5, 10)]);
+    let hdr_multi = Resp {
+        status: 200,
+        headers: vec![
+            ("x-rate-limit-rules".into(), "Ip,Account".into()),
+            ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+            ("x-rate-limit-ip-state".into(), "0:10:0,1:60:0,1:300:0,10:21600:0".into()),
+            ("x-rate-limit-account".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+            ("x-rate-limit-account-state".into(), "0:10:0,1:60:0,1:300:0,10:21600:0".into()),
+        ],
+        body: vec![],
+    };
+    multi.learn(&hdr_multi, t5);
+    // При 1/15 и 1/30 и 10/600 оба бакета независимы и пропускают steps_left=2: (1+2)*4=12 <= 15.
+    assert!(multi.helper_search_ok(2, t5));
+    assert!(multi.can_fit(4, t5));
+
+    // 3. Фазовые проверки HelpFind -> HelpFetch1 -> HelpFetch2 (без самоблокировки!).
+    let mut cli = Client::default();
+    assert!(!cli.helper_learned());
+    assert!(!cli.helper_ready_find(2, t5));
+
+    // Учим реальные заголовки search + fetch через 1 нормальный поиск
+    struct BootHttp;
+    impl Http for BootHttp {
+        fn send(&self, _m: &str, _h: &str, path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            if path.contains("/fetch/") {
+                Ok(Resp {
+                    status: 200,
+                    headers: vec![
+                        ("x-rate-limit-rules".into(), "Ip".into()),
+                        ("x-rate-limit-ip".into(), "12:4:60,16:12:60".into()),
+                        ("x-rate-limit-ip-state".into(), "1:4:0,1:12:0".into()),
+                    ],
+                    body: br#"{"result":[]}"#.to_vec(),
+                })
+            } else {
+                Ok(Resp {
+                    status: 200,
+                    headers: vec![
+                        ("x-rate-limit-rules".into(), "Ip".into()),
+                        ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+                        ("x-rate-limit-ip-state".into(), "1:10:0,1:60:0,1:300:0,10:21600:0".into()),
+                    ],
+                    body: br#"{"id":"q1","total":15,"result":["a1","a2","a3","a4","a5","a6","a7","a8","a9","a10","a11","a12"]}"#.to_vec(),
+                })
+            }
+        }
+    }
+    let _ = cli.find(&BootHttp, "L", "{}").unwrap();
+    let _ = cli.fetch(&BootHttp, &["a1".into()], "q1").unwrap();
+    assert!(cli.helper_learned());
+
+    // Через 15 с после обычного поиска оба коротких окна чисты -> HelpFind готов!
+    let t_idle = Instant::now() + Duration::from_secs(15);
+    assert!(cli.helper_ready_find(2, t_idle));
+    assert!(cli.helper_ready_fetch1(2, t_idle));
+
+    // Проверяем фазы напрямую на Limiter:
+    // после HelpFind (search.hit) search в 10с окне занят -> helper_search_ok=false, но fetch всё ещё свободен (HelpFetch1=true)
+    // после HelpFetch1 (fetch.hit) fetch в 4с окне имеет u=1 -> helper_fetch_ok(1, true)=true (HelpFetch2 разрешён!),
+    // а при втором внешнем fetch (u=2) -> helper_fetch_ok(1, true)=false (внешняя нагрузка стопорит HelpFetch2!).
+    let mut f_lim = Limiter::new(&[(12, 4), (16, 12)]);
+    f_lim.learn(
+        &Resp {
+            status: 200,
+            headers: vec![
+                ("x-rate-limit-rules".into(), "Ip".into()),
+                ("x-rate-limit-ip".into(), "12:4:60,16:12:60".into()),
+                ("x-rate-limit-ip-state".into(), "0:4:0,0:12:0".into()),
+            ],
+            body: vec![],
+        },
+        t5,
+    );
+    assert!(f_lim.helper_fetch_ok(2, false, t5));
+    f_lim.hit(t5); // HelpFetch1
+    assert!(!f_lim.helper_fetch_ok(1, false, t5));
+    assert!(f_lim.helper_fetch_ok(1, true, t5)); // HelpFetch2 допускает наш собственный 1 хит
+    f_lim.hit(t5); // Внешний /fetch (например, игрок) -> u=2 в 4с окне
+    assert!(!f_lim.helper_fetch_ok(1, true, t5)); // Стоп!
+}
+
+#[test]
+fn stage3_helper_client_isolation_and_desk_named_hold() {
+    use crate::trade::HelperErr;
+    use std::cell::Cell;
+
+    struct CountHttp<F: Fn() -> Result<Resp, String>> {
+        calls: Cell<usize>,
+        make: F,
+    }
+    impl<F: Fn() -> Result<Resp, String>> Http for CountHttp<F> {
+        fn send(&self, _m: &str, _h: &str, _path: &str, _body: Option<&str>) -> Result<Resp, String> {
+            self.calls.set(self.calls.get() + 1);
+            (self.make)()
+        }
+    }
+
+    let learn_clean = |c: &mut Client| {
+        let now = Instant::now();
+        c.search.learn(
+            &Resp {
+                status: 200,
+                headers: vec![
+                    ("x-rate-limit-rules".into(), "Ip".into()),
+                    ("x-rate-limit-ip".into(), "5:10:60,15:60:120,30:300:300,600:21600:3600".into()),
+                    ("x-rate-limit-ip-state".into(), "0:10:0,0:60:0,0:300:0,0:21600:0".into()),
+                ],
+                body: vec![],
+            },
+            now,
+        );
+        c.fetch.learn(
+            &Resp {
+                status: 200,
+                headers: vec![
+                    ("x-rate-limit-rules".into(), "Ip".into()),
+                    ("x-rate-limit-ip".into(), "12:4:60,16:12:60".into()),
+                    ("x-rate-limit-ip-state".into(), "0:4:0,0:12:0".into()),
+                ],
+                body: vec![],
+            },
+            now,
+        );
+    };
+
+    // 1. Холодный старт (!learned): 0 HTTP-вызовов, NotReady!
+    let mut desk = Desk::default();
+    let probe = CountHttp { calls: Cell::new(0), make: || Err("should not be called".into()) };
+    assert!(matches!(desk.client.helper_find(&probe, "L", "{}", 2), Err(HelperErr::NotReady)));
+    assert_eq!(probe.calls.get(), 0);
+
+    // 2. После learn_clean и reset_limit() -> learned сбрасывается -> снова NotReady с 0 HTTP-вызовами!
+    learn_clean(&mut desk.client);
+    assert!(desk.client.helper_learned());
+    desk.reset_limit();
+    assert!(!desk.client.helper_learned());
+    assert!(matches!(desk.client.helper_find(&probe, "L", "{}", 2), Err(HelperErr::NotReady)));
+    assert_eq!(probe.calls.get(), 0);
+
+    // 3. helper_find при 429: ровно 1 попытка (0 ретраев), парсит Retry-After, учит search-лимитер, НЕ трогает Desk::hold!
+    learn_clean(&mut desk.client);
+    let h429 = CountHttp {
+        calls: Cell::new(0),
+        make: || Ok(Resp { status: 429, headers: vec![("Retry-After".into(), "120".into())], body: vec![] }),
+    };
+    assert!(matches!(
+        desk.client.helper_find(&h429, "L", "{}", 2),
+        Err(HelperErr::Backoff { status: 429, retry_after: Some(120), .. })
+    ));
+    assert_eq!(h429.calls.get(), 1);
+    assert!(desk.client.search.is_blocked(Instant::now()));
+    assert!(!desk.held()); // Desk::hold игрока не мутирован помощником
+
+    // 4. helper_find при сетевом таймауте: ровно 1 попытка (0 ретраев), хит записан в search-лимитер до отправки!
+    let mut c_to = Client::default();
+    learn_clean(&mut c_to);
+    let h_to = CountHttp { calls: Cell::new(0), make: || Err("timeout".into()) };
+    assert!(matches!(c_to.helper_find(&h_to, "L", "{}", 2), Err(HelperErr::Backoff { status: 0, .. })));
+    assert_eq!(h_to.calls.get(), 1);
+    // Поскольку хит записан в 10с окно, повторный helper_ready_find сейчас false (1 != 0)
+    assert!(!c_to.helper_ready_find(1, Instant::now()));
+
+    // 5. helper_find при 403 (Cloudflare): ровно 1 попытка (0 ретраев на второй хост), Backoff { status: 403 }.
+    let mut c_403 = Client::default();
+    learn_clean(&mut c_403);
+    let h_403 = CountHttp { calls: Cell::new(0), make: || Ok(Resp { status: 403, headers: vec![], body: vec![] }) };
+    assert!(matches!(c_403.helper_find(&h_403, "L", "{}", 2), Err(HelperErr::Backoff { status: 403, .. })));
+    assert_eq!(h_403.calls.get(), 1);
+
+    // 6. Desk::named() при активном hold обязан вернуть Err(Trouble::Limit) с 0 HTTP-вызовами!
+    let mut desk2 = Desk::default();
+    let p = Pack::load();
+    let it = parse(&p, SWORD).unwrap();
+    let pl = plan(&p, &it, 0.1, None);
+    let err429 = CountHttp {
+        calls: Cell::new(0),
+        make: || Ok(Resp { status: 429, headers: vec![("Retry-After".into(), "90".into())], body: vec![] }),
+    };
+    assert!(matches!(desk2.search(&err429, "L", &pl, &it, &Shop::default(), How::Auto), Err(Trouble::Limit(_))));
+    assert!(desk2.held());
+    let before_calls = err429.calls.get();
+    assert!(matches!(desk2.named(&err429, "L", "Aurseize"), Err(Trouble::Limit(_))));
+    assert_eq!(err429.calls.get(), before_calls);
+    assert!(desk2.next(Instant::now()) >= Duration::from_secs(60));
+}
+
+#[test]
+fn stage3_helper_validation_query_lots_and_state() {
+    use crate::helper::*;
+    let pack = Pack::load();
+
+    let valid_stat = "explicit.stat_3299347043";
+    assert!(pack.has_stat_id(valid_stat));
+
+    let mk_task = |kind: &str, name: &str, item_type: Option<&str>, steps: Vec<StepSpec>| TaskSpec {
+        lease_id: "lease-abc-123".into(),
+        expires_in: 180,
+        league: "Dawn of the Hunt".into(),
+        kind: kind.into(),
+        name: name.into(),
+        item_name: None,
+        item_type: item_type.map(str::to_string),
+        map_tier: None,
+        rarity: None,
+        steps,
+    };
+    let low_step = StepSpec { slot: "low".into(), corrupted: Some(false), filters: vec![], count_min: 0, ..Default::default() };
+    let high_step = StepSpec {
+        slot: "high".into(),
+        corrupted: Some(false),
+        filters: vec![FilterSpec { id: valid_stat.into(), min: Some(50.0), max: None }],
+        count_min: 1,
+        ..Default::default()
+    };
+
+    // Валидные задачи: уник, Grand Spectrum с type, камень
+    let t_uniq = mk_task("unique", "Aurseize", None, vec![low_step.clone(), high_step.clone()]);
+    assert!(validate_task(&pack, &t_uniq, "Dawn of the Hunt", "Dawn of the Hunt").is_ok());
+
+    let t_gs = mk_task("unique", "Grand Spectrum", Some("Ruby"), vec![low_step.clone()]);
+    assert!(validate_task(&pack, &t_gs, "Dawn of the Hunt", "Dawn of the Hunt").is_ok());
+
+    let t_gem = mk_task("gem", "Spark (Level 20)", None, vec![low_step.clone()]);
+    assert!(validate_task(&pack, &t_gem, "Dawn of the Hunt", "Dawn of the Hunt").is_ok());
+
+    // Отклонённые задачи
+    assert!(validate_task(&pack, &t_uniq, "Standard", "Dawn of the Hunt").is_err()); // чужая лига
+    assert!(validate_task(&pack, &t_uniq, "Dawn of the Hunt", "").is_err()); // пустая site_league
+    assert!(validate_task(&pack, &mk_task("unique", "Fake Unique XYZ", None, vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("unique", "Grand Spectrum", None, vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("unique", "Aurseize", Some("Ruby"), vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("gem", "Fake Gem XYZ (Level 20)", None, vec![low_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_task(&pack, &mk_task("gem", "Spark (Level 20)", None, vec![low_step.clone(), high_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+
+    // mid запрещён в начальной задаче, но разрешён в validate_step(..., allow_mid = true)
+    let mid_step = StepSpec {
+        slot: "mid".into(),
+        corrupted: Some(false),
+        filters: vec![FilterSpec { id: valid_stat.into(), min: None, max: Some(-10.0) }],
+        count_min: 1,
+        ..Default::default()
+    };
+    assert!(validate_task(&pack, &mk_task("unique", "Aurseize", None, vec![low_step.clone(), mid_step.clone()]), "Dawn of the Hunt", "Dawn of the Hunt").is_err());
+    assert!(validate_step(&pack, &mid_step, false, true).is_ok());
+
+    // Неизвестный stat id или min > max -> Err
+    let bad_stat = StepSpec {
+        slot: "high".into(),
+        corrupted: None,
+        filters: vec![FilterSpec { id: "explicit.stat_999999999".into(), min: Some(1.0), max: None }],
+        count_min: 1,
+        ..Default::default()
+    };
+    assert!(validate_step(&pack, &bad_stat, false, false).is_err());
+    let bad_minmax = StepSpec {
+        slot: "high".into(),
+        corrupted: None,
+        filters: vec![FilterSpec { id: valid_stat.into(), min: Some(100.0), max: Some(50.0) }],
+        count_min: 1,
+        ..Default::default()
+    };
+    assert!(validate_step(&pack, &bad_minmax, false, false).is_err());
+
+    // Локальная сборка trade2 JSON: corrupted=false/true/None, count vs and, min & max
+    let q_high: serde_json::Value = serde_json::from_str(&build_trade_query(&t_uniq, &high_step)).unwrap();
+    assert_eq!(q_high["query"]["name"], "Aurseize");
+    assert_eq!(q_high["query"]["status"]["option"], "securable");
+    assert_eq!(q_high["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "false");
+    assert_eq!(q_high["query"]["stats"][0]["type"], "and");
+    assert_eq!(q_high["query"]["stats"][0]["filters"][0]["id"], valid_stat);
+    assert_eq!(q_high["query"]["stats"][0]["filters"][0]["value"]["min"], 50.0);
+
+    let count_step = StepSpec {
+        slot: "high".into(),
+        corrupted: Some(true),
+        filters: vec![
+            FilterSpec { id: valid_stat.into(), min: Some(10.0), max: None },
+            FilterSpec { id: "explicit.stat_1570770415".into(), min: None, max: Some(-5.0) },
+        ],
+        count_min: 1,
+        ..Default::default()
+    };
+    let q_cnt: serde_json::Value = serde_json::from_str(&build_trade_query(&t_uniq, &count_step)).unwrap();
+    assert_eq!(q_cnt["query"]["filters"]["misc_filters"]["filters"]["corrupted"]["option"], "true");
+    assert_eq!(q_cnt["query"]["stats"][0]["type"], "count");
+    assert_eq!(q_cnt["query"]["stats"][0]["value"]["min"], 1);
+    assert_eq!(q_cnt["query"]["stats"][0]["filters"][1]["value"]["max"], -5.0);
+
+    let q_none_cor: serde_json::Value = serde_json::from_str(&build_trade_query(
+        &t_uniq,
+        &StepSpec { slot: "low".into(), corrupted: None, filters: vec![], count_min: 0, ..Default::default() },
+    ))
+    .unwrap();
+    assert!(q_none_cor["query"]["filters"]["misc_filters"]["filters"].get("corrupted").is_none());
+    assert_eq!(q_none_cor["query"]["filters"]["misc_filters"]["filters"]["mirrored"]["option"], "false");
+
+    // extract_lots и salt_seller(lease_id, account): разная соль на разные lease_id, пустой аккаунт -> "", флаги fl
+    assert_eq!(salt_seller("lease-1", ""), "");
+    let s1 = salt_seller("lease-1", "PlayerOne");
+    let s2 = salt_seller("lease-2", "PlayerOne");
+    assert_eq!(s1.len(), 8);
+    assert_ne!(s1, s2);
+
+    let raw_items = vec![
+        serde_json::json!({
+            "listing": {
+                "indexed": "2026-12-30T01:00:00Z",
+                "account": { "name": "Alice" },
+                "price": { "amount": 5.0, "currency": "exalted" }
+            },
+            "item": {
+                "corrupted": true,
+                "mirrored": true,
+                "twiceCorrupted": true,
+                "sanctified": true,
+                "sockets": [{}, {}]
+            }
+        }),
+        serde_json::json!({
+            "listing": {
+                "indexed": "2026-12-30T01:05:00Z",
+                "account": { "name": "" },
+                "price": { "amount": 1.0, "currency": "divine" }
+            },
+            "item": {}
+        }),
+    ];
+    let lots = extract_lots(&raw_items, "lease-xyz");
+    assert_eq!(lots.len(), 2);
+    assert_eq!((lots[0].a, lots[0].c.as_str(), lots[0].sk, lots[0].fl), (5.0, "exalted", 2, 1 | 2 | 4 | 8));
+    assert_eq!(lots[0].s, salt_seller("lease-xyz", "Alice"));
+    assert_eq!((lots[1].a, lots[1].c.as_str(), lots[1].s.as_str(), lots[1].sk, lots[1].fl), (1.0, "divine", "", 0, 0));
+
+    // HelperState: атомарный save/load, 6ч квота (72), очистка будущих меток t > now, backoff 900->1800->3600 и сброс на success
+    let dir = std::env::temp_dir().join(format!("ws_helper_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut st = HelperState::default();
+    st.enabled = true;
+    let now = 1_800_000_000u64;
+    for i in 0..(SELF_CAP_6H - 1) {
+        st.record_hit(now - 100 + i as u64);
+    }
+    st.helper_hits_unix.push(now + 9999); // метка из будущего (откат часов) — должна отброситься
+    st.helper_hits_unix.push(now - WINDOW_6H - 10); // протухшая (> 6ч) — должна отброситься
+    assert_eq!(st.hits_in_6h(now), SELF_CAP_6H - 1);
+    assert!(st.can_spend(1, now));
+    assert!(!st.can_spend(2, now));
+    // Адаптивная квота: 300/6ч -> 36 (~12%), 600/6ч -> 72, узкий лимит -> минимум 12.
+    assert_eq!(HelperState::effective_cap_6h(Some(300)), 36);
+    assert_eq!(HelperState::effective_cap_6h(Some(600)), 72);
+    assert_eq!(HelperState::effective_cap_6h(Some(60)), 12);
+    assert!(!st.can_spend_cap(1, 36, now));
+
+    assert_eq!(st.apply_backoff(None, now), 900);
+    assert_eq!(st.apply_backoff(None, now), 1800);
+    assert_eq!(st.apply_backoff(Some(50_000), now), WINDOW_6H); // clamp до 21600
+    assert!(!st.can_spend(1, now));
+
+    st.record_success(now + WINDOW_6H + 10);
+    assert_eq!(st.backoff_step, 0);
+    assert_eq!(st.today(now + WINDOW_6H + 10), 1);
+
+    // Лёгкий тест лимитов и 2× медленный стартовый режим до первого Alt+E игрока
+    let pq: serde_json::Value = serde_json::from_str(&build_limit_probe_query()).unwrap();
+    assert_eq!(pq["query"]["status"]["option"], "securable");
+    assert_eq!(pq["query"]["filters"]["type_filters"]["filters"]["rarity"]["option"], "unique");
+    assert_eq!(step_gap_secs(false), STEP_GAP_SECS * 2);
+    assert_eq!(step_gap_secs(true), STEP_GAP_SECS);
+    assert_eq!(task_delay_secs(None, false), MIN_TASK_DELAY_SECS * 2);
+    assert_eq!(task_delay_secs(None, true), MIN_TASK_DELAY_SECS);
+    assert_eq!(task_delay_secs(Some(420), false), 840);
+    assert_eq!(task_delay_secs(Some(420), true), 420);
+    assert_eq!(task_delay_secs(Some(2500), false), 3600);
+
+    // Журнал помощника для меню: summarize_step, ограничение MAX_HISTORY, совместимость JSON без поля history
+    let old_st: HelperState = serde_json::from_str(r#"{"enabled":true,"client_id":"abcdefgh1234"}"#).unwrap();
+    assert!(old_st.history.is_empty());
+    let sum_step = StepSpec {
+        slot: "low".into(),
+        corrupted: Some(false),
+        sockets_min: None,
+        sockets_max: None,
+        uses_min: None,
+        map_filters: None,
+        filters: vec![],
+        count_min: 0,
+    };
+    let sum_rep = StepReport {
+        slot: "low".into(),
+        total: 42,
+        fetched: 3,
+        lots: vec![
+            CompactLot { a: 10.0, c: "exalted".into(), t: 100, s: "a".into(), sk: 0, fl: 0 },
+            CompactLot { a: 5.0, c: "exalted".into(), t: 100, s: "a".into(), sk: 0, fl: 0 },
+            CompactLot { a: 25.0, c: "exalted".into(), t: 100, s: "b".into(), sk: 0, fl: 0 },
+        ],
+    };
+    let si = summarize_step(None, &pack, &sum_step, &sum_rep);
+    assert_eq!((si.total, si.fetched, si.sellers), (42, 3, 2));
+    assert_eq!((si.min_price.as_str(), si.p25_price.as_str(), si.max_price.as_str()), ("5 ex", "10 ex", "25 ex"));
+    assert_eq!(format_rel_age(1000, 1020), "только что");
+    assert_eq!(format_rel_age(1000, 1300), "5м");
+    assert_eq!(format_rel_age(1000, 8200), "2ч");
+    assert_eq!(format_rel_age(1000, 100_000), "1д");
+    let mut hist_st = HelperState::default();
+    for i in 0..(MAX_HISTORY + 5) {
+        hist_st.push_history(HelperLogEntry {
+            ts: 1000 + i as u64,
+            name: format!("Item{i}"),
+            kind: "unique".into(),
+            league: "L".into(),
+            status: "ok".into(),
+            note: String::new(),
+            steps: vec![si.clone()],
+        });
+    }
+    assert_eq!(hist_st.history.len(), MAX_HISTORY);
+    assert_eq!(hist_st.history[0].name, format!("Item{}", MAX_HISTORY + 4));
+    hist_st.clear_history();
+    assert!(hist_st.history.is_empty());
+
+    st.save(&dir);
+    let loaded = HelperState::load(&dir);
+    assert_eq!(loaded, st);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn choice_memory_shrine_sceptre_family_transfers_delta_and_updates_live() {
+    use crate::eval::{Baseline, ChoiceMemory, MemScope, MEM_TTL};
+    let pack = Pack::load();
+    let mind = parse(
+        &pack,
+        "Item Class: Sceptres\nRarity: Unique\nGuiding Palm of the Mind\nShrine Sceptre\n--------\nSpirit: 61 (augmented)\n--------\nItem Level: 80\n--------\nGrants Skill: Level 18 Purity of Lightning\n--------\n\
+{ Unique Modifier }\n39% reduced Spirit\n{ Unique Modifier }\nGain 29% of Damage as Extra Lightning Damage\n\
+{ Unique Modifier }\nAllies in your Presence deal 1 to 50(56-70) added Attack Lightning Damage\n\
+{ Unique Modifier }\n60% of your Base Life Regeneration is granted to Allies in your Presence\n\
+{ Unique Modifier }\n+28(20-30) to Dexterity\n{ Unique Modifier }\n26% increased Light Radius\n\
+{ Unique Modifier }\nGrants effect of Guided Tempest Shrine\n--------\nCorrupted\n",
+    )
+    .unwrap();
+    let eye = parse(
+        &pack,
+        "Item Class: Sceptres\nRarity: Unique\nGuiding Palm of the Eye\nShrine Sceptre\n--------\nSpirit: 58 (augmented)\n--------\nItem Level: 82\n--------\nGrants Skill: Level 17 Purity of Ice\n--------\n\
+{ Unique Modifier }\n42% reduced Spirit\n{ Unique Modifier }\nGain 28% of Damage as Extra Cold Damage\n\
+{ Unique Modifier }\nAllies in your Presence deal 15(15-23) to 26(28-35) added Attack Cold Damage\n\
+{ Unique Modifier }\n61% of your Base Life Regeneration is granted to Allies in your Presence\n\
+{ Unique Modifier }\n+29(20-30) to Intelligence\n{ Unique Modifier }\n29% increased Light Radius\n\
+{ Unique Modifier }\nGrants effect of Guided Freezing Shrine\n--------\nCorrupted\n",
+    )
+    .unwrap();
+
+    let mut mem = ChoiceMemory::default();
+    let t0 = std::time::Instant::now();
+    let mut p_mind = plan(&pack, &mind, 0.1, None);
+    let b_mind = Baseline::of(&p_mind);
+
+    // По умолчанию для уник-скипетра: Дух выключен, уменьшение духа включено, режим Exact.
+    let spirit_row = |p: &Plan| p.rows.iter().position(|r| r.target == Target::Num("equipment_filters", "spirit")).unwrap();
+    let red_row = |p: &Plan| p.rows.iter().position(|r| matches!(&r.target, Target::Stat(ids) if ids[0] == "explicit.stat_3984865854")).unwrap();
+    let ilvl_row = |p: &Plan| p.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(!p_mind.rows[spirit_row(&p_mind)].on);
+    assert!(p_mind.rows[red_row(&p_mind)].on);
+    assert_eq!(p_mind.preset, Preset::Exact);
+
+    // Пользователь включает Дух, выключает уменьшение духа и ставит Быструю цену.
+    let sr = spirit_row(&p_mind);
+    let rr = red_row(&p_mind);
+    p_mind.rows[sr].on = true;
+    p_mind.rows[rr].on = false;
+    p_mind.range(Preset::Quick);
+
+    let snap = mem.sync("Dawn", &mind, &b_mind, &p_mind, None, t0).unwrap();
+    assert_eq!(snap.scope, MemScope::Base);
+    assert!(snap.can_cycle);
+    assert!(!snap.pinned);
+    assert_eq!(snap.mins_left, 15);
+    assert!(snap.applied);
+
+    // Открываем другой вид Длани на той же базе Shrine Sceptre: дельта переносится, числа свежие, моды Eye целы.
+    let mut p_eye = plan(&pack, &eye, 0.1, None);
+    let b_eye = Baseline::of(&p_eye);
+    let snap2 = mem.apply("Dawn", &eye, &b_eye, &mut p_eye, t0 + std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(snap2.scope, MemScope::Base);
+    assert!(snap2.applied);
+    assert!(p_eye.chosen);
+    assert_eq!(p_eye.preset, Preset::Quick);
+    assert!(p_eye.rows[spirit_row(&p_eye)].on);
+    assert_eq!(p_eye.rows[spirit_row(&p_eye)].min, Some(55.0)); // 58 * 0.95 = 55.1 -> 55
+    assert!(!p_eye.rows[red_row(&p_eye)].on);
+    // Собственные моды Eye (холод / интеллект) остались включены.
+    assert!(p_eye.rows.iter().any(|r| r.on && r.text.contains("Intelligence")));
+    assert!(p_eye.rows.iter().any(|r| r.on && r.text.contains("Extra Cold")));
+
+    // Обновление на лету: на Eye дополнительно включаем ilvl -> правило обновляется.
+    let ir = ilvl_row(&p_eye);
+    p_eye.rows[ir].on = true;
+    let snap3 = mem.sync("Dawn", &eye, &b_eye, &p_eye, Some(snap2.scope), t0 + std::time::Duration::from_secs(70)).unwrap();
+    assert_eq!(snap3.scope, MemScope::Base);
+
+    // Снова открываем Mind — теперь и ilvl=80 включился!
+    let mut p_mind2 = plan(&pack, &mind, 0.1, None);
+    let b_mind2 = Baseline::of(&p_mind2);
+    let snap4 = mem.apply("Dawn", &mind, &b_mind2, &mut p_mind2, t0 + std::time::Duration::from_secs(120)).unwrap();
+    assert!(snap4.applied);
+    assert!(p_mind2.rows[ilvl_row(&p_mind2)].on);
+    assert_eq!(p_mind2.rows[ilvl_row(&p_mind2)].min, Some(80.0));
+
+    // Сужаем область: Base -> Class -> Unique (теперь правило только на Mind, Eye не подхватывает).
+    let s_cls = mem.cycle_scope("Dawn", &mind, MemScope::Base, true, t0 + std::time::Duration::from_secs(130)).unwrap();
+    assert_eq!(s_cls.scope, MemScope::Class);
+    let s_uni = mem.cycle_scope("Dawn", &mind, MemScope::Class, true, t0 + std::time::Duration::from_secs(131)).unwrap();
+    assert_eq!(s_uni.scope, MemScope::Unique);
+    let mut p_eye2 = plan(&pack, &eye, 0.1, None);
+    let b_eye2 = Baseline::of(&p_eye2);
+    assert!(mem.apply("Dawn", &eye, &b_eye2, &mut p_eye2, t0 + std::time::Duration::from_secs(132)).is_none());
+
+    // Изоляция по лиге.
+    let mut p_mind3 = plan(&pack, &mind, 0.1, None);
+    let b_mind3 = Baseline::of(&p_mind3);
+    assert!(mem.apply("Standard", &mind, &b_mind3, &mut p_mind3, t0 + std::time::Duration::from_secs(135)).is_none());
+
+    // Закрепление переживает MEM_TTL; снятие булавки + истечение MEM_TTL сбрасывает правило.
+    let pinned = mem.toggle_pin("Dawn", &mind, MemScope::Unique, true, t0 + std::time::Duration::from_secs(140)).unwrap();
+    assert!(pinned.pinned);
+    let far = t0 + MEM_TTL + std::time::Duration::from_secs(600);
+    assert!(mem.apply("Dawn", &mind, &b_mind3, &mut p_mind3, far).is_some());
+    let unpinned = mem.toggle_pin("Dawn", &mind, MemScope::Unique, true, far).unwrap();
+    assert!(!unpinned.pinned);
+    let expired = far + MEM_TTL + std::time::Duration::from_secs(1);
+    let mut p_mind4 = plan(&pack, &mind, 0.1, None);
+    let b_mind4 = Baseline::of(&p_mind4);
+    assert!(mem.apply("Dawn", &mind, &b_mind4, &mut p_mind4, expired).is_none());
+}
+
+#[test]
+fn choice_memory_tablets_and_waystones_share_class_scope_and_keep_ilvl() {
+    use crate::eval::{Baseline, ChoiceMemory, MemScope};
+    let pack = Pack::load();
+
+    // Плитки (TowerAugment): разные базы и редкости (Magic -> Rare) делят одну группу Class.
+    let breach = parse(
+        &pack,
+        "Item Class: Tablet\nRarity: Magic\nBreach Precursor Tablet\n--------\nItem Level: 81\n--------\n{ Prefix Modifier \"X\" (Tier: 1) }\n5% increased Quantity of Items found in your Maps\n",
+    )
+    .unwrap();
+    let ritual = parse(
+        &pack,
+        "Item Class: Tablet\nRarity: Rare\nDoom Tablet\nRitual Precursor Tablet\n--------\nItem Level: 82\n--------\n{ Prefix Modifier \"X\" (Tier: 1) }\n6% increased Quantity of Items found in your Maps\n",
+    )
+    .unwrap();
+
+    let mut mem = ChoiceMemory::default();
+    let now = std::time::Instant::now();
+    let mut p1 = plan(&pack, &breach, 0.1, None);
+    let b1 = Baseline::of(&p1);
+    let ilvl1 = p1.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(!p1.rows[ilvl1].on);
+    p1.rows[ilvl1].on = true;
+
+    let snap1 = mem.sync("Dawn", &breach, &b1, &p1, None, now).unwrap();
+    assert_eq!(snap1.scope, MemScope::Class);
+
+    let mut p2 = plan(&pack, &ritual, 0.1, None);
+    let b2 = Baseline::of(&p2);
+    let snap2 = mem.apply("Dawn", &ritual, &b2, &mut p2, now + std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(snap2.scope, MemScope::Class);
+    assert!(snap2.applied);
+    let ilvl2 = p2.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(p2.rows[ilvl2].on);
+    assert_eq!(p2.rows[ilvl2].min, Some(82.0));
+
+    // Сброс удаляет правило.
+    assert!(mem.reset("Dawn", &ritual, MemScope::Class));
+    let mut p3 = plan(&pack, &ritual, 0.1, None);
+    let b3 = Baseline::of(&p3);
+    assert!(mem.apply("Dawn", &ritual, &b3, &mut p3, now + std::time::Duration::from_secs(20)).is_none());
+
+    // Путевые камни (Map): разные тиры (T15 -> T14) тоже идут одной группой Class.
+    let t15 = parse(
+        &pack,
+        "Item Class: Waystones\nRarity: Rare\nUnholy Expedition\nWaystone (Tier 15)\n--------\nMonster Level: 79\nItem Rarity: +29% (augmented)\nPack Size: +7% (augmented)\nWaystone Drop Chance: +110% (augmented)\n--------\nItem Level: 82\n",
+    )
+    .unwrap();
+    let t14 = parse(
+        &pack,
+        "Item Class: Waystones\nRarity: Rare\nGrim Path\nWaystone (Tier 14)\n--------\nMonster Level: 78\nItem Rarity: +24% (augmented)\nPack Size: +5% (augmented)\nWaystone Drop Chance: +90% (augmented)\n--------\nItem Level: 81\n",
+    )
+    .unwrap();
+    let mut pm1 = plan(&pack, &t15, 0.1, None);
+    let bm1 = Baseline::of(&pm1);
+    let bonus1 = pm1.rows.iter().position(|r| r.target == Target::Num("map_filters", "map_bonus")).unwrap();
+    pm1.rows[bonus1].on = false;
+    pm1.range(Preset::Quick);
+    let ms1 = mem.sync("Dawn", &t15, &bm1, &pm1, None, now).unwrap();
+    assert_eq!(ms1.scope, MemScope::Class);
+
+    let mut pm2 = plan(&pack, &t14, 0.1, None);
+    let bm2 = Baseline::of(&pm2);
+    let ms2 = mem.apply("Dawn", &t14, &bm2, &mut pm2, now + std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(ms2.scope, MemScope::Class);
+    assert!(ms2.applied);
+    let bonus2 = pm2.rows.iter().position(|r| r.target == Target::Num("map_filters", "map_bonus")).unwrap();
+    assert!(!pm2.rows[bonus2].on);
+    assert_eq!(pm2.preset, Preset::Quick);
+}
+
+#[test]
+fn choice_memory_all_categories_synonyms_trials_gems_and_currency_guard() {
+    use crate::eval::{Baseline, ChoiceMemory, MemScope};
+    let pack = Pack::load();
+    let mut mem = ChoiceMemory::default();
+    let now = std::time::Instant::now();
+
+    // 1. Все категории с trade_category и синонимы имеют русское название в class_label.
+    for cat in [
+        "Amulet", "Belt", "Ring", "Body Armour", "Boots", "Gloves", "Helmet", "Quiver", "Shield", "TowerShield",
+        "Targe", "CrestShield", "Focus", "Buckler", "Bow", "Crossbow", "Claw", "Dagger", "One Hand Axe",
+        "One Hand Mace", "One Hand Sword", "Two Hand Axe", "Two Hand Mace", "Two Hand Sword", "Spear", "Flail",
+        "Sceptre", "Staff", "Warstaff", "Wand", "Talisman", "TrapTool", "Jewel", "Flask", "Charm", "UtilityFlask",
+        "TowerAugment", "Map", "Relic", "ExpeditionLogbook", "MiscMapItem", "Active Skill Gem", "MetaSkillGem",
+    ] {
+        let ru = crate::lot::class_label(ChoiceMemory::class_key(cat), true);
+        assert_ne!(ru, cat, "missing ru class_label for {cat}");
+    }
+
+    // 2. MiscMapItem (Djinn Barya -> Inscribed Ultimatum): единый класс, запоминает ilvl.
+    let barya = parse(&pack, "Item Class: Trial Coins\nRarity: Normal\nDjinn Barya\n--------\nItem Level: 79\n").unwrap();
+    let ult = parse(&pack, "Item Class: Inscribed Ultimatum\nRarity: Normal\nInscribed Ultimatum\n--------\nItem Level: 78\n").unwrap();
+    let mut pb = plan(&pack, &barya, 0.1, None);
+    let bb = Baseline::of(&pb);
+    let ib = pb.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(!pb.rows[ib].on);
+    pb.rows[ib].on = true;
+    let sb = mem.sync("Dawn", &barya, &bb, &pb, None, now).unwrap();
+    assert_eq!(sb.scope, MemScope::Class);
+
+    let mut pu = plan(&pack, &ult, 0.1, None);
+    let bu = Baseline::of(&pu);
+    let su = mem.apply("Dawn", &ult, &bu, &mut pu, now + std::time::Duration::from_secs(5)).unwrap();
+    assert!(su.applied);
+    let iu = pu.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(pu.rows[iu].on);
+    assert_eq!(pu.rows[iu].min, Some(78.0));
+
+    // 3. UtilityFlask (Cleansing Charm) <-> Charm (Amethyst Charm) делят класс Charm.
+    let c1 = parse(&pack, "Item Class: Charms\nRarity: Magic\nCleansing Charm\n--------\nItem Level: 75\n").unwrap();
+    let c2 = parse(&pack, "Item Class: Charms\nRarity: Magic\nAmethyst Charm\n--------\nItem Level: 80\n").unwrap();
+    let mut pc1 = plan(&pack, &c1, 0.1, None);
+    let bc1 = Baseline::of(&pc1);
+    let ic1 = pc1.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    pc1.rows[ic1].on = true;
+    assert_eq!(mem.sync("Dawn", &c1, &bc1, &pc1, None, now).unwrap().scope, MemScope::Class);
+    let mut pc2 = plan(&pack, &c2, 0.1, None);
+    let bc2 = Baseline::of(&pc2);
+    assert!(mem.apply("Dawn", &c2, &bc2, &mut pc2, now).unwrap().applied);
+    let ic2 = pc2.rows.iter().position(|r| r.target == Target::Num("type_filters", "ilvl")).unwrap();
+    assert!(pc2.rows[ic2].on);
+
+    // 4. TowerShield <-> Shield объединены при области Class.
+    assert_eq!(ChoiceMemory::class_key("TowerShield"), ChoiceMemory::class_key("Shield"));
+    assert_eq!(ChoiceMemory::class_key("Active Skill Gem"), ChoiceMemory::class_key("MetaSkillGem"));
+
+    // 5. Валюта без фильтров (Divine Orb) не создаёт память.
+    let div = parse(&pack, "Item Class: Stackable Currency\nRarity: Currency\nDivine Orb\n--------\nStack Size: 1/20\n").unwrap();
+    let p_div = plan(&pack, &div, 0.1, None);
+    let b_div = Baseline::of(&p_div);
+    assert!(mem.sync("Dawn", &div, &b_div, &p_div, None, now).is_none());
 }

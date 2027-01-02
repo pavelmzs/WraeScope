@@ -61,6 +61,7 @@ pub struct Lot {
     pub sanctified: bool,
     pub unidentified: bool,
     pub desecrated: bool,
+    pub unrevealed: usize,
 }
 
 /// «[Physical|Physical] Damage» -> «Physical Damage»
@@ -110,6 +111,7 @@ impl Lot {
         let text = |k: &str| i[k].as_str().unwrap_or("").to_string();
         let flag = |k: &str| i[k].as_bool().unwrap_or(false);
         let mut mods: Vec<Mod> = vec![];
+        let mut hidden = 0;
         let mut seen: Vec<(String, String, String, u64)> = vec![];
         let mut single: Vec<((String, String, String, u64), usize)> = vec![];
         for (k, part) in [
@@ -123,6 +125,10 @@ impl Lot {
         ] {
             for m in list(&i[k]) {
                 let text = clean(m["description"].as_str().or(m.as_str()).unwrap_or(""));
+                if part == Part::Affix && (m["flags"]["veiled"] == true || crate::parse::unrevealed_affix(&text)) {
+                    hidden += 1;
+                    continue;
+                }
                 if text.is_empty() {
                     continue;
                 }
@@ -197,6 +203,17 @@ impl Lot {
             sanctified: flag("sanctified"),
             unidentified: i["identified"].as_bool() == Some(false),
             desecrated: list(&i["desecratedMods"]).next().is_some(),
+            // Отдельный список и флаги могут описывать одни и те же свойства.
+            unrevealed: hidden.max(list(&i["veiledMods"]).count()),
+        }
+    }
+
+    /// Без подробностей лота известна лишь нижняя граница из запроса.
+    pub fn unrevealed_label(&self, minimum: u8) -> Option<String> {
+        if self.unrevealed < usize::from(minimum) {
+            Some(format!("≥{minimum}"))
+        } else {
+            (self.unrevealed > 0).then(|| self.unrevealed.to_string())
         }
     }
 
@@ -411,7 +428,7 @@ const PROPS: [(&str, &str); 28] = [
 ];
 
 /// Класс в базе, по-английски, по-русски.
-const CLASSES: [(&str, &str, &str); 36] = [
+const CLASSES: [(&str, &str, &str); 45] = [
     ("Amulet", "Amulet", "Амулет"),
     ("Belt", "Belt", "Пояс"),
     ("Ring", "Ring", "Кольцо"),
@@ -443,9 +460,27 @@ const CLASSES: [(&str, &str, &str); 36] = [
     ("Spear", "Spear", "Копьё"),
     ("Sceptre", "Sceptre", "Скипетр"),
     ("Talisman", "Talisman", "Талисман"),
+    ("TrapTool", "Trap", "Ловушка"),
     ("Jewel", "Jewel", "Самоцвет"),
     ("Map", "Waystone", "Путевой камень"),
     ("TowerAugment", "Tablet", "Плитка"),
+    ("Flask", "Flask", "Флакон"),
     ("Charm", "Charm", "Оберег"),
+    ("UtilityFlask", "Charm", "Оберег"),
     ("Relic", "Relic", "Реликвия"),
+    ("ExpeditionLogbook", "Logbook", "Журнал экспедиции"),
+    ("MiscMapItem", "Trial Key", "Ключ испытания"),
+    ("Active Skill Gem", "Skill Gem", "Камень умения"),
+    ("MetaSkillGem", "Skill Gem", "Камень умения"),
+    ("SkillGem", "Skill Gem", "Камень умения"),
+    ("Support Skill Gem", "Support Gem", "Камень поддержки"),
 ];
+
+/// Короткое название класса для интерфейса.
+pub fn class_label(cat: &str, ru: bool) -> &str {
+    CLASSES
+        .iter()
+        .find(|x| x.0 == cat)
+        .map(|x| if ru { x.2 } else { x.1 })
+        .unwrap_or(cat)
+}

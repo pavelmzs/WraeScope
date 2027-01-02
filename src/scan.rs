@@ -37,6 +37,14 @@ pub struct StripRect {
     pub y1: usize,
 }
 
+/// Верхняя полоса рун карточки (до обрезки `two_band_y` и `find_rune_end_x`).
+#[derive(Clone, Copy, Debug)]
+pub struct RuneBand {
+    pub x0_part: usize,
+    pub y0_upper: usize,
+    pub y1_upper: usize,
+}
+
 /// Результат быстрой геометрической сегментации книги до запуска WinRT OCR.
 #[derive(Clone, Debug, Default)]
 pub struct BookLayout {
@@ -46,6 +54,8 @@ pub struct BookLayout {
     pub card_right_game_x: Option<usize>,
     /// Выделенные текстовые полосы карточек (в координатах `part`, уже без рун и с `inset`).
     pub rects: Vec<StripRect>,
+    /// Параллельные полосы рун (для `exped_book`: включает верхний ярус 2-ярусных карточек).
+    pub rune_bands: Vec<RuneBand>,
     /// Высота окна игры в пикселях.
     pub game_h: usize,
     /// Начальная оценка высоты глифа одной строки.
@@ -477,7 +487,13 @@ pub fn segment_book(bgra: &[u8], w: usize, h: usize, game_h: usize, capture_x0: 
         };
 
         if x_in1 > tx0 + 16 && ty1 > ty0 + 8 {
+            let (ry0, ry1) = if let Some(ly) = two_band_y {
+                ((cy0 + inset_y).min(ly), ly.saturating_sub(1).max(cy0 + inset_y))
+            } else {
+                (ty0, ty1)
+            };
             out.rects.push(StripRect { x0: tx0, y0: ty0, x1: x_in1, y1: ty1 });
+            out.rune_bands.push(RuneBand { x0_part: x_in0, y0_upper: ry0, y1_upper: ry1 });
         }
     }
 

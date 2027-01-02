@@ -11,6 +11,9 @@ pub struct Market {
     pub epoch: u64,
     pub divine: f32,
     pub chaos: f32,
+    /// Курсы пришли из запасного источника (часовой срез GGG), а не с сайта.
+    /// Не сохраняется в `prices.cache` ради обратной совместимости формата `P2M1`.
+    pub fallback: bool,
     /// Знак минус у цены: штук продано так мало, что верить ей нельзя.
     items: Vec<(u64, f32)>,
 }
@@ -100,7 +103,7 @@ impl Market {
         let pairs: Vec<(&str, f64, &str, f64)> = b
             .markets
             .iter()
-            .filter(|m| m.league == league && m.volume_traded.len() == 2)
+            .filter(|m| m.league.eq_ignore_ascii_case(league) && m.volume_traded.len() == 2)
             .filter_map(|m| {
                 let mut i = m.volume_traded.iter();
                 let (a, b) = (i.next()?, i.next()?);
@@ -114,22 +117,25 @@ impl Market {
         let chaos = rate(CHAOS, EX).or_else(|| rate(CHAOS, DIV).map(|r| r * div)).unwrap_or(0.0);
         let core = [(EX, 1.0), (DIV, div), (CHAOS, chaos)];
         let worth = |x: &str| core.iter().find(|c| c.0 == x).map(|c| c.1).filter(|v| *v > 0.0);
-        // товар -> (продано штук, цена штуки)
+        // имя товара -> (продано штук, цена штуки); алиасы с общим именем объединяются детерминированно
         let mut offers: std::collections::HashMap<&str, Vec<(f64, f64)>> = Default::default();
         for &(a, va, b, vb) in &pairs {
             for (what, n, by, paid) in [(a, va, b, vb), (b, vb, a, va)] {
                 if let (None, Some(w)) = (worth(what), worth(by)) {
-                    offers.entry(what).or_default().push((n, paid * w / n));
+                    if let Some(name) = pack.meta_name(what) {
+                        offers.entry(name).or_default().push((n, paid * w / n));
+                    }
                 }
             }
         }
-        let best = offers.into_iter().map(|(what, all)| {
+        let best = offers.into_iter().map(|(name, all)| {
             let sold: f64 = all.iter().map(|o| o.0).sum();
             let p = typical(all);
-            (what, if sold < THIN_HOUR { -p } else { p })
+            (name, if sold < THIN_HOUR { -p } else { p })
         });
-        let mut m = Market { league: league.into(), epoch, ..Default::default() };
-        m.items = core.iter().map(|c| (c.0, c.1)).chain(best).filter_map(|(k, p)| Some((fnv(&norm(pack.meta_name(k)?)), p as f32))).collect();
+        let mut m = Market { league: league.into(), epoch, fallback: true, ..Default::default() };
+        let core_named = core.iter().filter_map(|&(k, p)| Some((pack.meta_name(k)?, p)));
+        m.items = core_named.chain(best).map(|(name, p)| (fnv(&norm(name)), p as f32)).collect();
         m.finish()
     }
 

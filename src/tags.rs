@@ -58,7 +58,7 @@ pub fn ritual(list: &[Reward], strange: &[(usize, usize)], market: &Market, at: 
             let known = r.guesses.iter().any(|g| g.price.is_some());
             let lines = match &r.guesses[..] {
                 [g] => match g.price {
-                    Some((low, high)) if high > low * 1.05 => {
+                    Some((low, high)) if high > low * if g.ceiling_cut { 1.15 } else { 1.05 } => {
                         let (a, b) = coin_pair(low, high, market.divine);
                         let tail = if g.draft { "+" } else { "" };
                         // «31–900» в одной валюте — одна строка, иначе две

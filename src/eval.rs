@@ -664,7 +664,8 @@ pub fn plan_with_sockets(pack: &Pack, it: &Item, slack: f32, class: Option<&Clas
             // свойства дают 279 характеристик. Одну строку точнее искать саму по себе, случайную — по её наличию.
             let of = |r: &Row| matches!(&r.target, Target::Stat(i) if it.lines.iter().filter_map(|l| l.found.as_ref()).map(|f| pack.stat_at(f.off)).any(|st| part(st.en) && st.ids.split(' ').any(|x| i[0] == x)));
             let parts: Vec<&Row> = rows.iter().filter(|r| r.sect != Sect::Total && r.kind != Kind::Rune && of(r)).collect();
-            if parts.len() < 2 || parts.iter().any(|r| r.random) {
+            // При частичном раскрытии сумма не заменяет конкретные выпавшие свойства Бездны.
+            if parts.len() < 2 || parts.iter().any(|r| r.random || (it.unrevealed > 0 && r.kind == Kind::Desecrated)) {
                 continue;
             }
             let (lo, hi) = it.lines.iter().filter(|l| l.kind != Kind::Rune).filter_map(|l| l.found.as_ref()).map(|f| (weigh(pack.stat_at(f.off).en), f)).fold((0.0, 0.0), |(a, b), (k, f)| (a + k * f.lo, b + k * f.hi));
@@ -776,6 +777,364 @@ impl Picks {
             Some(x) => p.mark(&x.2),
             None => self.0.push((key, now, p.marks())),
         }
+    }
+}
+
+/// Скользящий срок действия временной памяти выбора (15 минут без обращений к группе).
+pub const MEM_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Область действия запомненного выбора.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemScope {
+    /// Только этот уникальный предмет (`unique_en`).
+    Unique,
+    /// Все предметы на той же базе (`base_en`, напр. все 3 вида Дланей на `Shrine Sceptre`).
+    Base,
+    /// Весь класс целиком (`category`, напр. все плитки `TowerAugment` или все путевые камни `Map`).
+    Class,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemRarity {
+    Unique,
+    UniqueUnid,
+    Gear,
+    Gem,
+}
+
+impl MemRarity {
+    fn of(it: &Item) -> Self {
+        if it.is_gem || it.rarity == Rarity::Gem {
+            Self::Gem
+        } else if it.rarity == Rarity::Unique && it.unidentified {
+            Self::UniqueUnid
+        } else if it.rarity == Rarity::Unique {
+            Self::Unique
+        } else {
+            Self::Gear
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MemTarget {
+    Base,
+    Rarity,
+    /// Отдельно для осквернённых (`true`) и чистых (`false`) предметов.
+    Corrupted(bool),
+    Unidentified,
+    Num(&'static str, &'static str),
+    Stat(Vec<String>),
+}
+
+impl MemTarget {
+    fn of(r: &Row, corrupted: bool) -> Option<Self> {
+        match &r.target {
+            Target::Base => Some(Self::Base),
+            Target::Rarity => Some(Self::Rarity),
+            Target::Corrupted => Some(Self::Corrupted(corrupted)),
+            Target::Unidentified => Some(Self::Unidentified),
+            Target::Num(g, k) => Some(Self::Num(g, k)),
+            Target::Stat(ids) if !ids.is_empty() => Some(Self::Stat(ids.clone())),
+            Target::Stat(_) | Target::Unknown => None,
+        }
+    }
+}
+
+/// Исходный автовыбор плана до наложения памяти выбора (чтобы считать дельту и уметь откатиться).
+#[derive(Clone, Debug)]
+pub struct Baseline {
+    pub marks: Vec<bool>,
+    pub preset: Preset,
+}
+
+impl Baseline {
+    pub fn of(p: &Plan) -> Self {
+        Self { marks: p.marks(), preset: p.preset }
+    }
+}
+
+/// Снимок активного правила памяти выбора для отображения в интерфейсе.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemSnap {
+    pub scope: MemScope,
+    pub can_cycle: bool,
+    pub pinned: bool,
+    /// Осталось минут до автосброса (1..=15), если не закреплено.
+    pub mins_left: u8,
+    /// Изменило ли правило хотя бы одну строку или режим на текущем предмете.
+    pub applied: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MemRule {
+    league: String,
+    rarity: MemRarity,
+    scope: MemScope,
+    key: String,
+    /// Явные отклонения от автовыбора: (цель строки, нужное состояние on/off).
+    rows: Vec<(MemTarget, bool)>,
+    /// Явно выбранный режим диапазона, если отличается от стандартного.
+    preset: Option<Preset>,
+    used: std::time::Instant,
+    pinned: bool,
+}
+
+/// Временная память выбора пользователя (только в RAM): запоминает дельту строк и режим
+/// для однотипных предметов (по базе для уников/вещей, по классу для плиток/карт/флаконов).
+#[derive(Default)]
+pub struct ChoiceMemory {
+    rules: Vec<MemRule>,
+}
+
+impl ChoiceMemory {
+    /// Единый ключ класса для `MemScope::Class`: объединяет технические синонимы в `pack.bin`.
+    pub fn class_key(cat: &str) -> &str {
+        match cat {
+            "TowerShield" => "Shield",
+            "UtilityFlask" => "Charm",
+            "Active Skill Gem" | "MetaSkillGem" => "SkillGem",
+            other => other,
+        }
+    }
+
+    fn has_filters(plan: &Plan) -> bool {
+        plan.rows.iter().any(|r| !matches!(r.target, Target::Base | Target::Unknown))
+    }
+
+    pub fn default_scope(it: &Item) -> Option<MemScope> {
+        let by_class = matches!(
+            it.category.as_str(),
+            "TowerAugment" | "Map" | "Flask" | "Charm" | "UtilityFlask" | "Relic" | "MiscMapItem" | "Active Skill Gem" | "MetaSkillGem"
+        ) || (it.category == "Jewel" && it.rarity != Rarity::Unique)
+            || it.is_gem;
+        if by_class && !it.category.is_empty() {
+            return Some(MemScope::Class);
+        }
+        if !it.base_en.is_empty() {
+            return Some(MemScope::Base);
+        }
+        if !it.category.is_empty() {
+            return Some(MemScope::Class);
+        }
+        if it.rarity == Rarity::Unique && it.unique_en.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Some(MemScope::Unique);
+        }
+        None
+    }
+
+    pub fn scopes_for(it: &Item) -> Vec<MemScope> {
+        let mut out = Vec::with_capacity(3);
+        if it.rarity == Rarity::Unique && it.unique_en.as_deref().is_some_and(|s| !s.is_empty()) {
+            out.push(MemScope::Unique);
+        }
+        if !it.base_en.is_empty() {
+            out.push(MemScope::Base);
+        }
+        if !it.category.is_empty() {
+            out.push(MemScope::Class);
+        }
+        out
+    }
+
+    fn scope_key(it: &Item, scope: MemScope) -> Option<&str> {
+        match scope {
+            MemScope::Unique if it.rarity == Rarity::Unique => it.unique_en.as_deref().filter(|s| !s.is_empty()),
+            MemScope::Unique => None,
+            MemScope::Base => (!it.base_en.is_empty()).then_some(it.base_en.as_str()),
+            MemScope::Class => (!it.category.is_empty()).then(|| Self::class_key(&it.category)),
+        }
+    }
+
+    fn prune(&mut self, now: std::time::Instant) {
+        self.rules.retain(|r| r.pinned || now.saturating_duration_since(r.used) < MEM_TTL);
+    }
+
+    fn mins_left(rule: &MemRule, now: std::time::Instant) -> u8 {
+        if rule.pinned {
+            return 0;
+        }
+        let rem = MEM_TTL.saturating_sub(now.saturating_duration_since(rule.used)).as_secs();
+        ((rem + 59) / 60).clamp(1, 15) as u8
+    }
+
+    fn snap(rule: &MemRule, it: &Item, now: std::time::Instant, applied: bool) -> MemSnap {
+        MemSnap {
+            scope: rule.scope,
+            can_cycle: Self::scopes_for(it).len() > 1,
+            pinned: rule.pinned,
+            mins_left: Self::mins_left(rule, now),
+            applied,
+        }
+    }
+
+    fn find_exact(&self, league: &str, rarity: MemRarity, scope: MemScope, key: &str) -> Option<usize> {
+        self.rules.iter().position(|r| r.league == league && r.rarity == rarity && r.scope == scope && r.key == key)
+    }
+
+    fn find_best(&self, league: &str, it: &Item) -> Option<usize> {
+        let rarity = MemRarity::of(it);
+        for scope in [MemScope::Unique, MemScope::Base, MemScope::Class] {
+            if let Some(key) = Self::scope_key(it, scope) {
+                if let Some(i) = self.find_exact(league, rarity, scope, key) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    /// Применить подходящее правило к новому плану (если оно есть). Продлевает скользящий таймер.
+    pub fn apply(&mut self, league: &str, it: &Item, baseline: &Baseline, plan: &mut Plan, now: std::time::Instant) -> Option<MemSnap> {
+        self.prune(now);
+        if !Self::has_filters(plan) || plan.rows.len() != baseline.marks.len() {
+            return None;
+        }
+        let idx = self.find_best(league, it)?;
+        self.rules[idx].used = now;
+        let mut changed_rows = false;
+        for (row, &base_on) in plan.rows.iter_mut().zip(&baseline.marks) {
+            if let Some(t) = MemTarget::of(row, it.corrupted) {
+                if let Some((_, want)) = self.rules[idx].rows.iter().find(|(k, _)| k == &t) {
+                    row.on = *want;
+                    if row.on != base_on {
+                        changed_rows = true;
+                    }
+                }
+            }
+        }
+        let mut changed_preset = false;
+        if let Some(preset) = self.rules[idx].preset {
+            if preset != plan.preset {
+                plan.range(preset);
+                changed_preset = true;
+            }
+        }
+        if changed_rows {
+            plan.chosen = true;
+            plan.clamp_slots();
+        }
+        Some(Self::snap(&self.rules[idx], it, now, changed_rows || changed_preset))
+    }
+
+    /// Обновить правило на лету по текущему состоянию `plan` относительно `baseline`.
+    /// Если все правки возвращены к исходным и у правила нет других строк — правило удаляется.
+    pub fn sync(
+        &mut self,
+        league: &str,
+        it: &Item,
+        baseline: &Baseline,
+        plan: &Plan,
+        active_scope: Option<MemScope>,
+        now: std::time::Instant,
+    ) -> Option<MemSnap> {
+        self.prune(now);
+        if !Self::has_filters(plan) || plan.rows.len() != baseline.marks.len() {
+            return None;
+        }
+        let mut seen: Vec<MemTarget> = Vec::new();
+        let mut overrides: Vec<(MemTarget, bool)> = Vec::new();
+        for (row, &base_on) in plan.rows.iter().zip(&baseline.marks) {
+            let Some(t) = MemTarget::of(row, it.corrupted) else { continue };
+            if !seen.contains(&t) {
+                seen.push(t.clone());
+            }
+            if row.on != base_on {
+                if let Some(e) = overrides.iter_mut().find(|(k, _)| k == &t) {
+                    e.1 = row.on;
+                } else {
+                    overrides.push((t, row.on));
+                }
+            }
+        }
+        let preset_diff = (plan.preset != baseline.preset).then_some(plan.preset);
+        let rarity = MemRarity::of(it);
+        let existing = active_scope
+            .and_then(|sc| Self::scope_key(it, sc).and_then(|k| self.find_exact(league, rarity, sc, k)))
+            .or_else(|| self.find_best(league, it));
+
+        if let Some(idx) = existing {
+            let rule = &mut self.rules[idx];
+            rule.rows.retain(|(k, _)| !seen.contains(k));
+            rule.rows.extend(overrides.clone());
+            rule.preset = preset_diff;
+            rule.used = now;
+            if rule.rows.is_empty() && rule.preset.is_none() {
+                self.rules.remove(idx);
+                return None;
+            }
+            let applied = !overrides.is_empty() || preset_diff.is_some();
+            return Some(Self::snap(&self.rules[idx], it, now, applied));
+        }
+
+        if overrides.is_empty() && preset_diff.is_none() {
+            return None;
+        }
+        let scope = active_scope
+            .filter(|&sc| Self::scope_key(it, sc).is_some())
+            .or_else(|| Self::default_scope(it))?;
+        let key = Self::scope_key(it, scope)?.to_string();
+        if let Some(dup) = self.find_exact(league, rarity, scope, &key) {
+            self.rules.remove(dup);
+        }
+        self.rules.push(MemRule {
+            league: league.to_string(),
+            rarity,
+            scope,
+            key,
+            rows: overrides,
+            preset: preset_diff,
+            used: now,
+            pinned: false,
+        });
+        let rule = self.rules.last().unwrap();
+        Some(Self::snap(rule, it, now, true))
+    }
+
+    /// Переключить область активного правила на следующую доступную для этого предмета.
+    pub fn cycle_scope(&mut self, league: &str, it: &Item, current: MemScope, was_applied: bool, now: std::time::Instant) -> Option<MemSnap> {
+        self.prune(now);
+        let rarity = MemRarity::of(it);
+        let cur_key = Self::scope_key(it, current)?;
+        let idx = self.find_exact(league, rarity, current, cur_key)?;
+        let scopes = Self::scopes_for(it);
+        if scopes.len() < 2 {
+            self.rules[idx].used = now;
+            return Some(Self::snap(&self.rules[idx], it, now, was_applied));
+        }
+        let pos = scopes.iter().position(|&s| s == current).unwrap_or(0);
+        let next = scopes[(pos + 1) % scopes.len()];
+        let next_key = Self::scope_key(it, next)?.to_string();
+        let mut rule = self.rules.remove(idx);
+        if let Some(dup) = self.find_exact(league, rarity, next, &next_key) {
+            self.rules.remove(dup);
+        }
+        rule.scope = next;
+        rule.key = next_key;
+        rule.used = now;
+        self.rules.push(rule);
+        let r = self.rules.last().unwrap();
+        Some(Self::snap(r, it, now, was_applied))
+    }
+
+    /// Закрепить правило до выхода/сброса или вернуть автосброс по таймеру.
+    pub fn toggle_pin(&mut self, league: &str, it: &Item, current: MemScope, was_applied: bool, now: std::time::Instant) -> Option<MemSnap> {
+        self.prune(now);
+        let rarity = MemRarity::of(it);
+        let key = Self::scope_key(it, current)?;
+        let idx = self.find_exact(league, rarity, current, key)?;
+        self.rules[idx].pinned = !self.rules[idx].pinned;
+        self.rules[idx].used = now;
+        Some(Self::snap(&self.rules[idx], it, now, was_applied))
+    }
+
+    /// Удалить активное правило.
+    pub fn reset(&mut self, league: &str, it: &Item, current: MemScope) -> bool {
+        let rarity = MemRarity::of(it);
+        let Some(key) = Self::scope_key(it, current) else { return false };
+        let Some(idx) = self.find_exact(league, rarity, current, key) else { return false };
+        self.rules.remove(idx);
+        true
     }
 }
 
@@ -1056,7 +1415,7 @@ impl Plan {
             }
         }
         let all = filters.len() + pairs;
-        let stats = if eff_level == 1 && all >= 2 {
+        let mut stats = if eff_level == 1 && all >= 2 {
             filters.append(&mut either);
             // у уникальной вещи отмечены все числа, и все сразу повторяются редко: хватит половины
             let need = if unique { all - all / 2 } else { all - 1 };
@@ -1069,6 +1428,16 @@ impl Plan {
             }
             s
         };
+
+        // Обязательное условие даже при поиске похожих. В группе count его можно было бы пропустить.
+        if it.unrevealed > 0 {
+            let required = json!({"id": "pseudo.pseudo_number_of_unrevealed_mods", "value": {"min": it.unrevealed}});
+            if stats[0]["type"] == "and" {
+                stats[0]["filters"].as_array_mut().unwrap().push(required);
+            } else {
+                stats.push(json!({"type": "and", "filters": [required]}));
+            }
+        }
 
         // На trade2 валюта и товары обмена Альвы не выставляются в Instant Buyout (`securable` всегда даёт 0 лотов),
         // поэтому для них по умолчанию ищем `available` (выкуп + в сети).

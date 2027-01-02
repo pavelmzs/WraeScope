@@ -96,6 +96,8 @@ pub struct Item {
     pub mirrored: bool,
     pub sanctified: bool,
     pub unidentified: bool,
+    /// Число заглушек Бездны, без уже раскрытых свойств.
+    pub unrevealed: u8,
     pub skill_level: u32,
     /// Игра показала разброс и тиры (Ctrl+Alt+C). Иначе не понять, какое число постоянное, а какое выпало.
     pub detailed: bool,
@@ -118,6 +120,9 @@ pub struct Item {
     /// Итоги путевого камня из шапки: редкость предметов, размер групп, редкость, эффективность монстров, шанс выпадения камня.
     pub map: [f32; 5],
     pub area_level: u32,
+    /// Заряды плитки Предтеч (`17 uses remaining` / `Осталось применений: 17`). `None` — не распознано.
+    pub tablet_uses: Option<u8>,
+    pub tablet_max_uses: Option<u8>,
     pub lines: Vec<Line>,
 }
 
@@ -644,6 +649,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         mirrored: false,
         sanctified: false,
         unidentified: false,
+        unrevealed: 0,
         skill_level: 0,
         detailed: false,
         prefixes: None,
@@ -662,15 +668,32 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
         map_tier: 0,
         map: [0.0; 5],
         area_level: 0,
+        tablet_uses: None,
+        tablet_max_uses: None,
         lines: vec![],
     };
 
     // ---- что это за предмет
+    let cat_hint = class_category(class);
     let entry = if it.is_gem {
         pack.item(Ns::Gem, base_line)
     } else {
         // у неогранённых камней уровень стоит в имени: "Uncut Skill Gem (Level 19)"
-        pack.item(Ns::Item, base_line).or_else(|| if names.len() < 2 { magic_base(pack, base_line) } else { None }).or_else(|| pack.item(Ns::Gem, base_line))
+        pack.item(Ns::Item, base_line)
+            .or_else(|| {
+                if cat_hint == "TowerAugment" {
+                    let alias = if base_line.eq_ignore_ascii_case("Precursor Tablet") {
+                        "Irradiated Tablet".to_string()
+                    } else {
+                        base_line.replace(" Precursor Tablet", " Tablet")
+                    };
+                    if alias != base_line { pack.item(Ns::Item, &alias) } else { None }
+                } else {
+                    None
+                }
+            })
+            .or_else(|| if names.len() < 2 { magic_base(pack, base_line) } else { None })
+            .or_else(|| pack.item(Ns::Gem, base_line))
     };
     if let Some(e) = entry {
         it.base_en = e.en.into();
@@ -736,7 +759,7 @@ pub fn parse(pack: &Pack, text: &str) -> Result<Item, String> {
     if moddable {
         let (mut p, mut s, mut next_id) = (0u8, 0u8, 0u16);
         for sec in &rest {
-            let (lines, sp, ss) = section_lines(pack, sec, &it, advanced, &mut next_id);
+            let (lines, sp, ss) = section_lines(pack, sec, &mut it, advanced, &mut next_id);
             it.lines.extend(lines);
             p = p.saturating_add(sp);
             s = s.saturating_add(ss);
@@ -781,6 +804,11 @@ fn property(it: &mut Item, l: &str) -> bool {
     }
     if let Some(v) = after(l, &["Stack Size", "Размер стопки"]) {
         it.stack = (first(v.split('/').next().unwrap_or(v)) as u32).max(1);
+        return true;
+    }
+    if let Some((u, m)) = parse_tablet_uses(l) {
+        it.tablet_uses = Some(u);
+        it.tablet_max_uses = m;
         return true;
     }
     if let Some(v) = after(l, &["Sockets", "Гнезда", "Гнёзда"]) {
@@ -828,7 +856,52 @@ fn property(it: &mut Item, l: &str) -> bool {
     true
 }
 
-fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool, next_id: &mut u16) -> (Vec<Line>, u8, u8) {
+pub(crate) fn parse_tablet_uses(line: &str) -> Option<(u8, Option<u8>)> {
+    let t = line.trim();
+    for pfx in ["Uses remaining", "Uses Remaining", "Осталось применений", "Осталось зарядов"] {
+        if let Some(rest) = t.strip_prefix(pfx) {
+            let trimmed = rest.trim_start();
+            let after_sep = trimmed
+                .strip_prefix(':')
+                .or_else(|| trimmed.strip_prefix('-'))
+                .or_else(|| trimmed.strip_prefix('–'))
+                .or_else(|| trimmed.strip_prefix('—'));
+            if let Some(v) = after_sep {
+                return parse_uses_pair(v.trim());
+            }
+        }
+    }
+    let low = t.to_lowercase();
+    for suf in ["uses remaining", "use remaining", "осталось применений", "осталось зарядов", "применений осталось", "зарядов осталось"] {
+        if let Some(head) = low.strip_suffix(suf) {
+            return parse_uses_pair(head.trim());
+        }
+    }
+    None
+}
+
+fn parse_uses_pair(raw: &str) -> Option<(u8, Option<u8>)> {
+    let clean = raw.trim().trim_end_matches(|c: char| !c.is_ascii_digit());
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = clean.split_once('/') {
+        let u = a.trim().parse::<u8>().ok()?;
+        let m = b.trim().parse::<u8>().ok()?;
+        if (1..=30).contains(&m) && u <= m {
+            return Some((u, Some(m)));
+        }
+        return None;
+    }
+    let u = clean.parse::<u8>().ok()?;
+    (u <= 30).then_some((u, None))
+}
+
+pub(crate) fn unrevealed_affix(text: &str) -> bool {
+    matches!(norm(line_mark(text).0).as_str(), "desecrated prefix" | "desecrated suffix" | "очерненный префикс" | "очерненный суффикс")
+}
+
+fn section_lines(pack: &Pack, sec: &[&str], it: &mut Item, advanced: bool, next_id: &mut u16) -> (Vec<Line>, u8, u8) {
     let mut out: Vec<Line> = vec![];
     let mut cur: Option<(Kind, Option<u32>, Option<bool>)> = None;
     let mut cur_id = 0u16;
@@ -862,6 +935,12 @@ fn section_lines(pack: &Pack, sec: &[&str], it: &Item, advanced: bool, next_id: 
             continue;
         }
         let mut hit = None;
+        // Заголовок может быть пустым или "Veiled". Сама строка встречается и без заголовка.
+        if unrevealed_affix(l) {
+            it.unrevealed = it.unrevealed.saturating_add(1);
+            i += 1;
+            continue;
+        }
         for take in (1..=4.min(sec.len() - i)).rev() {
             if sec[i..i + take].iter().any(|x| x.starts_with('{')) {
                 continue;
